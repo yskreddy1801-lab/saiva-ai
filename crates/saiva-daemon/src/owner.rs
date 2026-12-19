@@ -1,4 +1,7 @@
-use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
+use saiva_brain::{
+    default_model_dir, run_turn, AppConfig, AuthorizedTranscript, RoutePlan, VoiceAuthMiddleware,
+    VoicePipeline, VoiceprintStore,
+};
 use saiva_core::{
     execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
     TakeoverAction, ONBOARDING_PROMPT,
@@ -8,7 +11,7 @@ use saiva_windows::desktop_backends;
 use serde_json::json;
 
 use crate::error::DaemonError;
-use crate::paths::{lock_path, runtime_dir};
+use crate::paths::{lock_path, runtime_dir, voiceprint_store_path};
 
 pub struct Owner {
     pub session: Session,
@@ -26,12 +29,16 @@ impl Owner {
         let cfg = AppConfig::load_effective();
         let stt_language = cfg.voice.stt_language.clone();
         let plan = RoutePlan::from_config(&cfg)?;
-        let voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
+        let mut voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
             VoicePipeline::free_default()
         } else {
             VoicePipeline::from_config(&cfg.voice, &default_model_dir())
                 .unwrap_or_else(|_| VoicePipeline::free_default())
         };
+        let store_path = voiceprint_store_path();
+        if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &default_model_dir()) {
+            voice.set_voice_auth(Some(auth));
+        }
         let mut owner = Self {
             session: Session::new(mode),
             backends: desktop_backends(),
@@ -91,6 +98,11 @@ impl Owner {
                     "voice_active": self.session.voice_active,
                     "local_only": self.voice.policy.local_only,
                     "onboarding": self.session.onboarding,
+                    "voice_auth": self.voice.voice_auth_status(
+                        VoiceprintStore::load(&voiceprint_store_path())
+                            .map(|s| s.len())
+                            .unwrap_or(0),
+                    ),
                 }),
             ),
             IpcMethod::Listen => {
@@ -254,8 +266,31 @@ impl Owner {
             Ok(push) => {
                 self.sync_hud();
                 if let Some(pcm) = push.utterance {
-                    match self.voice.transcribe_utterance(&pcm).await {
-                        Ok(text) => {
+                    match self.voice.transcribe_authorized_utterance(&pcm).await {
+                        Ok(AuthorizedTranscript::Rejected(decision)) => {
+                            self.session.active_speaker = None;
+                            self.session.finish_turn();
+                            self.sync_hud();
+                            IpcResponse::ok(
+                                id,
+                                json!({
+                                    "authorized": false,
+                                    "rejected": true,
+                                    "reason": decision.reason_str(),
+                                    "similarity": decision.similarity(),
+                                    "duration_ms": decision.duration_ms(),
+                                    "pill": self.pill().label(),
+                                    "barge_in": push.events.iter().any(|e| matches!(e, saiva_core::VoiceGateEvent::SpeechStarted)),
+                                }),
+                            )
+                        }
+                        Ok(AuthorizedTranscript::Authorized {
+                            text,
+                            speaker,
+                            similarity,
+                            via,
+                        }) => {
+                            self.session.active_speaker = speaker.clone();
                             self.session.last_transcript = Some(text.clone());
                             if self.session.onboarding {
                                 self.session.complete_onboarding();
@@ -276,6 +311,10 @@ impl Owner {
                                     IpcResponse::ok(
                                         id,
                                         json!({
+                                            "authorized": true,
+                                            "speaker": speaker,
+                                            "similarity": similarity,
+                                            "via": via,
                                             "transcript": text,
                                             "skipped_llm": log.skipped_llm,
                                             "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),

@@ -1,8 +1,14 @@
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
 use clap::{Parser, Subcommand};
-use saiva_brain::{download_model, local_model_catalog, AppConfig, HttpFetcher, RoutePlan};
+use saiva_brain::{
+    build_embedder, download_model, local_model_catalog, read_wav_pcm16, AppConfig, HttpFetcher,
+    RoutePlan, VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
+};
 use saiva_cli::{acp, mcp, tui};
-use saiva_core::ExecutionMode;
-use saiva_daemon::{client_call, run_daemon, Owner};
+use saiva_core::{ExecutionMode, SpeakerRole, VoiceGate, VoiceGateEvent};
+use saiva_daemon::{client_call, run_daemon, voiceprint_store_path, Owner};
 use saiva_protocol::{IpcMethod, IpcRequest};
 use serde_json::json;
 
@@ -55,12 +61,38 @@ enum Commands {
     },
     /// Enter Listening on the resident daemon.
     Listen,
+    /// Manage local voice authorization profiles (enroll, list, remove, status).
+    Voice {
+        #[command(subcommand)]
+        action: VoiceCmd,
+    },
 }
 
 #[derive(Subcommand)]
 enum ModelCmd {
     List,
     Download { id: String },
+}
+
+#[derive(Subcommand)]
+enum VoiceCmd {
+    /// Enroll a speaker voiceprint from microphone samples or 16-bit PCM WAV files.
+    Enroll {
+        name: String,
+        #[arg(long, default_value = "owner")]
+        role: String,
+        #[arg(long, default_value_t = 3)]
+        samples: usize,
+        /// Optional WAV file(s) to enroll from instead of live microphone capture.
+        #[arg(long)]
+        wav: Vec<PathBuf>,
+    },
+    /// List enrolled speaker voiceprints.
+    List,
+    /// Remove an enrolled speaker voiceprint by name or ID.
+    Remove { name: String },
+    /// Show voice authorization status.
+    Status,
 }
 
 // Keep every task on the thread that created the HUD windows. Win32 sends
@@ -188,6 +220,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .await;
             print_resp(cli.json, resp)
         }
+        Commands::Voice { action } => handle_voice_cmd(cli.json, action).await,
         Commands::Models { action } => match action {
             ModelCmd::List => {
                 let catalog = local_model_catalog();
@@ -240,4 +273,173 @@ fn print_json_or(as_json: bool, value: serde_json::Value, text: &str) -> Result<
 
 fn dirs_models() -> std::path::PathBuf {
     saiva_brain::default_model_dir()
+}
+
+async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String> {
+    let store_path = voiceprint_store_path();
+    let model_dir = dirs_models();
+    match action {
+        VoiceCmd::List => {
+            let store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
+            let items: Vec<serde_json::Value> = store
+                .profiles()
+                .iter()
+                .map(|p| {
+                    json!({
+                        "id": p.id,
+                        "name": p.name,
+                        "role": p.role,
+                        "samples": p.embeddings.len(),
+                        "dim": p.centroid.len(),
+                        "updated_at_unix": p.updated_at_unix,
+                    })
+                })
+                .collect();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&items).unwrap());
+            } else if items.is_empty() {
+                println!("No enrolled speakers in {}", store_path.display());
+            } else {
+                for p in store.profiles() {
+                    println!(
+                        "{}  role={}  samples={}  id={}",
+                        p.name,
+                        p.role,
+                        p.embeddings.len(),
+                        p.id
+                    );
+                }
+            }
+            Ok(())
+        }
+        VoiceCmd::Remove { name } => {
+            let mut store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
+            let removed = store.remove(&name);
+            if removed {
+                store.save(&store_path).map_err(|e| e.to_string())?;
+            }
+            print_json_or(
+                as_json,
+                json!({"removed": removed, "name": name, "remaining": store.len()}),
+                if removed {
+                    "removed speaker"
+                } else {
+                    "speaker not found"
+                },
+            )
+        }
+        VoiceCmd::Status => {
+            if let Ok(resp) =
+                client_call(IpcRequest::new("voice-status", IpcMethod::Status, json!({}))).await
+            {
+                if resp.ok {
+                    if let Some(va) = resp.result.as_ref().and_then(|r| r.get("voice_auth")) {
+                        return print_json_or(as_json, va.clone(), "voice_auth (live daemon)");
+                    }
+                }
+            }
+            let status =
+                if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &model_dir) {
+                    auth.status()
+                } else {
+                    let count = VoiceprintStore::load(&store_path)
+                        .map(|s| s.len())
+                        .unwrap_or(0);
+                    VoiceAuthStatus::disabled(count)
+                };
+            print_json_or(
+                as_json,
+                serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
+                "voice_auth (local)",
+            )
+        }
+        VoiceCmd::Enroll {
+            name,
+            role,
+            samples,
+            wav,
+        } => {
+            let parsed_role = SpeakerRole::parse(&role).ok_or_else(|| {
+                format!("invalid role '{role}' (expected owner, guest, or readonly)")
+            })?;
+            let cfg = VoiceAuthConfig::from_env(&store_path, &model_dir);
+            let mut embedder = build_embedder(&cfg).map_err(|e| e.to_string())?;
+            let mut embeddings = Vec::new();
+
+            if !wav.is_empty() {
+                for path in &wav {
+                    let pcm = read_wav_pcm16(path).map_err(|e| e.to_string())?;
+                    let emb = embedder.embed(&pcm).map_err(|e| e.to_string())?;
+                    embeddings.push(emb);
+                }
+            } else {
+                let target = samples.max(1);
+                let mut backends = saiva_windows::desktop_backends();
+                backends
+                    .audio
+                    .start_listen()
+                    .map_err(|e| e.to_string())?;
+                let mut gate = VoiceGate::new();
+                eprintln!(
+                    "Enrolling '{name}' ({parsed_role}) using '{}' embedder: speak {target} sample phrase(s) (>= 1.5s each)...",
+                    embedder.name()
+                );
+                let deadline = Instant::now() + Duration::from_secs(60 * target as u64);
+                while embeddings.len() < target && Instant::now() < deadline {
+                    let pcm = backends.audio.poll_capture_16k();
+                    if pcm.is_empty() {
+                        tokio::time::sleep(Duration::from_millis(20)).await;
+                        continue;
+                    }
+                    for event in gate.push(&pcm) {
+                        if let VoiceGateEvent::Utterance { pcm: utt } = event {
+                            let ms = (utt.len() as u64 * 1000) / saiva_core::SAMPLE_RATE_HZ as u64;
+                            if ms < cfg.min_utterance_ms {
+                                eprintln!(
+                                    "Sample too short ({ms}ms < {}ms); please speak a bit longer...",
+                                    cfg.min_utterance_ms
+                                );
+                                continue;
+                            }
+                            let emb = embedder.embed(&utt).map_err(|e| e.to_string())?;
+                            embeddings.push(emb);
+                            eprintln!("Captured sample {}/{target} ({ms}ms)", embeddings.len());
+                            if embeddings.len() >= target {
+                                break;
+                            }
+                        }
+                    }
+                }
+                let _ = backends.audio.stop_listen();
+                if embeddings.is_empty() {
+                    return Err("timed out waiting for speech samples during enrollment".into());
+                }
+            }
+
+            let mut store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
+            let profile = store
+                .enroll(&name, parsed_role, embeddings)
+                .map_err(|e| e.to_string())?;
+            store.save(&store_path).map_err(|e| e.to_string())?;
+            print_json_or(
+                as_json,
+                json!({
+                    "enrolled": true,
+                    "id": profile.id,
+                    "name": profile.name,
+                    "role": profile.role,
+                    "samples": profile.embeddings.len(),
+                    "backend": embedder.name(),
+                    "store": store_path,
+                }),
+                &format!(
+                    "enrolled '{}' (role={}, samples={}, id={})",
+                    profile.name,
+                    profile.role,
+                    profile.embeddings.len(),
+                    profile.id
+                ),
+            )
+        }
+    }
 }

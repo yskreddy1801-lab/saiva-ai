@@ -18,6 +18,7 @@ mod router;
 mod stt;
 mod tokenizer;
 mod voice;
+pub mod voice_auth;
 
 #[cfg(feature = "native-stt")]
 pub use asr_native::{tdt_step, TdtStep};
@@ -31,7 +32,7 @@ pub use config::{
 pub use dispatcher::{run_turn, TurnLog};
 pub use download::{download_model, sha256_hex, verify_sha256, HttpFetcher, ModelFetcher};
 pub use error::BrainError;
-pub use features::{nemo_log_mel, whisper_log_mel};
+pub use features::{fbank_80, fbank_80_raw, nemo_log_mel, whisper_log_mel};
 pub use live::{LiveProvider, LiveSession};
 pub use memlayer::{MemlayerClient, MemlayerConfig, MemlayerTurnEvent};
 pub use ort_runtime::{find_ort_dylib, route_engine};
@@ -42,4 +43,11 @@ pub use stt::{
     is_loopback_url, pcm16_to_wav, stt_from_config, FixtureAsr, GroqWhisper, LocalAsr, LoopbackStt,
     OnnxAsr, OpenAiStt, SttBackend,
 };
-pub use voice::{VoicePipeline, VoicePush};
+pub use voice::{AuthorizedTranscript, VoicePipeline, VoicePush};
+pub use voice_auth::{
+    build_embedder, cosine_similarity, env_truthy, l2_normalize, read_wav_pcm16,
+    LastSpeakerInfo, RejectReason, SpeakerEmbedder, SpeakerProfile, SpectralSpeakerEmbedder,
+    VerifiedVia, VoiceAuthConfig, VoiceAuthDecision, VoiceAuthMiddleware, VoiceAuthStatus,
+    VoiceprintStore, DEFAULT_VOICE_AUTH_MIN_MS, DEFAULT_VOICE_AUTH_THRESHOLD,
+    DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
+};

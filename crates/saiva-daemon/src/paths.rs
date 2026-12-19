@@ -23,9 +23,24 @@ pub fn lock_path() -> PathBuf {
     runtime_dir().join("runtime.lock")
 }
 
+pub fn voiceprint_store_path() -> PathBuf {
+    if let Ok(path) = std::env::var("SAIVA_VOICE_AUTH_STORE") {
+        if !path.trim().is_empty() {
+            return PathBuf::from(path);
+        }
+    }
+    runtime_dir().join("voiceprints.dat")
+}
+
 pub fn endpoint() -> String {
     #[cfg(windows)]
     {
+        if let Ok(dir) = std::env::var("SAIVA_RUNTIME_DIR") {
+            if !dir.trim().is_empty() {
+                let hash = fnv1a_64(dir.as_bytes());
+                return format!(r"\\.\pipe\saiva-{hash:016x}");
+            }
+        }
         r"\\.\pipe\saiva".into()
     }
     #[cfg(not(windows))]
@@ -35,6 +50,16 @@ pub fn endpoint() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+#[cfg(windows)]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        hash ^= b as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    hash
 }
 
 #[cfg(not(windows))]

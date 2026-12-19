@@ -56,7 +56,13 @@ pub fn execute_command(
         .and_then(|id| backends.accessibility.node(id).cloned());
     match session
         .gate
-        .evaluate(cmd, session.mode, origin, focused.as_ref())
+        .evaluate_with_speaker(
+            cmd,
+            session.mode,
+            origin,
+            focused.as_ref(),
+            session.active_speaker.as_ref(),
+        )
     {
         SafetyDecision::Deny { reason } => {
             if session.mode == ExecutionMode::Guide && cmd.acts_on_desktop() {

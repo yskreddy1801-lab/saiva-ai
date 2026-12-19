@@ -12,6 +12,7 @@ mod instant;
 mod mode;
 mod safety;
 mod session;
+mod speaker;
 mod takeover;
 mod traits;
 mod uia_dispatch;
@@ -35,6 +36,7 @@ pub use hud::{HudPill, TargetCue};
 pub use instant::{instant_command, session_reflex, SessionReflex};
 pub use mode::ExecutionMode;
 pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
+pub use speaker::{ActiveSpeaker, SpeakerRole};
 pub use session::{Session, SessionState, SessionStatus, TurnMemory, MAX_SESSION_MEMORY_TURNS, ONBOARDING_PROMPT};
 pub use takeover::{TakeoverAction, TakeoverEvent, TakeoverMonitor, ESC_DOUBLE_WINDOW_MS};
 pub use traits::{

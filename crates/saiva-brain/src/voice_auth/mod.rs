@@ -1,0 +1,577 @@
+mod embedder;
+mod store;
+
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+use saiva_core::{ActiveSpeaker, SAMPLE_RATE_HZ};
+use serde::{Deserialize, Serialize};
+
+use crate::error::BrainError;
+
+pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
+#[cfg(feature = "native-stt")]
+pub use embedder::OnnxSpeakerEmbedder;
+pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintStore};
+
+pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.62;
+pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 1_200;
+pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;
+
+#[derive(Debug, Clone)]
+pub struct VoiceAuthConfig {
+    pub enabled: bool,
+    pub backend: String,
+    pub model_path: PathBuf,
+    pub store_path: PathBuf,
+    pub threshold: f32,
+    pub min_utterance_ms: u64,
+    pub trust_window_secs: u64,
+}
+
+impl VoiceAuthConfig {
+    pub fn from_env(store_path: &Path, model_dir: &Path) -> Self {
+        let enabled = env_truthy("SAIVA_VOICE_AUTH");
+        let backend = std::env::var("SAIVA_VOICE_AUTH_BACKEND")
+            .ok()
+            .map(|s| s.trim().to_ascii_lowercase())
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "onnx".to_string());
+        let model_path = std::env::var("SAIVA_VOICE_AUTH_MODEL")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| model_dir.join("speaker_embed.onnx"));
+        let store_path = std::env::var("SAIVA_VOICE_AUTH_STORE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(|| store_path.to_path_buf());
+        let threshold = std::env::var("SAIVA_VOICE_AUTH_THRESHOLD")
+            .ok()
+            .and_then(|s| s.trim().parse::<f32>().ok())
+            .map(|v| v.clamp(0.0, 1.0))
+            .unwrap_or(DEFAULT_VOICE_AUTH_THRESHOLD);
+        let min_utterance_ms = std::env::var("SAIVA_VOICE_AUTH_MIN_MS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VOICE_AUTH_MIN_MS);
+        let trust_window_secs = std::env::var("SAIVA_VOICE_AUTH_TRUST_WINDOW_SECS")
+            .ok()
+            .and_then(|s| s.trim().parse::<u64>().ok())
+            .unwrap_or(DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS);
+        Self {
+            enabled,
+            backend,
+            model_path,
+            store_path,
+            threshold,
+            min_utterance_ms,
+            trust_window_secs,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum VerifiedVia {
+    Voiceprint,
+    TrustWindow,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RejectReason {
+    BelowThreshold,
+    TooShortUnauthenticated,
+    NoEnrolledSpeakers,
+    BackendUnavailable,
+    EmbedderError,
+}
+
+impl RejectReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::BelowThreshold => "below_threshold",
+            Self::TooShortUnauthenticated => "too_short_unauthenticated",
+            Self::NoEnrolledSpeakers => "no_enrolled_speakers",
+            Self::BackendUnavailable => "backend_unavailable",
+            Self::EmbedderError => "embedder_error",
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum VoiceAuthDecision {
+    Accepted {
+        speaker: ActiveSpeaker,
+        similarity: f32,
+        via: VerifiedVia,
+        duration_ms: u64,
+    },
+    Rejected {
+        reason: RejectReason,
+        best_similarity: Option<f32>,
+        best_candidate: Option<String>,
+        duration_ms: u64,
+        detail: String,
+    },
+}
+
+impl VoiceAuthDecision {
+    pub fn is_accepted(&self) -> bool {
+        matches!(self, Self::Accepted { .. })
+    }
+
+    pub fn duration_ms(&self) -> u64 {
+        match self {
+            Self::Accepted { duration_ms, .. } | Self::Rejected { duration_ms, .. } => *duration_ms,
+        }
+    }
+
+    pub fn similarity(&self) -> Option<f32> {
+        match self {
+            Self::Accepted { similarity, .. } => Some(*similarity),
+            Self::Rejected {
+                best_similarity, ..
+            } => *best_similarity,
+        }
+    }
+
+    pub fn reason_str(&self) -> Option<&'static str> {
+        match self {
+            Self::Accepted { .. } => None,
+            Self::Rejected { reason, .. } => Some(reason.as_str()),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LastSpeakerInfo {
+    pub id: String,
+    pub name: String,
+    pub role: saiva_core::SpeakerRole,
+    pub similarity: f32,
+    pub via: VerifiedVia,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct VoiceAuthStatus {
+    pub enabled: bool,
+    pub backend: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend_error: Option<String>,
+    pub enrolled_count: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_speaker: Option<LastSpeakerInfo>,
+    pub threshold: f32,
+    pub min_utterance_ms: u64,
+    pub trust_window_secs: u64,
+    pub accepted_count: u64,
+    pub rejected_count: u64,
+}
+
+impl VoiceAuthStatus {
+    pub fn disabled(enrolled_count: usize) -> Self {
+        Self {
+            enabled: false,
+            backend: "disabled".to_string(),
+            backend_error: None,
+            enrolled_count,
+            last_speaker: None,
+            threshold: DEFAULT_VOICE_AUTH_THRESHOLD,
+            min_utterance_ms: DEFAULT_VOICE_AUTH_MIN_MS,
+            trust_window_secs: DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
+            accepted_count: 0,
+            rejected_count: 0,
+        }
+    }
+}
+
+struct VerifiedSession {
+    speaker: ActiveSpeaker,
+    verified_at: Instant,
+    similarity: f32,
+}
+
+/// Opt-in local Voice Authorization middleware sitting between VoiceGate (VAD)
+/// and STT. Rejects unauthorized voices locally before any STT or LLM call.
+pub struct VoiceAuthMiddleware {
+    config: VoiceAuthConfig,
+    store: VoiceprintStore,
+    embedder: Option<Box<dyn SpeakerEmbedder>>,
+    backend_error: Option<String>,
+    last_verified: Option<VerifiedSession>,
+    last_speaker: Option<LastSpeakerInfo>,
+    accepted_count: u64,
+    rejected_count: u64,
+}
+
+impl VoiceAuthMiddleware {
+    /// Construct from environment variables. Returns `None` when `SAIVA_VOICE_AUTH`
+    /// is disabled (the default). When enabled with a missing ONNX model, logs an
+    /// actionable error and fails closed without crashing the daemon.
+    pub fn from_env(store_path: &Path, model_dir: &Path) -> Option<Self> {
+        let cfg = VoiceAuthConfig::from_env(store_path, model_dir);
+        if !cfg.enabled {
+            return None;
+        }
+        let store = match VoiceprintStore::load(&cfg.store_path) {
+            Ok(s) => s,
+            Err(err) => {
+                tracing::error!(
+                    store = %cfg.store_path.display(),
+                    error = %err,
+                    "failed to load voiceprint store; starting with empty store"
+                );
+                VoiceprintStore::new()
+            }
+        };
+        let (embedder, backend_error) = match build_embedder(&cfg) {
+            Ok(e) => (Some(e), None),
+            Err(err) => {
+                tracing::error!(
+                    backend = %cfg.backend,
+                    model = %cfg.model_path.display(),
+                    error = %err,
+                    "voice authorization enabled but speaker embedder failed to initialize; failing closed"
+                );
+                (None, Some(err.to_string()))
+            }
+        };
+        Some(Self {
+            config: cfg,
+            store,
+            embedder,
+            backend_error,
+            last_verified: None,
+            last_speaker: None,
+            accepted_count: 0,
+            rejected_count: 0,
+        })
+    }
+
+    /// Construct directly with a custom or test `SpeakerEmbedder`.
+    pub fn with_embedder(
+        config: VoiceAuthConfig,
+        store: VoiceprintStore,
+        embedder: Box<dyn SpeakerEmbedder>,
+    ) -> Self {
+        Self {
+            config,
+            store,
+            embedder: Some(embedder),
+            backend_error: None,
+            last_verified: None,
+            last_speaker: None,
+            accepted_count: 0,
+            rejected_count: 0,
+        }
+    }
+
+    /// Reload enrolled voiceprints from disk (e.g. after CLI enrollment).
+    pub fn reload_store(&mut self) -> Result<(), BrainError> {
+        self.store = VoiceprintStore::load(&self.config.store_path)?;
+        Ok(())
+    }
+
+    pub fn store(&self) -> &VoiceprintStore {
+        &self.store
+    }
+
+    pub fn config(&self) -> &VoiceAuthConfig {
+        &self.config
+    }
+
+    /// Verify a 16 kHz PCM16 speech segment at timestamp `now`.
+    pub fn verify(&mut self, pcm16: &[i16], now: Instant) -> VoiceAuthDecision {
+        let duration_ms = (pcm16.len() as u64 * 1000) / SAMPLE_RATE_HZ as u64;
+
+        if self.store.is_empty() {
+            self.rejected_count += 1;
+            tracing::warn!(
+                duration_ms,
+                reason = "no_enrolled_speakers",
+                "voice_auth rejected utterance: no enrolled speakers"
+            );
+            return VoiceAuthDecision::Rejected {
+                reason: RejectReason::NoEnrolledSpeakers,
+                best_similarity: None,
+                best_candidate: None,
+                duration_ms,
+                detail: "no speakers enrolled; run `saiva voice enroll <name>`".into(),
+            };
+        }
+
+        // Short command (< min_utterance_ms): use sliding trust window anchored
+        // to the last full voiceprint-verified speaker turn.
+        if duration_ms < self.config.min_utterance_ms {
+            let window = Duration::from_secs(self.config.trust_window_secs);
+            if let Some(ref verified) = self.last_verified {
+                if now.saturating_duration_since(verified.verified_at) <= window {
+                    let speaker = verified.speaker.clone();
+                    let similarity = verified.similarity;
+                    self.accepted_count += 1;
+                    self.last_speaker = Some(LastSpeakerInfo {
+                        id: speaker.id.clone(),
+                        name: speaker.name.clone(),
+                        role: speaker.role,
+                        similarity,
+                        via: VerifiedVia::TrustWindow,
+                    });
+                    tracing::info!(
+                        speaker = %speaker.name,
+                        role = %speaker.role,
+                        duration_ms,
+                        similarity,
+                        via = "trust_window",
+                        "voice_auth accepted short utterance via sliding trust window"
+                    );
+                    return VoiceAuthDecision::Accepted {
+                        speaker,
+                        similarity,
+                        via: VerifiedVia::TrustWindow,
+                        duration_ms,
+                    };
+                }
+            }
+            self.rejected_count += 1;
+            tracing::warn!(
+                duration_ms,
+                min_utterance_ms = self.config.min_utterance_ms,
+                reason = "too_short_unauthenticated",
+                "voice_auth rejected short utterance: no active verified trust window"
+            );
+            return VoiceAuthDecision::Rejected {
+                reason: RejectReason::TooShortUnauthenticated,
+                best_similarity: None,
+                best_candidate: None,
+                duration_ms,
+                detail: format!(
+                    "utterance too short ({duration_ms}ms < {}ms) without an active verified session",
+                    self.config.min_utterance_ms
+                ),
+            };
+        }
+
+        // Full utterance (>= min_utterance_ms): compute speaker embedding & match.
+        let Some(embedder) = self.embedder.as_mut() else {
+            self.rejected_count += 1;
+            let detail = self
+                .backend_error
+                .clone()
+                .unwrap_or_else(|| "speaker embedder backend unavailable".into());
+            tracing::warn!(
+                duration_ms,
+                reason = "backend_unavailable",
+                detail = %detail,
+                "voice_auth rejected utterance: backend unavailable"
+            );
+            return VoiceAuthDecision::Rejected {
+                reason: RejectReason::BackendUnavailable,
+                best_similarity: None,
+                best_candidate: None,
+                duration_ms,
+                detail,
+            };
+        };
+
+        let emb = match embedder.embed(pcm16) {
+            Ok(e) => e,
+            Err(err) => {
+                self.rejected_count += 1;
+                tracing::warn!(
+                    duration_ms,
+                    reason = "embedder_error",
+                    error = %err,
+                    "voice_auth rejected utterance: embedder error"
+                );
+                return VoiceAuthDecision::Rejected {
+                    reason: RejectReason::EmbedderError,
+                    best_similarity: None,
+                    best_candidate: None,
+                    duration_ms,
+                    detail: err.to_string(),
+                };
+            }
+        };
+
+        if let Some((profile, similarity)) = self.store.match_embedding(&emb) {
+            if similarity >= self.config.threshold {
+                let speaker = ActiveSpeaker {
+                    id: profile.id.clone(),
+                    name: profile.name.clone(),
+                    role: profile.role,
+                };
+                self.last_verified = Some(VerifiedSession {
+                    speaker: speaker.clone(),
+                    verified_at: now,
+                    similarity,
+                });
+                self.last_speaker = Some(LastSpeakerInfo {
+                    id: speaker.id.clone(),
+                    name: speaker.name.clone(),
+                    role: speaker.role,
+                    similarity,
+                    via: VerifiedVia::Voiceprint,
+                });
+                self.accepted_count += 1;
+                tracing::info!(
+                    speaker = %speaker.name,
+                    role = %speaker.role,
+                    duration_ms,
+                    similarity,
+                    threshold = self.config.threshold,
+                    via = "voiceprint",
+                    "voice_auth accepted utterance"
+                );
+                return VoiceAuthDecision::Accepted {
+                    speaker,
+                    similarity,
+                    via: VerifiedVia::Voiceprint,
+                    duration_ms,
+                };
+            }
+            self.rejected_count += 1;
+            let best_name = profile.name.clone();
+            tracing::warn!(
+                best_candidate = %best_name,
+                similarity,
+                threshold = self.config.threshold,
+                duration_ms,
+                reason = "below_threshold",
+                "voice_auth rejected utterance below cosine threshold"
+            );
+            return VoiceAuthDecision::Rejected {
+                reason: RejectReason::BelowThreshold,
+                best_similarity: Some(similarity),
+                best_candidate: Some(best_name),
+                duration_ms,
+                detail: format!(
+                    "speaker similarity {similarity:.3} below threshold {:.3}",
+                    self.config.threshold
+                ),
+            };
+        }
+
+        self.rejected_count += 1;
+        VoiceAuthDecision::Rejected {
+            reason: RejectReason::NoEnrolledSpeakers,
+            best_similarity: None,
+            best_candidate: None,
+            duration_ms,
+            detail: "no matching speaker profile".into(),
+        }
+    }
+
+    pub fn status(&self) -> VoiceAuthStatus {
+        let backend = self
+            .embedder
+            .as_ref()
+            .map(|e| e.name().to_string())
+            .unwrap_or_else(|| self.config.backend.clone());
+        VoiceAuthStatus {
+            enabled: self.config.enabled,
+            backend,
+            backend_error: self.backend_error.clone(),
+            enrolled_count: self.store.len(),
+            last_speaker: self.last_speaker.clone(),
+            threshold: self.config.threshold,
+            min_utterance_ms: self.config.min_utterance_ms,
+            trust_window_secs: self.config.trust_window_secs,
+            accepted_count: self.accepted_count,
+            rejected_count: self.rejected_count,
+        }
+    }
+}
+
+/// Build a speaker embedder according to `VoiceAuthConfig`.
+pub fn build_embedder(cfg: &VoiceAuthConfig) -> Result<Box<dyn SpeakerEmbedder>, BrainError> {
+    match cfg.backend.as_str() {
+        "spectral" | "fallback" | "pure_rust" => Ok(Box::new(SpectralSpeakerEmbedder::new())),
+        "onnx" => {
+            #[cfg(feature = "native-stt")]
+            {
+                Ok(Box::new(OnnxSpeakerEmbedder::load(&cfg.model_path)?))
+            }
+            #[cfg(not(feature = "native-stt"))]
+            {
+                Err(BrainError::Provider(
+                    "ONNX speaker embedder requires the `native-stt` feature; set SAIVA_VOICE_AUTH_BACKEND=spectral for pure-Rust fallback".into(),
+                ))
+            }
+        }
+        other => Err(BrainError::Provider(format!(
+            "unknown SAIVA_VOICE_AUTH_BACKEND '{other}' (expected 'onnx' or 'spectral')"
+        ))),
+    }
+}
+
+/// Read a 16-bit PCM WAV file (mono or stereo, resampled to 16 kHz mono if needed).
+pub fn read_wav_pcm16(path: &Path) -> Result<Vec<i16>, BrainError> {
+    let bytes = std::fs::read(path).map_err(|e| BrainError::Provider(e.to_string()))?;
+    if bytes.len() < 44 || &bytes[0..4] != b"RIFF" || &bytes[8..12] != b"WAVE" {
+        return Err(BrainError::Provider(format!(
+            "{} is not a valid RIFF WAVE file",
+            path.display()
+        )));
+    }
+    let mut pos = 12usize;
+    let mut channels = 1u16;
+    let mut sample_rate = 16_000u32;
+    let mut bits_per_sample = 16u16;
+    let mut data_slice: Option<&[u8]> = None;
+
+    while pos + 8 <= bytes.len() {
+        let chunk_id = &bytes[pos..pos + 4];
+        let chunk_len = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if pos + chunk_len > bytes.len() {
+            break;
+        }
+        if chunk_id == b"fmt " && chunk_len >= 16 {
+            let audio_fmt = u16::from_le_bytes(bytes[pos..pos + 2].try_into().unwrap());
+            if audio_fmt != 1 {
+                return Err(BrainError::Provider(format!(
+                    "unsupported WAV format {audio_fmt} (only PCM=1 supported)"
+                )));
+            }
+            channels = u16::from_le_bytes(bytes[pos + 2..pos + 4].try_into().unwrap());
+            sample_rate = u32::from_le_bytes(bytes[pos + 4..pos + 8].try_into().unwrap());
+            bits_per_sample = u16::from_le_bytes(bytes[pos + 14..pos + 16].try_into().unwrap());
+        } else if chunk_id == b"data" {
+            data_slice = Some(&bytes[pos..pos + chunk_len]);
+            break;
+        }
+        pos += chunk_len + (chunk_len % 2);
+    }
+
+    if bits_per_sample != 16 {
+        return Err(BrainError::Provider(format!(
+            "unsupported WAV bit depth {bits_per_sample} (expected 16-bit PCM)"
+        )));
+    }
+    let data = data_slice
+        .ok_or_else(|| BrainError::Provider("WAV file missing data chunk".into()))?;
+    let interleaved: Vec<i16> = data
+        .chunks_exact(2)
+        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .collect();
+    Ok(saiva_core::to_voice_gate_pcm(
+        &interleaved,
+        channels,
+        sample_rate,
+    ))
+}
+
+pub fn env_truthy(key: &str) -> bool {
+    std::env::var(key)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
+}
