@@ -80,6 +80,9 @@ pub trait OverlayHud: Send {
     }
     fn request_confirm(&mut self, summary: &str) -> Result<(), CoreError>;
     fn poll_confirm(&mut self) -> Option<(ConfirmDecision, saiva_protocol::Origin)>;
+    fn poll_toggle(&mut self) -> bool {
+        false
+    }
     fn draw_guide(&mut self, shape: &saiva_protocol::GuideShape) -> Result<(), CoreError>;
     fn clear_guide(&mut self) -> Result<(), CoreError>;
     fn exclude_from_capture(&self) -> bool;

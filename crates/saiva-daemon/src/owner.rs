@@ -1,4 +1,4 @@
-use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
+﻿use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
 use saiva_core::{
     execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
     ONBOARDING_PROMPT,
@@ -22,7 +22,7 @@ impl Owner {
     pub fn start(mode: ExecutionMode) -> Result<Self, DaemonError> {
         std::fs::create_dir_all(runtime_dir())?;
         let claim = DesktopClaim::acquire(lock_path())?;
-        let cfg = AppConfig::default();
+        let cfg = AppConfig::load_effective();
         let plan = RoutePlan::from_config(&cfg)?;
         let voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
             VoicePipeline::free_default()
@@ -104,10 +104,33 @@ impl Owner {
                 self.sync_hud();
                 IpcResponse::ok(req.id, json!({"stopped": true}))
             }
+            IpcMethod::Pause => {
+                self.session.pause();
+                let _ = self.backends.speech.interrupt();
+                let _ = self.backends.audio.interrupt_playback();
+                self.sync_hud();
+                IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "pill": self.pill().label(),
+                        "state": self.session.status(),
+                    }),
+                )
+            }
             IpcMethod::Resume => {
                 self.session.resume();
+                self.session.listen();
+                if !fixture_audio() {
+                    let _ = self.backends.audio.start_listen();
+                }
                 self.sync_hud();
-                IpcResponse::ok(req.id, json!({"state": self.session.status()}))
+                IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "pill": self.pill().label(),
+                        "state": self.session.status(),
+                    }),
+                )
             }
             IpcMethod::Observe => match self.backends.capture.capture() {
                 Ok(frame) => IpcResponse::ok(
@@ -176,14 +199,20 @@ impl Owner {
                 )
                 .await
                 {
-                    Ok(log) => IpcResponse::ok(
-                        req.id,
-                        json!({
-                            "skipped_llm": log.skipped_llm,
-                            "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),
-                            "pill": self.pill().label(),
-                        }),
-                    ),
+                    Ok(log) => {
+                        if let Some(last) = log.reports.last() {
+                            let _ = self.backends.hud.show_status(&last.detail);
+                        }
+                        self.sync_hud();
+                        IpcResponse::ok(
+                            req.id,
+                            json!({
+                                "skipped_llm": log.skipped_llm,
+                                "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),
+                                "pill": self.pill().label(),
+                            }),
+                        )
+                    }
                     Err(err) => IpcResponse::err(req.id, err.to_string()),
                 }
             }
@@ -269,13 +298,26 @@ impl Owner {
 
     pub async fn poll_local(&mut self) {
         for event in self.backends.hooks.poll() {
-            let _ = self.session.takeover.on_event(&event);
+            if self.session.handle_hook_event(&event) == saiva_core::TakeoverAction::HardStop {
+                let _ = self.backends.input.release_held();
+            }
         }
-        if self.session.takeover.stopped() {
-            self.session.stop();
-            let _ = self.backends.input.release_held();
-        } else if self.session.takeover.paused() {
-            self.session.pause();
+        if self.backends.hud.poll_toggle() {
+            if matches!(
+                self.session.state,
+                SessionState::Paused | SessionState::Idle | SessionState::Stopped
+            ) {
+                self.session.resume();
+                self.session.listen();
+                if !fixture_audio() {
+                    let _ = self.backends.audio.start_listen();
+                }
+            } else {
+                self.session.pause();
+                let _ = self.backends.speech.interrupt();
+                let _ = self.backends.audio.interrupt_playback();
+            }
+            self.sync_hud();
         }
         if self.session.state == saiva_core::SessionState::Confirming {
             if let Some((decision, origin)) = self.backends.hud.poll_confirm() {
@@ -324,6 +366,7 @@ impl Owner {
             if let Some(pcm) = push.utterance {
                 if let Ok(text) = self.voice.transcribe_utterance(&pcm).await {
                     self.session.last_transcript = Some(text.clone());
+                    let _ = self.backends.hud.show_status(&format!("\"{text}\""));
                     if self.session.onboarding {
                         self.session.complete_onboarding();
                         mark_onboarding_done();

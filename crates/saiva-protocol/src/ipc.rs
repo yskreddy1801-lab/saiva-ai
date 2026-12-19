@@ -32,6 +32,7 @@ pub enum IpcMethod {
     Status,
     Run,
     Stop,
+    Pause,
     Resume,
     Observe,
     Act,

@@ -4,7 +4,7 @@ use saiva_protocol::{Origin, SYNTHETIC_INPUT_MARKER};
 
 use crate::traits::ConfirmDecision;
 
-pub const PILL_W: i32 = 280;
+pub const PILL_W: i32 = 340;
 pub const PILL_H: i32 = 56;
 pub const CONFIRM_H: i32 = 120;
 

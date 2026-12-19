@@ -31,11 +31,15 @@ enum Commands {
         text: String,
         #[arg(long, default_value = "dry_run")]
         mode: String,
-        #[arg(long, default_value = "fake:demo")]
-        provider: String,
+        #[arg(long)]
+        provider: Option<String>,
     },
     /// Show daemon / session status.
     Status,
+    /// Pause the current session.
+    Pause,
+    /// Resume the resident daemon into Listening.
+    Resume,
     /// Stop the current session.
     Stop,
     /// Open the ratatui console.
@@ -87,8 +91,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             mode,
             provider,
         } => {
-            let mut cfg = AppConfig::default();
-            cfg.routing.brain = provider;
+            let mut cfg = AppConfig::load_effective();
+            if let Some(p) = provider {
+                cfg.routing.brain = p;
+            }
             let _plan = RoutePlan::from_config(&cfg).map_err(|e| e.to_string())?;
             if let Ok(resp) = client_call(IpcRequest::new(
                 "run",
@@ -119,6 +125,30 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
             let resp = owner
                 .handle(IpcRequest::new("status", IpcMethod::Status, json!({})))
+                .await;
+            print_resp(cli.json, resp)
+        }
+        Commands::Pause => {
+            if let Ok(resp) =
+                client_call(IpcRequest::new("pause", IpcMethod::Pause, json!({}))).await
+            {
+                return print_resp(cli.json, resp);
+            }
+            print_json_or(
+                cli.json,
+                json!({"paused": true, "daemon": false}),
+                "paused",
+            )
+        }
+        Commands::Resume => {
+            if let Ok(resp) =
+                client_call(IpcRequest::new("resume", IpcMethod::Resume, json!({}))).await
+            {
+                return print_resp(cli.json, resp);
+            }
+            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
+            let resp = owner
+                .handle(IpcRequest::new("resume", IpcMethod::Resume, json!({})))
                 .await;
             print_resp(cli.json, resp)
         }

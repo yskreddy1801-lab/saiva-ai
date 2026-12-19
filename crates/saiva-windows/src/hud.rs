@@ -21,7 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, PeekMessageW,
     RegisterClassW, RegisterWindowMessageW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
     UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    HTTRANSPARENT, HWND_TOPMOST, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOWNOACTIVATE, ULW_ALPHA,
     UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW,
     WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
@@ -41,6 +41,7 @@ struct HudInner {
     decision: Option<(ConfirmDecision, Origin)>,
     cue: Option<TargetCue>,
     drawings: Vec<GuideShape>,
+    toggle_requested: bool,
 }
 
 pub struct WindowsHud {
@@ -160,6 +161,15 @@ impl OverlayHud for WindowsHud {
         self.inner.lock().unwrap().decision.take()
     }
 
+    fn poll_toggle(&mut self) -> bool {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                pump(self.hwnd, &self.inner, &self.tray);
+            }
+        }
+        std::mem::take(&mut self.inner.lock().unwrap().toggle_requested)
+    }
+
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.push(shape.clone());
         let confirm = self.inner.lock().unwrap().pending.is_some();
@@ -194,13 +204,15 @@ unsafe fn create_layered_hud() -> windows::core::Result<HWND> {
     };
     unsafe {
         RegisterClassW(&class);
+        let screen_w = GetSystemMetrics(SM_CXSCREEN).max(PILL_W);
+        let x = (screen_w - PILL_W) / 2;
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             w!("SaiVaHud"),
             w!("SaiVa"),
             WS_POPUP,
-            40,
-            40,
+            x,
+            14,
             PILL_W,
             PILL_H,
             None,
@@ -273,9 +285,16 @@ fn handle_click(hwnd: HWND, lparam: LPARAM, inner: &Arc<Mutex<HudInner>>) {
     let x = (lparam.0 as u32 & 0xffff) as i16 as i32;
     let y = ((lparam.0 as u32 >> 16) & 0xffff) as i16 as i32;
     let mut state = inner.lock().unwrap();
-    if let Some(decision) = physical_confirm_decision(x, y, state.pending.is_some(), extra) {
-        state.decision = Some(decision);
-        state.pending = None;
+    if state.pending.is_some() && y >= PILL_H {
+        if let Some(decision) = physical_confirm_decision(x, y, true, extra) {
+            state.decision = Some(decision);
+            state.pending = None;
+        }
+    } else if (0..PILL_W).contains(&x)
+        && (0..PILL_H).contains(&y)
+        && extra != saiva_protocol::SYNTHETIC_INPUT_MARKER
+    {
+        state.toggle_requested = true;
     }
     let _ = hwnd;
 }
@@ -304,8 +323,10 @@ unsafe extern "system" fn wnd_proc(
         unsafe {
             let _ = ScreenToClient(hwnd, &mut pt);
         }
-        return if saiva_core::confirm_card_hit(pt.x, pt.y, pending) != saiva_core::ConfirmHit::Miss
-        {
+        let in_pill = (0..PILL_W).contains(&pt.x) && (0..PILL_H).contains(&pt.y);
+        let in_confirm =
+            saiva_core::confirm_card_hit(pt.x, pt.y, pending) != saiva_core::ConfirmHit::Miss;
+        return if in_pill || in_confirm {
             LRESULT(HTCLIENT as isize)
         } else {
             LRESULT(HTTRANSPARENT as isize)
@@ -333,8 +354,9 @@ unsafe extern "system" fn overlay_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-const PILL_ALPHA: f32 = 235.0;
-const BG: [f32; 3] = [30.0, 30.0, 34.0]; // RGB of the dark pill surface
+const PILL_ALPHA: f32 = 238.0;
+const BG: [f32; 3] = [22.0, 24.0, 30.0]; // Sleek dark slate surface
+const CHIP_BG: [f32; 3] = [44.0, 48.0, 62.0]; // Subtle right-side button chip
 
 fn state_dot_color(pill: &str) -> [f32; 3] {
     match pill {
@@ -343,18 +365,17 @@ fn state_dot_color(pill: &str) -> [f32; 3] {
         "Acting" => [167.0, 139.0, 250.0],   // violet
         "Confirm" => [251.0, 191.0, 36.0],   // amber
         "Paused" => [148.0, 163.0, 184.0],   // slate
-        _ => [100.0, 116.0, 139.0],          // idle slate
+        _ => [100.0, 116.0, 139.0],          // idle dim
     }
 }
 
-/// Signed-distance coverage of a rounded rectangle (1 = inside, 0 = outside).
-fn rounded_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
-    let dx = (x - w / 2.0).abs() - (w / 2.0 - r);
-    let dy = (y - h / 2.0).abs() - (h / 2.0 - r);
+/// Signed distance to a rounded rectangle centered at (cx, cy). Negative = inside.
+fn rounded_sdf(x: f32, y: f32, cx: f32, cy: f32, w: f32, h: f32, r: f32) -> f32 {
+    let dx = (x - cx).abs() - (w / 2.0 - r);
+    let dy = (y - cy).abs() - (h / 2.0 - r);
     let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
     let inside = dx.max(dy).min(0.0);
-    let dist = outside + inside - r;
-    (0.5 - dist).clamp(0.0, 1.0)
+    outside + inside - r
 }
 
 fn circle_coverage(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
@@ -400,13 +421,10 @@ unsafe fn draw_text(
     }
 }
 
-/// Skydive-style floating pill: rounded, dark translucent surface, state dot,
-/// "SaiVa · <state>" title in Segoe UI, optional status subtitle, and the
-/// Confirm / Cancel row while a confirmation is pending.
-///
-/// GDI text drawing writes zero into the alpha byte of every pixel it touches,
-/// so the glyphs are recovered from their luminance against a known background
-/// before the surface is premultiplied for UpdateLayeredWindow.
+/// Skydive-style floating pill positioned top-center: rounded dark translucent
+/// surface with subtle 1px border, glowing state dot, "SaiVa · <State>" header,
+/// live transcript / action subtitle, clickable Pause/Listen chip, and
+/// physical-click-only Confirm / Cancel card when pending.
 unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<HudInner>>) {
     let screen = unsafe { GetDC(None) };
     let mem = unsafe { CreateCompatibleDC(Some(screen)) };
@@ -443,7 +461,6 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     }
     let count = (width * height) as usize;
     let pixels = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, count * 4) };
-    // Known opaque background (BGRA) with alpha 255 so GDI output is predictable.
     for px in pixels.as_chunks_mut::<4>().0 {
         px[0] = BG[2] as u8;
         px[1] = BG[1] as u8;
@@ -464,15 +481,27 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     }
     let title_font = unsafe { make_font(16, FW_SEMIBOLD.0 as i32) };
     let sub_font = unsafe { make_font(12, FW_NORMAL.0 as i32) };
+    let chip_font = unsafe { make_font(12, FW_SEMIBOLD.0 as i32) };
     let text_flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
-    let text_left = 40;
+
+    let chip_w = 64;
+    let chip_h = 26;
+    let chip_x = width - chip_w - 14;
+    let chip_y = (PILL_H - chip_h) / 2;
+    let chip_label = match pill.as_str() {
+        "Paused" | "Idle" => "Listen",
+        _ => "Pause",
+    };
+
+    let text_left = 42;
+    let text_right = chip_x - 10;
     let has_sub = !status.is_empty() && status != pill;
     let title = format!("SaiVa  \u{00B7}  {pill}");
-    let (title_top, title_bottom) = if has_sub { (6, 30) } else { (0, PILL_H) };
+    let (title_top, title_bottom) = if has_sub { (7, 29) } else { (0, PILL_H) };
     let mut title_rect = RECT {
         left: text_left,
         top: title_top,
-        right: width - 14,
+        right: text_right,
         bottom: title_bottom,
     };
     unsafe {
@@ -481,43 +510,91 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     if has_sub {
         let mut sub_rect = RECT {
             left: text_left,
-            top: 30,
-            right: width - 14,
-            bottom: PILL_H - 4,
+            top: 29,
+            right: text_right,
+            bottom: PILL_H - 5,
         };
         unsafe {
-            draw_text(mem, &status, &mut sub_rect, sub_font, 0x00C8C8C8, text_flags);
+            draw_text(mem, &status, &mut sub_rect, sub_font, 0x00B8C0CC, text_flags);
         }
     }
-    if pending.is_some() {
+    let mut chip_rect = RECT {
+        left: chip_x,
+        top: chip_y,
+        right: chip_x + chip_w,
+        bottom: chip_y + chip_h,
+    };
+    unsafe {
+        draw_text(
+            mem,
+            chip_label,
+            &mut chip_rect,
+            chip_font,
+            0x00E8EEF5,
+            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+        );
+    }
+    if let Some(summary) = pending.as_ref() {
+        let mut sum_rect = RECT {
+            left: 16,
+            top: PILL_H + 2,
+            right: width - 16,
+            bottom: PILL_H + 26,
+        };
+        unsafe {
+            draw_text(
+                mem,
+                summary,
+                &mut sum_rect,
+                sub_font,
+                0x00E2E8F0,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+            );
+        }
         let half = width / 2;
         let mut confirm_rect = RECT {
             left: 0,
-            top: PILL_H + 24,
+            top: PILL_H + 26,
             right: half,
             bottom: height,
         };
         let mut cancel_rect = RECT {
             left: half,
-            top: PILL_H + 24,
+            top: PILL_H + 26,
             right: width,
             bottom: height,
         };
         unsafe {
-            draw_text(mem, "Confirm", &mut confirm_rect, title_font, 0x0024BFFB, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
-            draw_text(mem, "Cancel", &mut cancel_rect, title_font, 0x00C8C8C8, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            draw_text(
+                mem,
+                "Confirm",
+                &mut confirm_rect,
+                title_font,
+                0x0024BFFB,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+            draw_text(
+                mem,
+                "Cancel",
+                &mut cancel_rect,
+                title_font,
+                0x00C8C8C8,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
         }
     }
 
-    // Recover glyph coverage, round the corners, paint the state dot, premultiply.
     let radius = if pending.is_some() {
         18.0
     } else {
         PILL_H as f32 / 2.0
     };
     let dot = state_dot_color(&pill);
-    let (dot_cx, dot_cy, dot_r) = (22.0f32, PILL_H as f32 / 2.0, 6.0f32);
+    let (dot_cx, dot_cy, dot_r, glow_r) = (22.0f32, PILL_H as f32 / 2.0, 5.5f32, 13.5f32);
+    let chip_cx = chip_x as f32 + chip_w as f32 / 2.0;
+    let chip_cy = chip_y as f32 + chip_h as f32 / 2.0;
     let bg_lum = 0.299 * BG[0] + 0.587 * BG[1] + 0.114 * BG[2];
+
     for y in 0..height {
         for x in 0..width {
             let i = ((y * width + x) * 4) as usize;
@@ -526,22 +603,49 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
             let r = pixels[i + 2] as f32;
             let a = pixels[i + 3];
             let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
-            let shape = rounded_coverage(fx, fy, width as f32, height as f32, radius);
-            let mut rgb = [r, g, b];
-            if a == 0 {
-                // Touched by GDI text: rebuild coverage from luminance.
-                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
-                let cov = ((lum - bg_lum) / (255.0 - bg_lum)).clamp(0.0, 1.0);
-                for k in 0..3 {
-                    rgb[k] = BG[k] * (1.0 - cov) + 255.0 * cov;
+            let dist = rounded_sdf(
+                fx,
+                fy,
+                width as f32 / 2.0,
+                height as f32 / 2.0,
+                width as f32,
+                height as f32,
+                radius,
+            );
+            let shape = (0.5 - dist).clamp(0.0, 1.0);
+
+            let chip_d = rounded_sdf(
+                fx,
+                fy,
+                chip_cx,
+                chip_cy,
+                chip_w as f32,
+                chip_h as f32,
+                chip_h as f32 / 2.0,
+            );
+            let chip_cov = (0.5 - chip_d).clamp(0.0, 1.0);
+            let mut rgb = [
+                BG[0] * (1.0 - chip_cov) + CHIP_BG[0] * chip_cov,
+                BG[1] * (1.0 - chip_cov) + CHIP_BG[1] * chip_cov,
+                BG[2] * (1.0 - chip_cov) + CHIP_BG[2] * chip_cov,
+            ];
+            if chip_d > -1.2 && chip_d <= 0.3 {
+                for c_ch in &mut rgb {
+                    *c_ch = *c_ch * 0.85 + 255.0 * 0.15;
                 }
-                // Tinted glyphs (amber Confirm label): keep GDI hue when clearly coloured.
-                if cov > 0.2 && (r - b).abs() > 40.0 {
-                    rgb = [
-                        (r / cov).min(255.0),
-                        (g / cov).min(255.0),
-                        (b / cov).min(255.0),
-                    ];
+            }
+
+            if dist > -1.4 && dist <= 0.2 {
+                for c_ch in &mut rgb {
+                    *c_ch = *c_ch * 0.86 + 255.0 * 0.14;
+                }
+            }
+
+            let dd = ((fx - dot_cx).powi(2) + (fy - dot_cy).powi(2)).sqrt();
+            if dd < glow_r {
+                let glow = 0.42 * (1.0 - dd / glow_r).powi(2);
+                for k in 0..3 {
+                    rgb[k] = rgb[k] * (1.0 - glow) + dot[k] * glow;
                 }
             }
             let dc = circle_coverage(fx, fy, dot_cx, dot_cy, dot_r);
@@ -550,6 +654,23 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
                     rgb[k] = rgb[k] * (1.0 - dc) + dot[k] * dc;
                 }
             }
+
+            if a == 0 {
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                let cov = ((lum - bg_lum) / (255.0 - bg_lum)).clamp(0.0, 1.0);
+                let mut glyph = [255.0, 255.0, 255.0];
+                if cov > 0.2 && (r - b).abs() > 40.0 {
+                    glyph = [
+                        (r / cov).min(255.0),
+                        (g / cov).min(255.0),
+                        (b / cov).min(255.0),
+                    ];
+                }
+                for k in 0..3 {
+                    rgb[k] = rgb[k] * (1.0 - cov) + glyph[k] * cov;
+                }
+            }
+
             let alpha = PILL_ALPHA * shape;
             let pm = alpha / 255.0;
             pixels[i] = (rgb[2] * pm).round().clamp(0.0, 255.0) as u8;
@@ -587,6 +708,7 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
         SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(title_font.0));
         let _ = DeleteObject(HGDIOBJ(sub_font.0));
+        let _ = DeleteObject(HGDIOBJ(chip_font.0));
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);

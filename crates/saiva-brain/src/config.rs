@@ -146,6 +146,58 @@ impl AppConfig {
         Ok(cfg)
     }
 
+    /// Default path for the user's SaiVa configuration file.
+    pub fn default_config_path() -> std::path::PathBuf {
+        if let Ok(path) = std::env::var("SAIVA_CONFIG") {
+            return path.into();
+        }
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .unwrap_or_else(|_| ".".into());
+        std::path::PathBuf::from(home).join(".saiva").join("config.toml")
+    }
+
+    /// Load ~/.saiva/config.toml if present (otherwise defaults) and apply
+    /// environment overrides such as OPENAI_API_KEY and SAIVA_BRAIN.
+    pub fn load_effective() -> Self {
+        let path = Self::default_config_path();
+        let mut cfg = if path.exists() {
+            Self::load(&path).unwrap_or_default()
+        } else {
+            Self::default()
+        };
+        cfg.apply_env_overrides();
+        cfg
+    }
+
+    pub fn apply_env_overrides(&mut self) {
+        let openai_key = std::env::var("OPENAI_API_KEY").ok();
+        let brain_override = std::env::var("SAIVA_BRAIN").ok();
+        self.apply_env_with(openai_key.as_deref(), brain_override.as_deref());
+    }
+
+    pub fn apply_env_with(
+        &mut self,
+        openai_key: Option<&str>,
+        brain_override: Option<&str>,
+    ) {
+        if let Some(brain) = brain_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.routing.brain = brain.to_string();
+        } else if self.routing.brain == "fake:demo"
+            && openai_key.is_some_and(|k| !k.trim().is_empty())
+        {
+            self.routing.brain = "openai:gpt-4o-mini".into();
+        }
+        let provider = self.binding(Role::Brain).provider().to_string();
+        if matches!(
+            provider.as_str(),
+            "openai" | "openrouter" | "groq" | "deepseek"
+        ) && !self.voice.wake_word
+        {
+            self.voice.local_only = false;
+        }
+    }
+
     pub fn binding(&self, role: Role) -> RoleBinding {
         let spec = match role {
             Role::Speech => &self.routing.speech,
@@ -178,5 +230,30 @@ brain = "openai:gpt"
 api_key = "sk-secret"
 "#;
         assert!(AppConfig::parse(text).is_err());
+    }
+
+    #[test]
+    fn openai_key_auto_selects_gpt_4o_mini_and_enables_external_provider() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test-not-logged"), None);
+        assert_eq!(cfg.routing.brain, "openai:gpt-4o-mini");
+        assert!(!cfg.voice.local_only);
+    }
+
+    #[test]
+    fn empty_openai_key_keeps_demo_and_local_only() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("   "), None);
+        assert_eq!(cfg.routing.brain, "fake:demo");
+        assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn brain_override_respects_wake_word_local_only() {
+        let mut cfg = AppConfig::default();
+        cfg.voice.wake_word = true;
+        cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4o"));
+        assert_eq!(cfg.routing.brain, "openai:gpt-4o");
+        assert!(cfg.voice.local_only);
     }
 }
