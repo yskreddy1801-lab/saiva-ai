@@ -7,7 +7,7 @@ async fn instant_command_skips_the_llm() {
     let fake = FakeDesktop::default();
     let mut backends = fake.into_backends();
     let mut session = Session::new(ExecutionMode::DryRun);
-    let log = run_turn(&plan, &mut session, &mut backends, "scroll down", None)
+    let log = run_turn(&plan, &mut session, &mut backends, "copy", None)
         .await
         .unwrap();
     assert!(log.skipped_llm);

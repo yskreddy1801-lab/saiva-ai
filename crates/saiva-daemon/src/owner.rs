@@ -1,4 +1,4 @@
-﻿use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
+use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
 use saiva_core::{
     execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
     ONBOARDING_PROMPT,
@@ -209,6 +209,9 @@ impl Owner {
                             json!({
                                 "skipped_llm": log.skipped_llm,
                                 "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),
+                                "failures": log.failures,
+                                "session_memory": log.memory_context,
+                                "memory_turns": self.session.memory.len(),
                                 "pill": self.pill().label(),
                             }),
                         )

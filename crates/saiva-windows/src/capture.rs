@@ -36,7 +36,8 @@ use crate::dpi::enable_thread_dpi;
 use crate::jpeg::encode_jpeg_wic;
 use crate::private::{matching_hwnds, PrivateTarget};
 
-const MAX_EDGE: u32 = 1920;
+/// Longest edge of the JPEG sent to the vision planner (downscaled for speed).
+const MAX_EDGE: u32 = 1024;
 
 pub struct WindowsCapture {
     private: Option<PrivateTarget>,
@@ -106,9 +107,11 @@ fn finish_frame(
     }
     let (nw, nh, scaled) = scale_to_max_edge(&pixels, width as u32, height as u32, MAX_EDGE);
     let jpeg = encode_jpeg_wic(&scaled, nw, nh)?;
+    // Report the real desktop size (virtual-screen pixels), not the downscaled
+    // JPEG size, so click/move/scroll coordinates stay in desktop pixels.
     Ok(CapturedFrame {
-        width: nw,
-        height: nh,
+        width: width.max(0) as u32,
+        height: height.max(0) as u32,
         jpeg,
         private_mode: private.is_some(),
     })

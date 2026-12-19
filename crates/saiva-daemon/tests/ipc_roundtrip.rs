@@ -8,6 +8,8 @@ async fn daemon_ipc_round_trip_status_voice_and_run() {
     let dir = tempfile::tempdir().unwrap();
     std::env::set_var("SAIVA_RUNTIME_DIR", dir.path());
     std::env::set_var("SAIVA_STT", "fixture");
+    // Keep the brain offline and deterministic regardless of OPENAI_API_KEY.
+    std::env::set_var("SAIVA_BRAIN", "fake:demo");
     let server = tokio::spawn(async move {
         let _ = run_daemon(ExecutionMode::DryRun).await;
     });
@@ -53,12 +55,13 @@ async fn daemon_ipc_round_trip_status_voice_and_run() {
     assert!(done.ok, "{done:?}");
     let voice = done.result.unwrap();
     assert_eq!(voice["transcript"], "scroll down");
-    assert_eq!(voice["skipped_llm"], true);
+    // "scroll down" now goes to the AI brain, which plans it with screen context.
+    assert_eq!(voice["skipped_llm"], false);
 
     let run = client_call(IpcRequest::new(
         "3",
         IpcMethod::Run,
-        json!({"text": "scroll down", "mode": "dry_run"}),
+        json!({"text": "copy", "mode": "dry_run"}),
     ))
     .await
     .unwrap();

@@ -125,12 +125,51 @@ fn looks_like_executable(t: &str) -> bool {
         .any(|ext| lower.ends_with(ext))
 }
 
+/// Common top-level domains used to recognise bare website hostnames.
+const COMMON_TLDS: &[&str] = &[
+    "com", "org", "net", "io", "ai", "dev", "app", "co", "edu", "gov", "in", "uk", "us", "ca",
+    "de", "fr", "jp", "au", "me", "tv", "gg", "xyz", "cloud", "site", "online", "tech", "info",
+    "biz", "live",
+];
+
+fn is_valid_host_label(label: &str) -> bool {
+    !label.is_empty()
+        && !label.starts_with('-')
+        && !label.ends_with('-')
+        && label.chars().all(|c| c.is_ascii_alphanumeric() || c == '-')
+}
+
+/// True for a bare hostname (optionally with path/query/port) that has no
+/// spaces, e.g. `outlook.com`, `www.google.com`, `github.com/openai`.
 fn looks_like_domain(t: &str) -> bool {
-    !t.contains(' ')
-        && t.contains('.')
-        && t.rsplit('.')
-            .next()
-            .is_some_and(|tld| tld.len() >= 2 && tld.chars().all(|c| c.is_ascii_alphabetic()))
+    if t.contains(' ') || t.contains('\\') || looks_like_executable(t) {
+        return false;
+    }
+    let host = t.split(['/', '?', '#']).next().unwrap_or(t);
+    let host = host.split(':').next().unwrap_or(host);
+    let parts: Vec<&str> = host.split('.').collect();
+    if parts.len() < 2 || !parts.iter().all(|p| is_valid_host_label(p)) {
+        return false;
+    }
+    let tld = parts[parts.len() - 1].to_ascii_lowercase();
+    COMMON_TLDS.contains(&tld.as_str())
+}
+
+/// Normalize explicit HTTP(S) URLs, `www.` hostnames, and bare domains with
+/// common TLDs (e.g. `outlook.com`, `google.com/search`) to a launchable URL.
+pub fn normalize_web_target(target: &str) -> Option<String> {
+    let cleaned = clean_target(target);
+    if cleaned.is_empty() || cleaned.contains(' ') || cleaned.contains('\\') {
+        return None;
+    }
+    let lower = cleaned.to_ascii_lowercase();
+    if lower.starts_with("http://") || lower.starts_with("https://") {
+        return Some(cleaned);
+    }
+    if looks_like_domain(&cleaned) {
+        return Some(format!("https://{cleaned}"));
+    }
+    None
 }
 
 /// One installed Start Menu / Store entry.
@@ -271,16 +310,17 @@ pub fn open_target(target: &str) -> Result<(), CoreError> {
         return Err(CoreError::Backend("open: empty target".into()));
     }
 
-    // URLs, protocol handlers (ms-settings:, mailto:, ...), paths, explicit executables.
+    // Bare domains (outlook.com, www.google.com, github.com/user) and HTTP(S) URLs.
+    if let Some(url) = normalize_web_target(&cleaned) {
+        return shell_open(&url);
+    }
+
+    // Protocol handlers (ms-settings:, mailto:, ...), paths, explicit executables.
     if looks_like_url_or_protocol(&cleaned) || looks_like_path(&cleaned) {
         return shell_open(&cleaned);
     }
-    if looks_like_executable(&cleaned) {
-        if try_shell_open(&cleaned) {
-            return Ok(());
-        }
-    } else if looks_like_domain(&cleaned) {
-        return shell_open(&format!("https://{cleaned}"));
+    if looks_like_executable(&cleaned) && try_shell_open(&cleaned) {
+        return Ok(());
     }
 
     // Start Menu / Store apps by spoken name (handles Teams, WhatsApp, Spotify, VS Code...).
@@ -389,5 +429,34 @@ mod tests {
         assert!(looks_like_executable("calc.exe"));
         assert!(looks_like_domain("google.com"));
         assert!(!looks_like_domain("Microsoft Teams"));
+    }
+
+    #[test]
+    fn normalizes_bare_domains_to_https_urls() {
+        assert_eq!(
+            normalize_web_target("outlook.com"),
+            Some("https://outlook.com".into())
+        );
+        assert_eq!(
+            normalize_web_target("google.com."),
+            Some("https://google.com".into())
+        );
+        assert_eq!(
+            normalize_web_target("www.outlook.com"),
+            Some("https://www.outlook.com".into())
+        );
+        assert_eq!(
+            normalize_web_target("github.com/openai"),
+            Some("https://github.com/openai".into())
+        );
+        assert_eq!(
+            normalize_web_target("https://outlook.com"),
+            Some("https://outlook.com".into())
+        );
+        assert_eq!(normalize_web_target("calc.exe"), None);
+        assert_eq!(normalize_web_target("Microsoft Teams"), None);
+        assert_eq!(normalize_web_target("website outlook.com"), None);
+        assert_eq!(normalize_web_target("C:\\Windows\\notepad.exe"), None);
+        assert_eq!(normalize_web_target("notepad"), None);
     }
 }

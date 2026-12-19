@@ -1,7 +1,7 @@
 use futures_util::StreamExt;
 use saiva_core::{
-    execute_command, instant_command, CoreError, DesktopBackends, ExecOutcome, ExecReport,
-    ExecutionMode, Session, SessionState,
+    execute_command, instant_command, session_reflex, CoreError, DesktopBackends, ExecOutcome,
+    ExecReport, ExecutionMode, Session, SessionReflex, SessionState, TurnMemory,
 };
 use saiva_protocol::{Command, Origin, ParseOutcome, StreamingLineParser};
 
@@ -12,13 +12,17 @@ use crate::router::{local_decide_addressed, RoutePlan};
 /// Maximum observe -> act -> re-observe iterations per user request.
 pub const MAX_STEPS: usize = 6;
 /// Time for the UI to settle after actions before the next observation.
-const SETTLE_MS: u64 = 600;
+const SETTLE_MS: u64 = 250;
 
 #[derive(Debug, Default)]
 pub struct TurnLog {
     pub reports: Vec<ExecReport>,
     pub rejected: Vec<String>,
     pub skipped_llm: bool,
+    /// Action failures and rejected planner lines seen during this turn.
+    pub failures: Vec<String>,
+    /// Session-memory context from earlier turns that was given to the planner.
+    pub memory_context: String,
 }
 
 /// What one planner step produced.
@@ -27,14 +31,20 @@ struct StepResult {
     acted: bool,
     done: bool,
     interrupted: bool,
+    failed: bool,
     commands: usize,
+    failures: Vec<String>,
+    rejected: Vec<String>,
 }
 
-/// Instant local commands skip the LLM. Everything else runs a multi-step
-/// observe -> act -> re-observe loop: each step sends a fresh screenshot plus
-/// accessibility labels (with #id and screen coordinates) to the planner,
-/// executes the returned commands, and re-observes unless the planner said
-/// done or performed no UI actions.
+/// Unambiguous local reflexes (`stop`, `pause`, `resume`, `confirm`,
+/// `cancel`, `copy`, `paste`, `undo`, `redo`, `press enter`,
+/// `press escape`) run without the LLM. Every other natural-language request
+/// runs a multi-step observe -> act -> re-observe loop: each step sends a fresh
+/// screenshot plus accessibility labels (with #id and screen coordinates) and
+/// the recent session history to the planner, executes the returned commands,
+/// feeds any action failure back to the planner, and re-observes unless the
+/// planner said done or performed no UI actions.
 pub async fn run_turn(
     plan: &RoutePlan,
     session: &mut Session,
@@ -46,36 +56,182 @@ pub async fn run_turn(
     if !local_decide_addressed(user_text) {
         return Ok(log);
     }
+    let active_window = foreground_window_title(backends);
+
+    if let Some(reflex) = session_reflex(user_text) {
+        log.skipped_llm = true;
+        let note = apply_session_reflex(session, reflex);
+        log.reports.push(ExecReport {
+            outcome: ExecOutcome::Spoken,
+            detail: note.clone(),
+        });
+        record_turn_memory(session, user_text, active_window, &log, Some(note));
+        return Ok(log);
+    }
+
     if let Some(cmd) = instant_command(user_text) {
         log.skipped_llm = true;
         session.think();
+        let mut note = None;
         match execute_command(session, backends, &cmd, Origin::LocalUser) {
             Ok(report) => log.reports.push(report),
             Err(CoreError::Stopped | CoreError::Paused) => {}
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                note = Some(format!("failed: {err}"));
+                log.failures.push(format!("failed: {err}"));
+            }
         }
+        record_turn_memory(session, user_text, active_window, &log, note);
         return Ok(log);
     }
 
     session.think();
-    // A caller-supplied stream (tests, replays) is a single planner response.
-    if let Some(stream) = stream {
-        run_planner_stream(session, backends, stream, &mut log).await?;
-        return Ok(log);
-    }
+    let memory_context = session.format_memory_context();
+    log.memory_context = memory_context.clone();
 
-    run_observed_loop(session, backends, user_text, &mut log, |prompt, hint, jpeg| {
-        let binding = plan.brain.clone();
-        async move { crate::provider::stream_brain_observed(&binding, &prompt, &hint, jpeg).await }
-    })
-    .await?;
+    // A caller-supplied stream (tests, replays) is a single planner response.
+    let outcome = if let Some(stream) = stream {
+        run_planner_stream(session, backends, stream, &mut log)
+            .await
+            .map(|_| ())
+    } else {
+        run_observed_loop(
+            session,
+            backends,
+            user_text,
+            &memory_context,
+            &mut log,
+            |prompt, hint, jpeg| {
+                let binding = plan.brain.clone();
+                async move {
+                    crate::provider::stream_brain_observed(&binding, &prompt, &hint, jpeg).await
+                }
+            },
+        )
+        .await
+    };
+
+    let note = match &outcome {
+        Ok(()) => None,
+        Err(err) => Some(format!("turn error: {err}")),
+    };
+    record_turn_memory(session, user_text, active_window, &log, note);
+    outcome?;
     Ok(log)
+}
+
+/// Apply a session-control reflex locally. Voice "confirm" never approves a
+/// risky action: only a physical Confirm click on the HUD can do that.
+fn apply_session_reflex(session: &mut Session, reflex: SessionReflex) -> String {
+    match reflex {
+        SessionReflex::Stop => {
+            session.stop();
+            "Stopped.".into()
+        }
+        SessionReflex::Pause => {
+            session.pause();
+            "Paused.".into()
+        }
+        SessionReflex::Resume => {
+            if session.state != SessionState::Stopped {
+                session.resume();
+                session.listen();
+            }
+            "Resumed listening.".into()
+        }
+        SessionReflex::Confirm => {
+            if session.state == SessionState::Confirming {
+                "Waiting for a physical Confirm click on the SaiVa pill.".into()
+            } else {
+                "Nothing is waiting for confirmation.".into()
+            }
+        }
+        SessionReflex::Cancel => {
+            if session.state == SessionState::Confirming || session.gate.pending_confirm.is_some() {
+                session.gate.pending_confirm = None;
+                session.pending_command = None;
+                if session.state == SessionState::Confirming {
+                    session.state = SessionState::Listening;
+                }
+                "Cancelled the pending action.".into()
+            } else {
+                "Nothing to cancel.".into()
+            }
+        }
+    }
+}
+
+fn foreground_window_title(backends: &mut DesktopBackends) -> Option<String> {
+    let nodes = backends.accessibility.refresh().ok()?;
+    nodes
+        .iter()
+        .find(|n| !n.is_password && !n.name.trim().is_empty())
+        .map(|n| n.name.trim().chars().take(80).collect())
+}
+
+fn clip(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
+        text.to_string()
+    } else {
+        text.chars().take(max).collect::<String>() + "..."
+    }
+}
+
+/// Append a compact summary of the finished turn to rolling session memory.
+fn record_turn_memory(
+    session: &mut Session,
+    user_text: &str,
+    active_window: Option<String>,
+    log: &TurnLog,
+    note_override: Option<String>,
+) {
+    let mut actions: Vec<String> = Vec::new();
+    let mut says: Vec<String> = Vec::new();
+    let mut done: Option<String> = None;
+    for report in &log.reports {
+        match report.outcome {
+            ExecOutcome::Spoken => says.push(report.detail.clone()),
+            ExecOutcome::Done => done = Some(report.detail.clone()),
+            ExecOutcome::Guided => {}
+            ExecOutcome::WaitingConfirm => {
+                actions.push(format!("waiting for confirm: {}", report.detail))
+            }
+            ExecOutcome::Denied => actions.push(format!("denied: {}", report.detail)),
+            ExecOutcome::Planned => actions.push(format!("planned {}", report.detail)),
+            ExecOutcome::Executed => actions.push(format!("ok {}", report.detail)),
+        }
+    }
+    for failure in &log.failures {
+        actions.push(clip(failure, 160));
+    }
+    let actions = actions.into_iter().map(|a| clip(&a, 160)).take(8).collect();
+    let note = note_override.or_else(|| {
+        let mut parts = Vec::new();
+        if !says.is_empty() {
+            parts.push(format!("said {:?}", says.join(" ")));
+        }
+        if let Some(d) = done {
+            parts.push(format!("done {d:?}"));
+        }
+        if parts.is_empty() {
+            None
+        } else {
+            Some(clip(&parts.join("; "), 240))
+        }
+    });
+    session.record_turn(TurnMemory {
+        user_text: clip(user_text.trim(), 200),
+        active_window,
+        actions,
+        note,
+    });
 }
 
 async fn run_observed_loop<F, Fut>(
     session: &mut Session,
     backends: &mut DesktopBackends,
     user_text: &str,
+    memory_context: &str,
     log: &mut TurnLog,
     mut planner: F,
 ) -> Result<(), BrainError>
@@ -89,14 +245,30 @@ where
             break;
         }
         let observation = observe_screen(backends);
-        let prompt = step_prompt(user_text, step, &history);
+        let prompt = step_prompt(user_text, step, &history, memory_context);
         let before = log.reports.len();
         let stream = planner(prompt, observation.hint, observation.jpeg).await?;
         let result = run_planner_stream(session, backends, stream, log).await?;
         for report in &log.reports[before..] {
             history.push(format!("Step {step} executed: {}", report.detail));
         }
-        if result.interrupted || result.done || !result.acted {
+        for failure in &result.failures {
+            let entry = format!("Step {step} failed: {failure}");
+            history.push(entry.clone());
+            log.failures.push(entry);
+        }
+        for rejected in &result.rejected {
+            let entry = format!("Step {step} rejected planner line: {rejected}");
+            history.push(entry.clone());
+            log.failures.push(entry);
+        }
+        if result.interrupted {
+            break;
+        }
+        // A failed action is fed back to the planner so it can recover on the
+        // next observation, even if the planner also emitted done.
+        let recoverable = result.failed || !result.rejected.is_empty();
+        if !recoverable && (result.done || !result.acted) {
             break;
         }
         // Dry-run never changes the screen, so further observation adds nothing.
@@ -108,18 +280,25 @@ where
     Ok(())
 }
 
-fn step_prompt(user_text: &str, step: usize, history: &[String]) -> String {
-    if history.is_empty() && step == 1 {
-        return user_text.to_string();
+fn step_prompt(user_text: &str, step: usize, history: &[String], memory_context: &str) -> String {
+    let mut prompt = String::new();
+    if !memory_context.trim().is_empty() {
+        prompt.push_str(memory_context.trim());
+        prompt.push_str("\n\n");
     }
-    format!(
-        "{user_text}\n\nThis is observation step {step} of {MAX_STEPS} for the same request. Actions already taken:\n{}\nLook at the fresh screenshot and elements, continue the task, and emit done only when the entire request is complete.",
-        if history.is_empty() {
-            "(none)".to_string()
-        } else {
-            history.join("\n")
-        }
-    )
+    prompt.push_str("Current user request: ");
+    prompt.push_str(user_text);
+    if step > 1 || !history.is_empty() {
+        prompt.push_str(&format!(
+            "\n\nThis is observation step {step} of {MAX_STEPS} for the same request. Actions already taken:\n{}\nLook at the fresh screenshot and elements, continue the task, and emit done only when the entire request is complete. If an earlier step failed, recover with another approach (for example Ctrl+L in a browser to type a URL, or Ctrl+E in Microsoft Teams to search).",
+            if history.is_empty() {
+                "(none)".to_string()
+            } else {
+                history.join("\n")
+            }
+        ));
+    }
+    prompt
 }
 
 async fn run_planner_stream(
@@ -130,6 +309,7 @@ async fn run_planner_stream(
 ) -> Result<StepResult, BrainError> {
     let mut result = StepResult::default();
     let before = log.reports.len();
+    let rejected_before = log.rejected.len();
     let mut parser = StreamingLineParser::new();
     let mut finished = false;
     while let Some(chunk) = stream.next().await {
@@ -154,6 +334,7 @@ async fn run_planner_stream(
         }
     }
     result.commands = log.reports.len() - before;
+    result.rejected = log.rejected[rejected_before..].to_vec();
     Ok(result)
 }
 
@@ -235,6 +416,8 @@ fn is_ui_action(cmd: &Command) -> bool {
 }
 
 /// Apply one parsed line. Returns true when the planner emitted done.
+/// Non-interrupt execution errors are recorded in the step result instead of
+/// aborting the turn, so the observe-act loop can recover.
 fn apply_outcome(
     session: &mut Session,
     backends: &mut DesktopBackends,
@@ -268,7 +451,11 @@ fn apply_outcome(
                     result.interrupted = true;
                     return Ok(true);
                 }
-                Err(err) => return Err(err.into()),
+                Err(err) => {
+                    result.failed = true;
+                    result.failures.push(format!("{} -> {err}", cmd.summary()));
+                    return Ok(false);
+                }
             }
             if is_done {
                 result.done = true;
@@ -328,6 +515,7 @@ mod tests {
             &mut session,
             &mut backends,
             "go to calendar and check for the meeting which got scheduled for me today",
+            "",
             &mut log,
             |prompt, _hint, _jpeg| {
                 let idx = calls.len();
@@ -356,6 +544,7 @@ mod tests {
             &mut session,
             &mut backends,
             "keep going",
+            "",
             &mut log,
             |_p, _h, _j| {
                 calls += 1;
@@ -367,11 +556,120 @@ mod tests {
         assert_eq!(calls, MAX_STEPS);
     }
 
+    #[tokio::test]
+    async fn failed_action_is_fed_back_and_loop_recovers() {
+        let fake = saiva_core::FakeDesktop::default();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let mut log = TurnLog::default();
+        let mut calls: Vec<String> = Vec::new();
+        let responses = [
+            // Missing element fails; the trailing done must not end the turn.
+            "press #999\ndone \"opened\"\n",
+            "press ctrl+l\ntype \"outlook.com\"\npress enter\ndone \"opened outlook\"\n",
+        ];
+        run_observed_loop(
+            &mut session,
+            &mut backends,
+            "open website outlook.com",
+            "",
+            &mut log,
+            |prompt, _hint, _jpeg| {
+                let idx = calls.len();
+                calls.push(prompt);
+                let body = responses[idx.min(responses.len() - 1)];
+                async move { Ok(stream_of(body)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls.len(), 2, "{calls:?}");
+        assert!(calls[1].contains("Step 1 failed: press #999"), "{}", calls[1]);
+        assert!(calls[1].contains("recover"), "{}", calls[1]);
+        assert!(log.failures.iter().any(|f| f.contains("Step 1 failed")));
+        assert!(log.reports.iter().any(|r| r.detail.contains("ctrl+l")));
+    }
+
     #[test]
-    fn step_prompt_carries_history() {
-        let p = step_prompt("go to calendar", 2, &["Step 1 executed: press #12".into()]);
+    fn step_prompt_carries_history_and_session_memory() {
+        let p = step_prompt(
+            "go to calendar",
+            2,
+            &["Step 1 executed: press #12".into()],
+            "",
+        );
         assert!(p.contains("observation step 2"));
         assert!(p.contains("Step 1 executed: press #12"));
-        assert_eq!(step_prompt("hello", 1, &[]), "hello");
+        assert_eq!(step_prompt("hello", 1, &[], ""), "Current user request: hello");
+
+        let memory = "Recent session history (oldest to newest):\n1. User: \"Open Microsoft Edge\" | Actions: planned open \"Microsoft Edge\"";
+        let p2 = step_prompt("Open website outlook.com", 1, &[], memory);
+        assert!(p2.contains("Open Microsoft Edge"), "{p2}");
+        assert!(p2.contains("Current user request: Open website outlook.com"), "{p2}");
+    }
+
+    #[tokio::test]
+    async fn second_turn_receives_first_turn_in_session_memory() {
+        let plan = RoutePlan::from_config(&crate::config::AppConfig::parse(
+            "version = 1\n[routing]\nbrain = \"fake:demo\"\n",
+        )
+        .unwrap())
+        .unwrap();
+        let fake = saiva_core::FakeDesktop::default();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::DryRun);
+
+        let first = run_turn(&plan, &mut session, &mut backends, "Open Microsoft Edge", None)
+            .await
+            .unwrap();
+        assert!(!first.skipped_llm);
+        assert!(first.memory_context.is_empty());
+        assert_eq!(session.memory.len(), 1);
+        assert_eq!(session.memory[0].user_text, "Open Microsoft Edge");
+
+        let second = run_turn(
+            &plan,
+            &mut session,
+            &mut backends,
+            "Open website outlook.com",
+            None,
+        )
+        .await
+        .unwrap();
+        assert!(
+            second.memory_context.contains("Open Microsoft Edge"),
+            "{}",
+            second.memory_context
+        );
+        assert_eq!(session.memory.len(), 2);
+    }
+
+    #[tokio::test]
+    async fn session_reflexes_skip_the_llm_and_open_requests_do_not() {
+        let plan = RoutePlan::from_config(&crate::config::AppConfig::parse(
+            "version = 1\n[routing]\nbrain = \"fake:demo\"\n",
+        )
+        .unwrap())
+        .unwrap();
+        let fake = saiva_core::FakeDesktop::default();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::DryRun);
+
+        let copy = run_turn(&plan, &mut session, &mut backends, "Copy.", None)
+            .await
+            .unwrap();
+        assert!(copy.skipped_llm);
+
+        let pause = run_turn(&plan, &mut session, &mut backends, "pause", None)
+            .await
+            .unwrap();
+        assert!(pause.skipped_llm);
+        assert_eq!(session.state, SessionState::Paused);
+
+        session.resume();
+        let open = run_turn(&plan, &mut session, &mut backends, "open notepad", None)
+            .await
+            .unwrap();
+        assert!(!open.skipped_llm);
     }
 }

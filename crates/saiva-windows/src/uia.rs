@@ -1,5 +1,7 @@
 #![cfg(windows)]
 
+use std::time::{Duration, Instant};
+
 use saiva_core::{
     index_visible_nodes, require_actionable_node, AccessibilityNode, AccessibilityTree, CoreError,
     UiaPattern,
@@ -11,6 +13,7 @@ use windows::Win32::System::Com::{
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
+    IUIAutomationTreeWalker,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
     IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
     TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_ExpandCollapsePatternId,
@@ -18,6 +21,12 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+
+/// Bounds for the accessibility walk so heavy WebView2/Electron apps (Teams,
+/// Edge) cannot stall observation before the planner request goes out.
+const MAX_UIA_DEPTH: usize = 12;
+const MAX_UIA_NODES: usize = 100;
+const UIA_BUDGET: Duration = Duration::from_millis(250);
 
 pub struct WindowsUia {
     cache: Vec<AccessibilityNode>,
@@ -76,9 +85,21 @@ impl AccessibilityTree for WindowsUia {
                 automation.GetRootElementBuildCache(&cache)
             }
             .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let walker = automation
+                .ControlViewWalker()
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            let deadline = Instant::now() + UIA_BUDGET;
             let mut aligned = Vec::new();
             let mut nodes = Vec::new();
-            collect_non_password(&automation, &cache, &root, &mut nodes, &mut aligned)?;
+            collect_non_password(
+                &walker,
+                &cache,
+                &root,
+                0,
+                deadline,
+                &mut nodes,
+                &mut aligned,
+            )?;
             let indexed = index_visible_nodes(nodes);
             self.cache = indexed;
             self.elements = aligned;
@@ -145,12 +166,17 @@ impl AccessibilityTree for WindowsUia {
 }
 
 unsafe fn collect_non_password(
-    automation: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
     cache: &IUIAutomationCacheRequest,
     element: &IUIAutomationElement,
+    depth: usize,
+    deadline: Instant,
     nodes: &mut Vec<AccessibilityNode>,
     elements: &mut Vec<IUIAutomationElement>,
 ) -> Result<(), CoreError> {
+    if nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
+        return Ok(());
+    }
     let is_password = unsafe { element.CachedIsPassword() }
         .or_else(|_| unsafe { element.CurrentIsPassword() })
         .unwrap_or(windows::Win32::Foundation::FALSE)
@@ -182,20 +208,23 @@ unsafe fn collect_non_password(
         ),
     });
     elements.push(element.clone());
-    if nodes.len() > 150 {
+    if depth >= MAX_UIA_DEPTH || nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
         return Ok(());
     }
-    let walker =
-        unsafe { automation.ControlViewWalker() }.map_err(|e| CoreError::Backend(e.to_string()))?;
     if let Ok(child) = unsafe { walker.GetFirstChildElementBuildCache(element, cache) } {
-        unsafe { collect_non_password(automation, cache, &child, nodes, elements)? };
+        unsafe {
+            collect_non_password(walker, cache, &child, depth + 1, deadline, nodes, elements)?
+        };
         let mut sibling = child;
-        while let Ok(next) = unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) } {
-            unsafe { collect_non_password(automation, cache, &next, nodes, elements)? };
-            sibling = next;
-            if nodes.len() > 150 {
+        while nodes.len() < MAX_UIA_NODES && Instant::now() < deadline {
+            let Ok(next) = (unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) })
+            else {
                 break;
-            }
+            };
+            unsafe {
+                collect_non_password(walker, cache, &next, depth + 1, deadline, nodes, elements)?
+            };
+            sibling = next;
         }
     }
     Ok(())

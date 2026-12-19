@@ -67,11 +67,43 @@ fn command_to_line(cmd: &saiva_protocol::Command) -> String {
 
 /// Build the user message content: plain text when there is no screenshot,
 /// or a multimodal array with the text plus a base64 JPEG image_url.
-pub fn user_message_content(
-    prompt: &str,
-    screenshot_hint: &str,
-    jpeg: Option<&[u8]>,
-) -> serde_json::Value {
+/// Choose the OpenAI vision detail level. "low" keeps planning fast (~1s);
+    /// "high" is used only when the current request asks to read dense
+    /// on-screen text such as a calendar, meetings, schedule, or email.
+    pub fn vision_detail_for_request(prompt: &str) -> &'static str {
+        // Only the current request decides; earlier session turns must not
+        // force high detail on a later simple request.
+        let current = prompt
+            .rsplit("Current user request:")
+            .next()
+            .unwrap_or(prompt)
+            .to_ascii_lowercase();
+        let words: Vec<&str> = current
+            .split(|c: char| !c.is_alphanumeric())
+            .filter(|w| !w.is_empty())
+            .collect();
+        const DENSE_TEXT_WORDS: &[&str] = &[
+            "calendar", "meeting", "meetings", "schedule", "scheduled", "email", "emails", "mail",
+            "read", "check", "agenda", "appointment", "appointments", "inbox",
+        ];
+        let dense = words.iter().any(|w| DENSE_TEXT_WORDS.contains(w))
+            || current.contains("what does it say")
+            || current.contains("what's on")
+            || current.contains("whats on");
+        if dense {
+            "high"
+        } else {
+            "low"
+        }
+    }
+
+    /// Build the user message content: plain text when there is no screenshot,
+    /// or a multimodal array with the text plus a base64 JPEG image_url.
+    pub fn user_message_content(
+        prompt: &str,
+        screenshot_hint: &str,
+        jpeg: Option<&[u8]>,
+    ) -> serde_json::Value {
     let text = if screenshot_hint.trim().is_empty() {
         prompt.to_string()
     } else {
@@ -83,7 +115,7 @@ pub fn user_message_content(
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
             json!([
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": "auto"}}
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": vision_detail_for_request(prompt)}}
             ])
         }
         _ => json!(text),
@@ -235,8 +267,13 @@ pub fn planner_system_prompt() -> &'static str {
      Commands: click X Y, move X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, drag, press #N, type #N \"...\",\n\
      open \"...\", say \"...\", done, guide circle/box/arrow/label/clear.\n\
      Start with the most useful command.\n\
-     You run in a multi-step loop: each step you receive a fresh screenshot, the screen size, and the visible accessibility elements with their #id and (x,y) center coordinates, plus the actions already taken. If you omit done, you will receive a fresh screenshot and accessibility tree on the next step.\n\
+     You run in a multi-step loop: each step you receive the recent session history, a fresh screenshot, the screen size, and the visible accessibility elements with their #id and (x,y) center coordinates, plus the actions already taken. If you omit done, you will receive a fresh screenshot and accessibility tree on the next step.\n\
+     Finish fast: when the commands you emit in this step complete the whole request (for example opening an app, opening a website, scrolling, clicking one item), end with done in the SAME step. Only omit done when you must see the screen again after your actions, for example to read what appeared.\n\
      Only emit done once the user's ENTIRE request is complete. For example, for \"go to calendar and check today's meetings\": first press or click the Calendar element, do NOT emit done; on the next step read the Calendar screen and then say \"...\" with the meetings found, followed by done.\n\
+     Use the recent session history: follow-up requests refer to earlier turns. For example, after \"Open Microsoft Edge\", the next request \"Open website outlook.com\" means open https://outlook.com in the browser that was just opened, and \"scroll down\" means scroll that page.\n\
+     To open a website, emit open \"https://<domain>\" with the bare domain or URL only (drop words like website, site, page), for example open \"https://outlook.com\". If the browser is already open you may instead press ctrl+l, type the URL, and press enter. To open or launch an installed app (for example \"Open Microsoft Edge\", \"open notepad\", \"launch Spotify\"), emit open \"<app name>\" followed by done. Do not click taskbar icons, the desktop, or window buttons to open an app, and do not click inside an unrelated window that happens to be in front.\n\
+     If an earlier step failed (see \"Step N failed\" in the actions already taken), recover with a different approach instead of repeating it: use ctrl+l in a browser to type a URL, Ctrl+E in Microsoft Teams to search, or click the matching visible element.\n\
+     The screenshot may be downscaled, so use the stated screen size and the listed element coordinates, which are real screen pixels.\n\
      Prefer press #N or click X Y on the listed coordinates of the target element.\n\
      To scroll a specific window or pane (for example \"scroll down chat window\"), first move X Y or click X Y inside that pane so the pointer is over it, then scroll 0 -5 (negative DY scrolls down, positive scrolls up) or scroll down 5, so Windows delivers the wheel event to that exact pane.\n\
      Use say \"...\" to tell the user what you found or did.\n\
@@ -267,7 +304,29 @@ mod tests {
         assert!(parts[0]["text"].as_str().unwrap().contains("1920x1080"));
         assert_eq!(parts[1]["type"], "image_url");
         assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
-        assert_eq!(parts[1]["image_url"]["detail"], "auto");
+        assert_eq!(parts[1]["image_url"]["detail"], "low");
+    }
+
+    #[test]
+    fn vision_detail_is_low_by_default_and_high_for_dense_reading() {
+        assert_eq!(vision_detail_for_request("Current user request: Open Microsoft Edge"), "low");
+        assert_eq!(vision_detail_for_request("Current user request: Open website outlook.com"), "low");
+        assert_eq!(vision_detail_for_request("scroll down chat window"), "low");
+        assert_eq!(
+            vision_detail_for_request("go to calendar and check for the meeting scheduled for me today"),
+            "high"
+        );
+        assert_eq!(vision_detail_for_request("read the latest email"), "high");
+        assert_eq!(vision_detail_for_request("what does it say on screen"), "high");
+        // Earlier turns mentioning a calendar do not force high detail.
+        let follow_up = "Recent session history (oldest to newest):\n1. User: \"check my calendar\"\n\nCurrent user request: scroll down";
+        assert_eq!(vision_detail_for_request(follow_up), "low");
+        let content = user_message_content(
+            "Current user request: check today's meetings",
+            "Screen size: 1920x1080 pixels.",
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        );
+        assert_eq!(content.as_array().unwrap()[1]["image_url"]["detail"], "high");
     }
 
     #[test]
@@ -282,6 +341,9 @@ mod tests {
         assert!(p.contains("multi-step loop"));
         assert!(p.contains("scroll down chat window"));
         assert!(p.contains("Ctrl+E"));
+        assert!(p.contains("ctrl+l"));
+        assert!(p.contains("recent session history"));
+        assert!(p.contains("SAME step"));
     }
 
     #[test]

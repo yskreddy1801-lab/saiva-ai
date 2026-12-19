@@ -1,4 +1,4 @@
-﻿//! Session control, safety, execution modes, and OS-neutral desktop traits.
+//! Session control, safety, execution modes, and OS-neutral desktop traits.
 
 mod audio;
 mod capture_util;
@@ -32,10 +32,10 @@ pub use fake::{
     FakeTakeover,
 };
 pub use hud::{HudPill, TargetCue};
-pub use instant::instant_command;
+pub use instant::{instant_command, session_reflex, SessionReflex};
 pub use mode::ExecutionMode;
 pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
-pub use session::{Session, SessionState, SessionStatus, ONBOARDING_PROMPT};
+pub use session::{Session, SessionState, SessionStatus, TurnMemory, MAX_SESSION_MEMORY_TURNS, ONBOARDING_PROMPT};
 pub use takeover::{TakeoverAction, TakeoverEvent, TakeoverMonitor, ESC_DOUBLE_WINDOW_MS};
 pub use traits::{
     AccessibilityNode, AccessibilityTree, AudioEngine, CapturedFrame, ConfirmDecision,
