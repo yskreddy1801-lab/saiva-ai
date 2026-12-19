@@ -85,8 +85,13 @@ fn command_to_line(cmd: &saiva_protocol::Command) -> String {
         const DENSE_TEXT_WORDS: &[&str] = &[
             "calendar", "meeting", "meetings", "schedule", "scheduled", "email", "emails", "mail",
             "read", "check", "agenda", "appointment", "appointments", "inbox",
+            "chaduvu", "chudu", "message", "messages",
+        ];
+        const TELUGU_DENSE_HINTS: &[&str] = &[
+            "చదువు", "చూడు", "మెసేజ్", "మెయిల్", "మీటింగ్", "క్యాలెండర్",
         ];
         let dense = words.iter().any(|w| DENSE_TEXT_WORDS.contains(w))
+            || TELUGU_DENSE_HINTS.iter().any(|h| current.contains(h))
             || current.contains("what does it say")
             || current.contains("what's on")
             || current.contains("whats on");
@@ -120,6 +125,26 @@ fn command_to_line(cmd: &saiva_protocol::Command) -> String {
         }
         _ => json!(text),
     }
+}
+
+/// Build the OpenAI-compatible `/chat/completions` request payload.
+/// Compatible with `gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini`, and
+/// OpenAI-compatible vision endpoints (avoids deprecated `max_tokens`).
+pub fn build_openai_chat_body(
+    model: &str,
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+) -> serde_json::Value {
+    let user_content = user_message_content(prompt, screenshot_hint, jpeg);
+    json!({
+        "model": model,
+        "stream": true,
+        "messages": [
+            {"role": "system", "content": planner_system_prompt()},
+            {"role": "user", "content": user_content}
+        ]
+    })
 }
 
 async fn openai_compat_stream(
@@ -162,15 +187,7 @@ async fn openai_compat_stream(
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| BrainError::Provider(e.to_string()))?;
-    let user_content = user_message_content(prompt, screenshot_hint, jpeg.as_deref());
-    let body = json!({
-        "model": model,
-        "stream": true,
-        "messages": [
-            {"role": "system", "content": planner_system_prompt()},
-            {"role": "user", "content": user_content}
-        ]
-    });
+    let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
     let mut req = client.post(format!("{base}/chat/completions")).json(&body);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key.trim());
@@ -280,7 +297,8 @@ pub fn planner_system_prompt() -> &'static str {
      User requests come from live speech-to-text, so proper names (including Indian names such as \"Vani Korivi\") may contain minor phonetic spelling errors (for example \"wani koruwu\").\n\
      Always fuzzy-match spoken names against the visible labels and contacts in the accessibility tree and screenshot first, and act on the closest matching visible item.\n\
      If a requested person, chat, or item is not currently visible in an app like Microsoft Teams, use the app's search shortcut (Ctrl+E in Microsoft Teams), type the name, press Enter, and select the matching chat or result.\n\
-     Requests like \"open <person> chat\" mean navigate inside the current app; do not launch a new app for them."
+     Requests like \"open <person> chat\" mean navigate inside the current app; do not launch a new app for them.\n\
+     Multilingual support: user requests may be in English, Telugu (తెలుగు), or mixed Tenglish (Telugu-English). Understand the user's intent regardless of language, use any provided long-term user memory alongside recent session history, and always output standard structured desktop commands (click, press, type, open, scroll, say, done)."
 }
 
 #[cfg(test)]
@@ -350,5 +368,24 @@ mod tests {
     fn extracts_openai_error_message() {
         let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
         assert_eq!(extract_error_message(body), "Incorrect API key provided");
+    }
+
+    #[test]
+    fn supports_higher_accuracy_openai_vision_models_and_multilingual_prompt() {
+        for model in ["gpt-4.1", "gpt-4.1-mini", "gpt-4o", "gpt-4o-mini"] {
+            let body = build_openai_chat_body(
+                model,
+                "Current user request: నా క్యాలెండర్ చూడు",
+                "Screen size: 1920x1080 pixels.",
+                Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+            );
+            assert_eq!(body["model"], model);
+            assert_eq!(body["stream"], true);
+            assert!(body.get("max_tokens").is_none());
+            let msgs = body["messages"].as_array().unwrap();
+            assert_eq!(msgs[0]["role"], "system");
+            assert!(msgs[0]["content"].as_str().unwrap().contains("Telugu"));
+            assert_eq!(msgs[1]["content"][1]["image_url"]["detail"], "high");
+        }
     }
 }

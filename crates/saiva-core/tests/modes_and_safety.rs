@@ -127,6 +127,8 @@ fn physical_takeover_pauses_drive() {
     fake.hooks.queue = vec![TakeoverEvent::PhysicalPointer { x: 9, y: 9 }];
     let mut backends = fake.into_backends();
     let mut session = Session::new(ExecutionMode::Drive);
+    // Physical takeover pauses when the agent is actively Acting.
+    session.state = saiva_core::SessionState::Acting;
     let err = execute_command(&mut session, &mut backends, &click(), Origin::Model).unwrap_err();
     assert!(matches!(err, CoreError::Paused));
 }

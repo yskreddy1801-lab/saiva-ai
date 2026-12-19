@@ -17,11 +17,19 @@ pub enum NativeEngine {
 }
 
 impl NativeEngine {
-    pub fn load(model_id: &str, dir: &Path) -> Result<Self, BrainError> {
+    pub fn load_with_lang(
+        model_id: &str,
+        dir: &Path,
+        language: Option<String>,
+    ) -> Result<Self, BrainError> {
+        let lang = crate::config::normalize_stt_language(language.as_deref()).or_else(|| {
+            let env_lang = std::env::var("SAIVA_STT_LANG").ok();
+            crate::config::normalize_stt_language(env_lang.as_deref())
+        });
         match model_id {
             "parakeet:v3" => Ok(Self::Parakeet(ParakeetEngine::load(dir)?)),
-            "whisper:small" => Ok(Self::Whisper(WhisperEngine::load(dir, 80, false)?)),
-            "whisper:turbo" => Ok(Self::Whisper(WhisperEngine::load(dir, 128, true)?)),
+            "whisper:small" => Ok(Self::Whisper(WhisperEngine::load(dir, 80, false, lang)?)),
+            "whisper:turbo" => Ok(Self::Whisper(WhisperEngine::load(dir, 128, true, lang)?)),
             "canary:180m-flash" => Ok(Self::Canary(CanaryEngine::load(dir)?)),
             other => Err(BrainError::UnknownBinding(other.into())),
         }
@@ -171,23 +179,78 @@ impl ParakeetEngine {
     }
 }
 
+/// Build the initial Whisper decoder token prompt without hardcoding `<|en|>`.
+/// Uses an explicit language token when `SAIVA_STT_LANG` is configured, or the
+/// auto-detected language token from the first decoder step on `<|startoftranscript|>`.
+pub(crate) fn whisper_initial_tokens(
+    sot: u32,
+    transcribe: u32,
+    notimestamps: u32,
+    explicit_lang_token: Option<u32>,
+    detected_lang_token: Option<u32>,
+) -> Vec<i64> {
+    let mut ids = vec![sot as i64];
+    if let Some(lang) = explicit_lang_token.or(detected_lang_token) {
+        ids.push(lang as i64);
+    }
+    ids.push(transcribe as i64);
+    ids.push(notimestamps as i64);
+    ids
+}
+
 pub struct WhisperEngine {
     encoder: ort::session::Session,
     decoder: ort::session::Session,
     tokenizer: WhisperTokenizer,
     n_mels: usize,
     turbo: bool,
+    language: Option<String>,
 }
 
 impl WhisperEngine {
-    fn load(dir: &Path, n_mels: usize, turbo: bool) -> Result<Self, BrainError> {
+    fn load(
+        dir: &Path,
+        n_mels: usize,
+        turbo: bool,
+        language: Option<String>,
+    ) -> Result<Self, BrainError> {
         Ok(Self {
             encoder: load_session(&dir.join("onnx/encoder_model_int8.onnx"))?,
             decoder: load_session(&dir.join("onnx/decoder_model_int8.onnx"))?,
             tokenizer: WhisperTokenizer::load(&dir.join("tokenizer.json"))?,
             n_mels,
             turbo,
+            language: crate::config::normalize_stt_language(language.as_deref()),
         })
+    }
+
+    fn detect_language_token(
+        &mut self,
+        hidden: &Array3<f32>,
+        sot: u32,
+        transcribe: u32,
+    ) -> Option<u32> {
+        let input_ids = Array2::from_shape_vec((1, 1), vec![sot as i64]).ok()?;
+        let outputs = self
+            .decoder
+            .run(ort::inputs! {
+                "input_ids" => tensor(input_ids).ok()?,
+                "encoder_hidden_states" => tensor(hidden.clone()).ok()?,
+            })
+            .ok()?;
+        let (shape, logits) = outputs["logits"].try_extract_tensor::<f32>().ok()?;
+        let vocab = *shape.last().unwrap_or(&0) as usize;
+        if vocab == 0 || logits.len() < vocab {
+            return None;
+        }
+        let last = &logits[logits.len() - vocab..];
+        let start = (sot as usize).saturating_add(1).min(vocab);
+        let end = (transcribe as usize).min(vocab);
+        if start >= end {
+            return None;
+        }
+        let rel = argmax(&last[start..end]);
+        Some((start + rel) as u32)
     }
 
     fn transcribe(&mut self, pcm16: &[i16]) -> Result<String, BrainError> {
@@ -212,7 +275,6 @@ impl WhisperEngine {
             .tokenizer
             .special_id("<|startoftranscript|>")
             .unwrap_or(50258);
-        let en = self.tokenizer.special_id("<|en|>").unwrap_or(50259);
         let transcribe = self
             .tokenizer
             .special_id("<|transcribe|>")
@@ -222,12 +284,16 @@ impl WhisperEngine {
             .special_id("<|notimestamps|>")
             .unwrap_or(if self.turbo { 50364 } else { 50363 });
         let eos = self.tokenizer.special_id("<|endoftext|>").unwrap_or(50257);
-        let mut ids: Vec<i64> = vec![
-            sot as i64,
-            en as i64,
-            transcribe as i64,
-            notimestamps as i64,
-        ];
+        let explicit_lang = self
+            .language
+            .as_deref()
+            .and_then(|code| self.tokenizer.special_id(&format!("<|{code}|>")));
+        let detected_lang = if explicit_lang.is_none() {
+            self.detect_language_token(&hidden, sot, transcribe)
+        } else {
+            None
+        };
+        let mut ids = whisper_initial_tokens(sot, transcribe, notimestamps, explicit_lang, detected_lang);
         for _ in 0..224 {
             let input_ids = Array2::from_shape_vec((1, ids.len()), ids.clone())
                 .map_err(|e| BrainError::Provider(e.to_string()))?;
@@ -501,6 +567,27 @@ mod tests {
 
     #[test]
     fn native_engine_routes_catalog_ids() {
-        assert!(NativeEngine::load("missing:model", Path::new("/tmp")).is_err());
+        assert!(NativeEngine::load_with_lang("missing:model", Path::new("/tmp"), None).is_err());
+    }
+}
+
+#[cfg(test)]
+mod whisper_lang_tests {
+    use super::*;
+
+    #[test]
+    fn whisper_auto_detect_does_not_hardcode_english() {
+        // Without explicit or detected language, <|en|> (50259) is not forced.
+        let ids = whisper_initial_tokens(50258, 50360, 50364, None, None);
+        assert_eq!(ids, vec![50258, 50360, 50364]);
+        assert!(!ids.contains(&50259));
+
+        // When auto-detection selects Telugu (<|te|>, e.g. 50299), it is used.
+        let detected = whisper_initial_tokens(50258, 50360, 50364, None, Some(50299));
+        assert_eq!(detected, vec![50258, 50299, 50360, 50364]);
+
+        // Explicit SAIVA_STT_LANG overrides detected language.
+        let explicit = whisper_initial_tokens(50258, 50360, 50364, Some(50299), Some(50259));
+        assert_eq!(explicit, vec![50258, 50299, 50360, 50364]);
     }
 }

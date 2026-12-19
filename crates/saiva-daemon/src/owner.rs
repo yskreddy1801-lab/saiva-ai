@@ -1,7 +1,7 @@
 use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
 use saiva_core::{
     execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
-    ONBOARDING_PROMPT,
+    TakeoverAction, ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;
@@ -15,6 +15,7 @@ pub struct Owner {
     pub backends: DesktopBackends,
     pub plan: RoutePlan,
     pub voice: VoicePipeline,
+    pub stt_language: Option<String>,
     _claim: DesktopClaim,
 }
 
@@ -23,6 +24,7 @@ impl Owner {
         std::fs::create_dir_all(runtime_dir())?;
         let claim = DesktopClaim::acquire(lock_path())?;
         let cfg = AppConfig::load_effective();
+        let stt_language = cfg.voice.stt_language.clone();
         let plan = RoutePlan::from_config(&cfg)?;
         let voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
             VoicePipeline::free_default()
@@ -35,11 +37,16 @@ impl Owner {
             backends: desktop_backends(),
             plan,
             voice,
+            stt_language,
             _claim: claim,
         };
         owner.sync_hud();
         if !onboarding_done() {
             owner.begin_voice_onboarding();
+        } else if !fixture_audio() && mode != ExecutionMode::DryRun {
+            // Skydive-style hands-free startup: enter continuous Listening immediately.
+            owner.session.listen();
+            owner.sync_hud();
         }
         // Fixture STT is the deterministic test/demo path: injected IPC voice PCM
         // drives VoiceGate, so the live microphone must not feed the same gate.
@@ -76,6 +83,12 @@ impl Owner {
                     "speech": self.plan.speech.spec,
                     "brain": self.plan.brain.spec,
                     "stt": self.plan.speech.spec,
+                    "stt_lang": self.stt_language.as_deref().unwrap_or("auto"),
+                    "memlayer": {
+                        "enabled": self.plan.memlayer.is_some(),
+                        "url": self.plan.memlayer.as_ref().map(|m| m.base_url()),
+                    },
+                    "voice_active": self.session.voice_active,
                     "local_only": self.voice.policy.local_only,
                     "onboarding": self.session.onboarding,
                 }),
@@ -203,6 +216,7 @@ impl Owner {
                         if let Some(last) = log.reports.last() {
                             let _ = self.backends.hud.show_status(&last.detail);
                         }
+                        self.session.finish_turn();
                         self.sync_hud();
                         IpcResponse::ok(
                             req.id,
@@ -216,7 +230,11 @@ impl Owner {
                             }),
                         )
                     }
-                    Err(err) => IpcResponse::err(req.id, err.to_string()),
+                    Err(err) => {
+                        self.session.finish_turn();
+                        self.sync_hud();
+                        IpcResponse::err(req.id, err.to_string())
+                    }
                 }
             }
             IpcMethod::Shutdown => {
@@ -228,6 +246,7 @@ impl Owner {
 
     async fn ingest_voice(&mut self, id: String, params: &serde_json::Value) -> IpcResponse {
         let samples = pcm_from_params(params);
+        self.session.voice_active = true;
         match self
             .voice
             .push_pcm(&samples, &mut self.session, &mut self.backends)
@@ -252,6 +271,7 @@ impl Owner {
                             .await
                             {
                                 Ok(log) => {
+                                    self.session.finish_turn();
                                     self.sync_hud();
                                     IpcResponse::ok(
                                         id,
@@ -264,10 +284,18 @@ impl Owner {
                                         }),
                                     )
                                 }
-                                Err(err) => IpcResponse::err(id, err.to_string()),
+                                Err(err) => {
+                                    self.session.finish_turn();
+                                    self.sync_hud();
+                                    IpcResponse::err(id, err.to_string())
+                                }
                             }
                         }
-                        Err(err) => IpcResponse::err(id, err.to_string()),
+                        Err(err) => {
+                            self.session.finish_turn();
+                            self.sync_hud();
+                            IpcResponse::err(id, err.to_string())
+                        }
                     }
                 } else {
                     IpcResponse::ok(
@@ -286,24 +314,41 @@ impl Owner {
 
     fn act(&mut self, id: String, cmd: Command, origin: Origin) -> IpcResponse {
         match execute_command(&mut self.session, &mut self.backends, &cmd, origin) {
-            Ok(report) => IpcResponse::ok(
-                id,
-                json!({
-                    "outcome": format!("{:?}", report.outcome),
-                    "detail": report.detail,
-                    "pill": self.pill().label(),
-                    "waiting_confirm": self.session.state == SessionState::Confirming,
-                }),
-            ),
+            Ok(report) => {
+                self.session.finish_turn();
+                self.sync_hud();
+                IpcResponse::ok(
+                    id,
+                    json!({
+                        "outcome": format!("{:?}", report.outcome),
+                        "detail": report.detail,
+                        "pill": self.pill().label(),
+                        "waiting_confirm": self.session.state == SessionState::Confirming,
+                    }),
+                )
+            }
             Err(err) => IpcResponse::err(id, err.to_string()),
         }
     }
 
     pub async fn poll_local(&mut self) {
         for event in self.backends.hooks.poll() {
-            if self.session.handle_hook_event(&event) == saiva_core::TakeoverAction::HardStop {
-                let _ = self.backends.input.release_held();
+            match self.session.handle_hook_event(&event) {
+                TakeoverAction::Pause => {
+                    let _ = self.backends.input.release_held();
+                }
+                TakeoverAction::HardStop => {
+                    let _ = self.backends.input.release_held();
+                    let _ = self.backends.hud.clear_guide();
+                    let _ = self.backends.hud.clear_target_cue();
+                    let _ = self.backends.audio.interrupt_playback();
+                    let _ = self.backends.speech.interrupt();
+                }
+                TakeoverAction::None => {}
             }
+        }
+        if self.session.poll_yield_resume(std::time::Instant::now()) && !fixture_audio() {
+            let _ = self.backends.audio.start_listen();
         }
         if self.backends.hud.poll_toggle() {
             if matches!(
@@ -322,7 +367,7 @@ impl Owner {
             }
             self.sync_hud();
         }
-        if self.session.state == saiva_core::SessionState::Confirming {
+        if self.session.state == SessionState::Confirming {
             if let Some((decision, origin)) = self.backends.hud.poll_confirm() {
                 if decision == saiva_core::ConfirmDecision::ApprovedPhysical
                     && origin.can_approve_confirm()
@@ -335,10 +380,9 @@ impl Owner {
                             Origin::LocalPhysical,
                         );
                     }
+                    self.session.finish_turn();
                 } else {
-                    self.session.gate.pending_confirm = None;
-                    self.session.pending_command = None;
-                    self.session.state = saiva_core::SessionState::Idle;
+                    self.session.cancel_confirm();
                 }
             }
         }
@@ -350,10 +394,10 @@ impl Owner {
         if !pcm.is_empty()
             && matches!(
                 self.session.state,
-                saiva_core::SessionState::Listening
-                    | saiva_core::SessionState::Thinking
-                    | saiva_core::SessionState::Acting
-                    | saiva_core::SessionState::Confirming
+                SessionState::Listening
+                    | SessionState::Thinking
+                    | SessionState::Acting
+                    | SessionState::Confirming
             )
         {
             let _ = self.ingest_captured_pcm(&pcm).await;
@@ -362,33 +406,35 @@ impl Owner {
     }
 
     async fn ingest_captured_pcm(&mut self, samples: &[i16]) {
+        self.session.voice_active = true;
         if let Ok(push) = self
             .voice
             .push_pcm(samples, &mut self.session, &mut self.backends)
         {
             if let Some(pcm) = push.utterance {
-                if let Ok(text) = self.voice.transcribe_utterance(&pcm).await {
-                    self.session.last_transcript = Some(text.clone());
-                    let _ = self.backends.hud.show_status(&format!("\"{text}\""));
-                    if self.session.onboarding {
-                        self.session.complete_onboarding();
-                        mark_onboarding_done();
+                match self.voice.transcribe_utterance(&pcm).await {
+                    Ok(text) if !text.trim().is_empty() => {
+                        self.session.last_transcript = Some(text.clone());
+                        let _ = self.backends.hud.show_status(&format!("\"{text}\""));
+                        if self.session.onboarding {
+                            self.session.complete_onboarding();
+                            mark_onboarding_done();
+                        }
+                        let _ = run_turn(
+                            &self.plan,
+                            &mut self.session,
+                            &mut self.backends,
+                            &text,
+                            None,
+                        )
+                        .await;
                     }
-                    let _ = run_turn(
-                        &self.plan,
-                        &mut self.session,
-                        &mut self.backends,
-                        &text,
-                        None,
-                    )
-                    .await;
-                    if self.session.state != saiva_core::SessionState::Stopped
-                        && self.session.state != saiva_core::SessionState::Paused
-                        && self.session.state != saiva_core::SessionState::Confirming
-                    {
-                        self.session.listen();
-                    }
+                    Ok(_) | Err(_) => {}
                 }
+                // Always return cleanly to Listening after a voice turn finishes
+                // unless explicitly paused/stopped or awaiting confirmation.
+                self.session.finish_turn();
+                self.sync_hud();
             }
         }
     }

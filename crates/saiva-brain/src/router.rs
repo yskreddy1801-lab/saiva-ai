@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::error::BrainError;
+use crate::memlayer::MemlayerClient;
 use crate::roles::{Role, RoleBinding};
 
 #[derive(Debug, Clone)]
@@ -9,6 +10,7 @@ pub struct RoutePlan {
     pub decide: RoleBinding,
     pub motor: RoleBinding,
     pub verify: RoleBinding,
+    pub memlayer: Option<MemlayerClient>,
 }
 
 impl RoutePlan {
@@ -22,6 +24,7 @@ impl RoutePlan {
             decide: cfg.binding(Role::Decide),
             motor: cfg.binding(Role::Motor),
             verify: cfg.binding(Role::Verify),
+            memlayer: MemlayerClient::from_config(&cfg.memlayer),
         })
     }
 
@@ -64,5 +67,6 @@ mod tests {
         assert_eq!(plan.motor.spec, "local:direct");
         assert_eq!(plan.verify.spec, "local:os");
         assert_eq!(plan.binding(Role::Brain).provider(), "fake");
+        assert!(plan.memlayer.is_none());
     }
 }

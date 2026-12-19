@@ -41,17 +41,27 @@ pub struct OnnxAsr {
     pub model_id: String,
     pub ready: bool,
     dir: std::path::PathBuf,
+    language: Option<String>,
     #[cfg(feature = "native-stt")]
     engine: Option<crate::asr_native::NativeEngine>,
 }
 
 impl OnnxAsr {
     pub fn from_disk(model_id: &str, model_dir: &Path) -> Self {
+        Self::from_disk_with_lang(model_id, model_dir, None)
+    }
+
+    pub fn from_disk_with_lang(
+        model_id: &str,
+        model_dir: &Path,
+        language: Option<String>,
+    ) -> Self {
         let ready = model_files_ready(model_id, model_dir);
         Self {
             model_id: model_id.to_string(),
             ready,
             dir: model_dir.join(model_id.replace(':', "_")),
+            language: crate::config::normalize_stt_language(language.as_deref()),
             #[cfg(feature = "native-stt")]
             engine: None,
         }
@@ -73,9 +83,10 @@ impl LocalAsr for OnnxAsr {
         #[cfg(feature = "native-stt")]
         {
             if self.engine.is_none() {
-                self.engine = Some(crate::asr_native::NativeEngine::load(
+                self.engine = Some(crate::asr_native::NativeEngine::load_with_lang(
                     &self.model_id,
                     &self.dir,
+                    self.language.clone(),
                 )?);
             }
             self.engine
@@ -233,9 +244,9 @@ struct TranscribeResponse {
 }
 
 
-/// Prompt hint that biases OpenAI transcription toward desktop commands and
-/// proper names (including Indian names) without changing the transcript style.
-pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English, such as: open Microsoft Teams, open notepad, scroll down, open Vani Korivi chat, open backend chat. Transcribe names and app names accurately.";
+/// Multilingual prompt hint for OpenAI transcription (English, Telugu, and
+/// mixed Tenglish) plus Indian names and desktop app names without forcing English.
+pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English, Telugu, or mixed Tenglish (such as open Microsoft Teams, open notepad, scroll down, open Vani Korivi chat, or Telugu commands). Transcribe Indian names, contact names, and app names accurately.";
 
 /// Default OpenAI transcription model.
 pub const OPENAI_STT_DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
@@ -267,17 +278,29 @@ pub struct OpenAiStt {
     api_key: String,
     model: String,
     base_url: String,
+    language: Option<String>,
+    prompt: String,
 }
 
 impl OpenAiStt {
     pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self, BrainError> {
-        Self::with_base_url(api_key, model, "https://api.openai.com/v1")
+        Self::with_options(api_key, model, "https://api.openai.com/v1", None, None)
     }
 
     pub fn with_base_url(
         api_key: impl Into<String>,
         model: impl Into<String>,
         base_url: impl Into<String>,
+    ) -> Result<Self, BrainError> {
+        Self::with_options(api_key, model, base_url, None, None)
+    }
+
+    pub fn with_options(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+        language: Option<&str>,
+        prompt: Option<&str>,
     ) -> Result<Self, BrainError> {
         let api_key = api_key.into();
         if api_key.trim().is_empty() {
@@ -292,6 +315,11 @@ impl OpenAiStt {
             .build()
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let model = model.into();
+        let effective_prompt = prompt
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(OPENAI_STT_PROMPT)
+            .to_string();
         Ok(Self {
             client,
             api_key: api_key.trim().to_string(),
@@ -301,11 +329,35 @@ impl OpenAiStt {
                 model
             },
             base_url: base_url.into(),
+            language: crate::config::normalize_stt_language(language),
+            prompt: effective_prompt,
         })
     }
 
     pub fn model(&self) -> &str {
         &self.model
+    }
+
+    pub fn language(&self) -> Option<&str> {
+        self.language.as_deref()
+    }
+
+    pub fn prompt(&self) -> &str {
+        &self.prompt
+    }
+
+    /// Return the multipart text fields that will be attached to `/audio/transcriptions`.
+    /// By default `language` is omitted so OpenAI auto-detects English, Telugu, and Tenglish.
+    pub fn form_fields(&self) -> Vec<(&'static str, String)> {
+        let mut fields = vec![
+            ("model", self.model.clone()),
+            ("response_format", "json".to_string()),
+            ("prompt", self.prompt.clone()),
+        ];
+        if let Some(ref lang) = self.language {
+            fields.push(("language", lang.clone()));
+        }
+        fields
     }
 
     pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, BrainError> {
@@ -317,12 +369,11 @@ impl OpenAiStt {
             .file_name("speech.wav")
             .mime_str("audio/wav")
             .map_err(|e| BrainError::Provider(e.to_string()))?;
-        let form = reqwest::multipart::Form::new()
-            .text("model", self.model.clone())
-            .text("language", "en")
-            .text("response_format", "json")
-            .text("prompt", OPENAI_STT_PROMPT)
-            .part("file", part);
+        let mut form = reqwest::multipart::Form::new();
+        for (k, v) in self.form_fields() {
+            form = form.text(k, v);
+        }
+        form = form.part("file", part);
         let resp = self
             .client
             .post(&url)
@@ -470,9 +521,12 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
         }
         other_openai if openai_stt_model(other_openai).is_some() => {
             let model = openai_stt_model(other_openai).unwrap_or_default();
-            let backend = SttBackend::OpenAi(OpenAiStt::new(
+            let backend = SttBackend::OpenAi(OpenAiStt::with_options(
                 std::env::var("OPENAI_API_KEY").unwrap_or_default(),
                 model,
+                "https://api.openai.com/v1",
+                voice.stt_language.as_deref(),
+                voice.stt_prompt.as_deref(),
             )?);
             backend.ensure_allowed(policy)?;
             Ok(backend)
@@ -494,7 +548,7 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
             if id == "fixture" || id == "fake:demo" {
                 Ok(SttBackend::Local(Box::new(FixtureAsr::default())))
             } else {
-                let local = Box::new(OnnxAsr::from_disk(id, model_dir));
+                let local = Box::new(OnnxAsr::from_disk_with_lang(id, model_dir, voice.stt_language.clone()));
                 if let Some(url) = voice.loopback_url.clone() {
                     Ok(SttBackend::LocalThenLoopback {
                         local,
@@ -641,5 +695,48 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(text, "");
+    }
+
+    #[test]
+    fn openai_stt_defaults_to_multilingual_autodetect_without_english_lock() {
+        let client = OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap();
+        assert!(client.language().is_none());
+        let fields = client.form_fields();
+        assert!(
+            !fields.iter().any(|(k, _)| *k == "language"),
+            "default OpenAI STT must omit language field for Telugu/English auto-detect"
+        );
+        assert!(client.prompt().contains("Telugu"));
+        assert!(!client.prompt().contains("in English, such as"));
+    }
+
+    #[test]
+    fn openai_stt_respects_explicit_language_and_custom_prompt() {
+        let auto_client = OpenAiStt::with_options(
+            "sk-test",
+            "whisper-1",
+            "https://api.openai.com/v1",
+            Some("auto"),
+            Some("Contacts: Vani Korivi, Saikiran Reddy, Ravi"),
+        )
+        .unwrap();
+        assert!(auto_client.language().is_none());
+        assert_eq!(
+            auto_client.prompt(),
+            "Contacts: Vani Korivi, Saikiran Reddy, Ravi"
+        );
+        assert!(!auto_client.form_fields().iter().any(|(k, _)| *k == "language"));
+
+        let te_client = OpenAiStt::with_options(
+            "sk-test",
+            "gpt-4o-mini-transcribe",
+            "https://api.openai.com/v1",
+            Some("te"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(te_client.language(), Some("te"));
+        let fields = te_client.form_fields();
+        assert!(fields.iter().any(|(k, v)| *k == "language" && v == "te"));
     }
 }

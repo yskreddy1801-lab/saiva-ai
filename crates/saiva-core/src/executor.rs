@@ -128,13 +128,11 @@ pub fn execute_command(
 
 fn poll_takeover(session: &mut Session, backends: &mut DesktopBackends) -> Result<(), CoreError> {
     for event in backends.hooks.poll() {
-        match session.takeover.on_event(&event) {
+        match session.handle_hook_event(&event) {
             TakeoverAction::Pause => {
-                session.state = SessionState::Paused;
                 backends.input.release_held()?;
             }
             TakeoverAction::HardStop => {
-                session.stop();
                 backends.input.release_held()?;
                 backends.hud.clear_guide()?;
                 backends.hud.clear_target_cue()?;
@@ -310,4 +308,66 @@ fn calm_guard(backends: &mut DesktopBackends) -> Result<(), CoreError> {
         return Err(CoreError::CalmCancelled);
     }
     Ok(())
+}
+
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::FakeDesktop;
+
+    #[test]
+    fn queued_mouse_bumps_while_thinking_or_listening_do_not_pause_execution() {
+        let mut fake = FakeDesktop::default();
+        fake.hooks.queue
+            .push(TakeoverEvent::PhysicalPointer { x: 100, y: 120 });
+        fake.hooks.queue
+            .push(TakeoverEvent::PhysicalKey { key: "65".into() });
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::DryRun);
+        session.listen();
+        session.think();
+
+        let report = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Scroll {
+                x: None,
+                y: None,
+                dx: 0,
+                dy: -3,
+            },
+            Origin::LocalUser,
+        )
+        .expect("queued mouse bumps while Thinking must not pause");
+        assert_eq!(report.outcome, ExecOutcome::Planned);
+        assert_ne!(session.state, SessionState::Paused);
+    }
+
+    #[test]
+    fn physical_takeover_while_acting_still_pauses_execution() {
+        let mut fake = FakeDesktop::default();
+        fake.hooks.queue
+            .push(TakeoverEvent::PhysicalPointer { x: 200, y: 240 });
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::DryRun);
+        session.listen();
+        session.state = SessionState::Acting;
+
+        let err = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Scroll {
+                x: None,
+                y: None,
+                dx: 0,
+                dy: -3,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Paused));
+        assert_eq!(session.state, SessionState::Paused);
+        assert!(session.yield_resume_at.is_some());
+    }
 }

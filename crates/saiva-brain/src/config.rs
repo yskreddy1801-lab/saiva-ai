@@ -4,6 +4,7 @@ use std::path::Path;
 use serde::{Deserialize, Serialize};
 
 use crate::error::BrainError;
+use crate::memlayer::MemlayerConfig;
 use crate::roles::{Role, RoleBinding};
 
 /// Provider configuration. Secrets never live in this file: only env names
@@ -45,6 +46,14 @@ fn default_verify() -> String {
     "local:os".into()
 }
 
+/// Normalize an optional STT language code. Empty strings and "auto" map to
+/// `None` so multilingual STT auto-detects English, Telugu, and mixed Tenglish.
+pub fn normalize_stt_language(lang: Option<&str>) -> Option<String> {
+    lang.map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
+        .map(str::to_string)
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct VoiceConfig {
     #[serde(default = "default_true")]
@@ -57,6 +66,13 @@ pub struct VoiceConfig {
     pub tts: String,
     #[serde(default = "default_loopback")]
     pub loopback_url: Option<String>,
+    /// Optional explicit ISO language code (e.g. "te", "en"). `None` / "auto"
+    /// enables multilingual auto-detection.
+    #[serde(default)]
+    pub stt_language: Option<String>,
+    /// Optional custom vocabulary / contact / app hint prompt for STT.
+    #[serde(default)]
+    pub stt_prompt: Option<String>,
 }
 
 fn default_loopback() -> Option<String> {
@@ -91,6 +107,8 @@ impl Default for VoiceConfig {
             stt: default_stt(),
             tts: default_tts(),
             loopback_url: Some("http://127.0.0.1:8178/v1".into()),
+            stt_language: None,
+            stt_prompt: None,
         }
     }
 }
@@ -103,6 +121,8 @@ pub struct AppConfig {
     pub routing: RoutingConfig,
     #[serde(default)]
     pub voice: VoiceConfig,
+    #[serde(default)]
+    pub memlayer: MemlayerConfig,
 }
 
 impl Default for AppConfig {
@@ -118,6 +138,7 @@ impl Default for AppConfig {
                 verify: default_verify(),
             },
             voice: VoiceConfig::default(),
+            memlayer: MemlayerConfig::default(),
         }
     }
 }
@@ -154,11 +175,14 @@ impl AppConfig {
         let home = std::env::var("HOME")
             .or_else(|_| std::env::var("USERPROFILE"))
             .unwrap_or_else(|_| ".".into());
-        std::path::PathBuf::from(home).join(".saiva").join("config.toml")
+        std::path::PathBuf::from(home)
+            .join(".saiva")
+            .join("config.toml")
     }
 
     /// Load ~/.saiva/config.toml if present (otherwise defaults) and apply
-    /// environment overrides such as OPENAI_API_KEY and SAIVA_BRAIN.
+    /// environment overrides such as OPENAI_API_KEY, SAIVA_BRAIN, SAIVA_STT,
+    /// SAIVA_STT_LANG, SAIVA_STT_PROMPT, and SAIVA_MEMLAYER_*.
     pub fn load_effective() -> Self {
         let path = Self::default_config_path();
         let mut cfg = if path.exists() {
@@ -174,8 +198,78 @@ impl AppConfig {
         let openai_key = std::env::var("OPENAI_API_KEY").ok();
         let brain_override = std::env::var("SAIVA_BRAIN").ok();
         self.apply_env_with(openai_key.as_deref(), brain_override.as_deref());
+
         let stt_override = std::env::var("SAIVA_STT").ok();
         self.apply_stt_selection(stt_override.as_deref());
+
+        let lang_override = std::env::var("SAIVA_STT_LANG").ok();
+        let prompt_override = std::env::var("SAIVA_STT_PROMPT").ok();
+        self.apply_stt_options(lang_override.as_deref(), prompt_override.as_deref());
+
+        let mem_url = std::env::var("SAIVA_MEMLAYER_URL").ok();
+        let mem_tenant = std::env::var("SAIVA_MEMLAYER_TENANT").ok();
+        let mem_app = std::env::var("SAIVA_MEMLAYER_APP").ok();
+        let mem_actor = std::env::var("SAIVA_MEMLAYER_ACTOR").ok();
+        self.apply_memlayer_env(
+            mem_url.as_deref(),
+            mem_tenant.as_deref(),
+            mem_app.as_deref(),
+            mem_actor.as_deref(),
+        );
+    }
+
+    pub fn apply_stt_options(
+        &mut self,
+        lang_override: Option<&str>,
+        prompt_override: Option<&str>,
+    ) {
+        if let Some(lang) = lang_override {
+            self.voice.stt_language = normalize_stt_language(Some(lang));
+        } else {
+            self.voice.stt_language = normalize_stt_language(self.voice.stt_language.as_deref());
+        }
+        if let Some(prompt) = prompt_override {
+            let trimmed = prompt.trim();
+            self.voice.stt_prompt = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        } else {
+            self.voice.stt_prompt = self
+                .voice
+                .stt_prompt
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+        }
+    }
+
+    pub fn apply_memlayer_env(
+        &mut self,
+        url_override: Option<&str>,
+        tenant_override: Option<&str>,
+        app_override: Option<&str>,
+        actor_override: Option<&str>,
+    ) {
+        if let Some(url) = url_override {
+            let trimmed = url.trim();
+            self.memlayer.url = if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            };
+        }
+        if let Some(tenant) = tenant_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.memlayer.tenant_id = tenant.to_string();
+        }
+        if let Some(app) = app_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.memlayer.application_id = app.to_string();
+        }
+        if let Some(actor) = actor_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.memlayer.actor_id = Some(actor.to_string());
+        }
     }
 
     /// Choose the speech-to-text engine.
@@ -208,11 +302,7 @@ impl AppConfig {
         }
     }
 
-    pub fn apply_env_with(
-        &mut self,
-        openai_key: Option<&str>,
-        brain_override: Option<&str>,
-    ) {
+    pub fn apply_env_with(&mut self, openai_key: Option<&str>, brain_override: Option<&str>) {
         if let Some(brain) = brain_override.map(str::trim).filter(|s| !s.is_empty()) {
             self.routing.brain = brain.to_string();
         } else if self.routing.brain == "fake:demo"
@@ -251,6 +341,8 @@ mod tests {
         let cfg = AppConfig::default();
         assert_eq!(cfg.routing.speech, "parakeet:v3");
         assert!(cfg.voice.local_only);
+        assert!(cfg.voice.stt_language.is_none());
+        assert!(cfg.voice.stt_prompt.is_none());
     }
 
     #[test]
@@ -329,11 +421,50 @@ api_key = "sk-secret"
     }
 
     #[test]
-    fn brain_override_respects_wake_word_local_only() {
+    fn brain_override_supports_stronger_openai_models_and_respects_wake_word() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4.1"));
+        assert_eq!(cfg.routing.brain, "openai:gpt-4.1");
+        assert!(!cfg.voice.local_only);
+
         let mut cfg = AppConfig::default();
         cfg.voice.wake_word = true;
         cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4o"));
         assert_eq!(cfg.routing.brain, "openai:gpt-4o");
         assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn stt_language_and_prompt_overrides() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_stt_options(Some("auto"), Some("Contacts: Vani Korivi, Saikiran"));
+        assert!(cfg.voice.stt_language.is_none());
+        assert_eq!(
+            cfg.voice.stt_prompt.as_deref(),
+            Some("Contacts: Vani Korivi, Saikiran")
+        );
+
+        cfg.apply_stt_options(Some("te"), None);
+        assert_eq!(cfg.voice.stt_language.as_deref(), Some("te"));
+
+        cfg.apply_stt_options(Some(""), Some("   "));
+        assert!(cfg.voice.stt_language.is_none());
+        assert!(cfg.voice.stt_prompt.is_none());
+    }
+
+    #[test]
+    fn memlayer_env_and_toml_config() {
+        let mut cfg = AppConfig::default();
+        assert!(cfg.memlayer.url.is_none());
+        cfg.apply_memlayer_env(
+            Some("http://127.0.0.1:8000"),
+            Some("custom-tenant"),
+            Some("custom-app"),
+            Some("saikiran"),
+        );
+        assert_eq!(cfg.memlayer.url.as_deref(), Some("http://127.0.0.1:8000"));
+        assert_eq!(cfg.memlayer.tenant_id, "custom-tenant");
+        assert_eq!(cfg.memlayer.application_id, "custom-app");
+        assert_eq!(cfg.memlayer.actor_id.as_deref(), Some("saikiran"));
     }
 }

@@ -81,12 +81,18 @@ pub async fn run_turn(
                 log.failures.push(format!("failed: {err}"));
             }
         }
-        record_turn_memory(session, user_text, active_window, &log, note);
+        record_turn_memory(session, user_text, active_window.clone(), &log, note.clone());
+        spawn_memlayer_save(plan, session, user_text, active_window, &log, note.as_deref());
         return Ok(log);
     }
 
     session.think();
-    let memory_context = session.format_memory_context();
+    let long_term = match &plan.memlayer {
+        Some(client) => client.retrieve_context(&session.session_id, user_text).await,
+        None => None,
+    };
+    let short_term = session.format_memory_context();
+    let memory_context = combine_memory_contexts(long_term.as_deref(), &short_term);
     log.memory_context = memory_context.clone();
 
     // A caller-supplied stream (tests, replays) is a single planner response.
@@ -115,7 +121,8 @@ pub async fn run_turn(
         Ok(()) => None,
         Err(err) => Some(format!("turn error: {err}")),
     };
-    record_turn_memory(session, user_text, active_window, &log, note);
+    record_turn_memory(session, user_text, active_window.clone(), &log, note.clone());
+    spawn_memlayer_save(plan, session, user_text, active_window, &log, note.as_deref());
     outcome?;
     Ok(log)
 }
@@ -148,11 +155,7 @@ fn apply_session_reflex(session: &mut Session, reflex: SessionReflex) -> String 
         }
         SessionReflex::Cancel => {
             if session.state == SessionState::Confirming || session.gate.pending_confirm.is_some() {
-                session.gate.pending_confirm = None;
-                session.pending_command = None;
-                if session.state == SessionState::Confirming {
-                    session.state = SessionState::Listening;
-                }
+                session.cancel_confirm();
                 "Cancelled the pending action.".into()
             } else {
                 "Nothing to cancel.".into()
@@ -175,6 +178,55 @@ fn clip(text: &str, max: usize) -> String {
     } else {
         text.chars().take(max).collect::<String>() + "..."
     }
+}
+
+fn combine_memory_contexts(long_term: Option<&str>, short_term: &str) -> String {
+    let mut sections = Vec::new();
+    if let Some(lt) = long_term.map(str::trim).filter(|s| !s.is_empty()) {
+        sections.push(format!("Long-term user memory (memlayer):\n{lt}"));
+    }
+    let st = short_term.trim();
+    if !st.is_empty() {
+        sections.push(st.to_string());
+    }
+    sections.join("\n\n")
+}
+
+fn spawn_memlayer_save(
+    plan: &RoutePlan,
+    session: &Session,
+    user_text: &str,
+    active_window: Option<String>,
+    log: &TurnLog,
+    note_override: Option<&str>,
+) {
+    let Some(client) = &plan.memlayer else {
+        return;
+    };
+    let tool_events: Vec<serde_json::Value> = log
+        .reports
+        .iter()
+        .map(|r| {
+            serde_json::json!({
+                "outcome": format!("{:?}", r.outcome),
+                "detail": r.detail,
+            })
+        })
+        .collect();
+    let agent_output = note_override
+        .map(str::to_string)
+        .or_else(|| log.reports.last().map(|r| r.detail.clone()))
+        .unwrap_or_else(|| "ok".into());
+    let app = active_window.clone();
+    let event = crate::memlayer::MemlayerTurnEvent::new(
+        session.session_id.clone(),
+        user_text.trim(),
+        agent_output,
+        tool_events,
+        active_window,
+        app,
+    );
+    client.spawn_save_event(event);
 }
 
 /// Append a compact summary of the finished turn to rolling session memory.
