@@ -42,6 +42,8 @@ impl ScreenCapture for FakeCapture {
 pub struct FakeAccessibility {
     pub nodes: Vec<AccessibilityNode>,
     pub actions: Arc<Mutex<Vec<String>>>,
+    pub foreground_app: Option<String>,
+    pub foreground_title: Option<String>,
 }
 
 impl Default for FakeAccessibility {
@@ -74,6 +76,8 @@ impl Default for FakeAccessibility {
                 },
             ],
             actions: Arc::new(Mutex::new(Vec::new())),
+            foreground_app: None,
+            foreground_title: None,
         }
     }
 }
@@ -125,6 +129,10 @@ impl AccessibilityTree for FakeAccessibility {
         }
         self.actions.lock().unwrap().push(format!("focus #{id}"));
         Ok(())
+    }
+
+    fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
+        (self.foreground_app.clone(), self.foreground_title.clone())
     }
 }
 

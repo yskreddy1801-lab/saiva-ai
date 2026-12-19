@@ -2,7 +2,10 @@ use std::path::PathBuf;
 
 pub fn runtime_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("SAIVA_RUNTIME_DIR") {
-        return PathBuf::from(dir);
+        let trimmed = dir.trim();
+        if !trimmed.is_empty() {
+            return PathBuf::from(trimmed);
+        }
     }
     #[cfg(windows)]
     {
@@ -26,6 +29,13 @@ pub fn lock_path() -> PathBuf {
 pub fn endpoint() -> String {
     #[cfg(windows)]
     {
+        if let Ok(dir) = std::env::var("SAIVA_RUNTIME_DIR") {
+            let trimmed = dir.trim();
+            if !trimmed.is_empty() {
+                let hash = fnv1a_64(trimmed.to_ascii_lowercase().as_bytes());
+                return format!(r"\\.\pipe\saiva-{hash:016x}");
+            }
+        }
         r"\\.\pipe\saiva".into()
     }
     #[cfg(not(windows))]
@@ -35,6 +45,16 @@ pub fn endpoint() -> String {
             .to_string_lossy()
             .into_owned()
     }
+}
+
+#[cfg(windows)]
+fn fnv1a_64(bytes: &[u8]) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &b in bytes {
+        hash ^= u64::from(b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(not(windows))]

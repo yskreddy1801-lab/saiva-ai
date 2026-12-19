@@ -4,7 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditLogger;
 use crate::mode::ExecutionMode;
+use crate::policy::AppPolicyEngine;
 use crate::safety::SafetyGate;
 use crate::takeover::TakeoverMonitor;
 
@@ -81,6 +83,10 @@ pub struct Session {
     /// When paused due to physical takeover during Acting in hands-free mode,
     /// auto-resume Listening once this quiet-period deadline is reached.
     pub yield_resume_at: Option<Instant>,
+    /// Opt-in per-app privacy & permission policy engine (default OFF).
+    pub policy: AppPolicyEngine,
+    /// Opt-in local structured JSONL audit log (default OFF).
+    pub audit: AuditLogger,
 }
 
 impl Session {
@@ -100,7 +106,21 @@ impl Session {
             memory: VecDeque::new(),
             voice_active: false,
             yield_resume_at: None,
+            policy: AppPolicyEngine::disabled(),
+            audit: AuditLogger::disabled(),
         }
+    }
+
+    /// Create a session with explicit opt-in policy engine and audit logger.
+    pub fn with_runtime_controls(
+        mode: ExecutionMode,
+        policy: AppPolicyEngine,
+        audit: AuditLogger,
+    ) -> Self {
+        let mut session = Self::new(mode);
+        session.policy = policy;
+        session.audit = audit;
+        session
     }
 
     /// Append a completed turn to rolling short-term session memory (max 12 turns).

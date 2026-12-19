@@ -1,6 +1,7 @@
 //! Session control, safety, execution modes, and OS-neutral desktop traits.
 
 mod audio;
+mod audit;
 mod capture_util;
 mod claim;
 mod error;
@@ -10,6 +11,7 @@ mod hud;
 mod hud_hit;
 mod instant;
 mod mode;
+mod policy;
 mod safety;
 mod session;
 mod takeover;
@@ -33,7 +35,18 @@ pub use fake::{
 };
 pub use hud::{HudPill, TargetCue};
 pub use instant::{instant_command, session_reflex, SessionReflex};
+pub use audit::{
+    default_audit_path, format_unix_rfc3339, now_utc_rfc3339, scrub_command, scrub_secrets,
+    AuditEntry, AuditEventType, AuditLogger, AuditOutcome, AuditStatusSummary, ENV_AUDIT_LOG,
+    ENV_AUDIT_LOG_PATH,
+};
 pub use mode::ExecutionMode;
+pub use policy::{
+    builtin_default_rules, default_policy_path, env_flag_enabled, is_cloud_provider,
+    load_rules_file, pattern_matches, save_rules_file, AppPolicyEngine, PolicyAction,
+    PolicyConfigFile, PolicyDecisionKind, PolicyEvaluation, PolicyMatchTarget, PolicyRule,
+    PolicyStatusSummary, ENV_APP_POLICY, ENV_APP_POLICY_FILE,
+};
 pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
 pub use session::{Session, SessionState, SessionStatus, TurnMemory, MAX_SESSION_MEMORY_TURNS, ONBOARDING_PROMPT};
 pub use takeover::{TakeoverAction, TakeoverEvent, TakeoverMonitor, ESC_DOUBLE_WINDOW_MS};

@@ -38,6 +38,10 @@ pub trait AccessibilityTree: Send {
     fn press(&mut self, id: u32) -> Result<(), CoreError>;
     fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError>;
     fn focus(&mut self, id: u32) -> Result<(), CoreError>;
+    /// Best-effort active foreground application/process name and window title.
+    fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
+        (None, None)
+    }
 }
 
 pub trait InputDriver: Send {

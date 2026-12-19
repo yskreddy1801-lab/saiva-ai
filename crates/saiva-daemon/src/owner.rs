@@ -1,7 +1,8 @@
 use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
 use saiva_core::{
-    execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
-    TakeoverAction, ONBOARDING_PROMPT,
+    execute_command, AppPolicyEngine, AuditEntry, AuditEventType, AuditLogger, AuditOutcome,
+    DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState, TakeoverAction,
+    ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;
@@ -32,8 +33,11 @@ impl Owner {
             VoicePipeline::from_config(&cfg.voice, &default_model_dir())
                 .unwrap_or_else(|_| VoicePipeline::free_default())
         };
+        let rt_dir = runtime_dir();
+        let policy = AppPolicyEngine::from_env(&rt_dir);
+        let audit = AuditLogger::from_env(&rt_dir);
         let mut owner = Self {
-            session: Session::new(mode),
+            session: Session::with_runtime_controls(mode, policy, audit),
             backends: desktop_backends(),
             plan,
             voice,
@@ -91,6 +95,8 @@ impl Owner {
                     "voice_active": self.session.voice_active,
                     "local_only": self.voice.policy.local_only,
                     "onboarding": self.session.onboarding,
+                    "app_policy": self.session.policy.summary(),
+                    "audit_log": self.session.audit.status(),
                 }),
             ),
             IpcMethod::Listen => {
@@ -183,12 +189,43 @@ impl Owner {
                 }
             }
             IpcMethod::Confirm => {
+                let (app, title) = if self.session.audit.is_enabled() {
+                    self.backends.accessibility.foreground_window()
+                } else {
+                    (None, None)
+                };
+                let eval = self
+                    .session
+                    .policy
+                    .evaluate(app.as_deref(), title.as_deref());
                 if !origin.can_approve_confirm() {
+                    let _ = self.session.audit.record(AuditEntry::sanitized(
+                        AuditEventType::Confirm,
+                        app,
+                        title,
+                        None,
+                        None,
+                        None,
+                        eval.decision,
+                        AuditOutcome::Denied,
+                        Some("non-physical confirm rejected"),
+                    ));
                     return IpcResponse::err(
                         req.id,
                         "Confirm can only be approved by a physical local HUD click",
                     );
                 }
+                let _ = self.session.audit.record(AuditEntry::sanitized(
+                    AuditEventType::Confirm,
+                    app,
+                    title,
+                    None,
+                    None,
+                    None,
+                    eval.decision,
+                    AuditOutcome::Ok,
+                    Some("physical confirm approved"),
+                ));
                 IpcResponse::ok(req.id, json!({"confirmed": true}))
             }
             IpcMethod::Run => {
