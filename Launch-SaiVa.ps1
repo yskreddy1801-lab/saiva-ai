@@ -1,4 +1,4 @@
-<#
+﻿<#
 .SYNOPSIS
     One-click launcher for SaiVa AI on Windows.
 .DESCRIPTION
@@ -89,18 +89,20 @@ if ($existing) {
 Write-Host "Starting SaiVa daemon (mode: $Mode)..." -ForegroundColor Cyan
 $proc = Start-Process -FilePath $Exe -ArgumentList "daemon", "--mode", $Mode -WorkingDirectory $ReleaseDir -WindowStyle Hidden -PassThru
 
-# Wait for Named Pipe to come online
+# Wait for Named Pipe to come online (parakeet:v3 takes ~1-2s to load)
 $ready = $false
-for ($i = 0; $i -lt 25; $i++) {
+$prevEap = $ErrorActionPreference
+$ErrorActionPreference = "Continue"
+for ($i = 0; $i -lt 40; $i++) {
     Start-Sleep -Milliseconds 250
-    try {
-        $out = & $Exe --json status 2>$null
-        if ($LASTEXITCODE -eq 0 -and $out) {
-            $ready = $true
-            break
-        }
-    } catch {}
+    $out = & $Exe --json status 2>$null
+    if ($LASTEXITCODE -eq 0 -and $out) {
+        $null = & $Exe --json listen 2>$null
+        $ready = $true
+        break
+    }
 }
+$ErrorActionPreference = $prevEap
 
 if ($ready) {
     Write-Host "[OK] SaiVa daemon running (PID $($proc.Id)) - HUD pill is live at top-center!" -ForegroundColor Green
