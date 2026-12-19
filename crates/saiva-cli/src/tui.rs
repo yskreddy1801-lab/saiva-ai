@@ -13,7 +13,7 @@ use ratatui::Terminal;
 use saiva_core::{ExecutionMode, HudPill};
 use saiva_daemon::Owner;
 
-pub fn run_tui() -> io::Result<()> {
+pub async fn run_tui() -> io::Result<()> {
     enable_raw_mode()?;
     io::stdout().execute(EnterAlternateScreen)?;
     let backend = CrosstermBackend::new(io::stdout());
@@ -30,7 +30,7 @@ pub fn run_tui() -> io::Result<()> {
                 }
             }
         }
-        owner.poll_local();
+        owner.poll_local().await;
     };
     disable_raw_mode()?;
     io::stdout().execute(LeaveAlternateScreen)?;

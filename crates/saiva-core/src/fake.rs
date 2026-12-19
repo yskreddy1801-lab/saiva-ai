@@ -306,6 +306,8 @@ pub struct FakeAudio {
     pub playing: bool,
     pub interrupted: bool,
     pub recorded: Vec<i16>,
+    pub listening: bool,
+    pub capture_queue: Vec<i16>,
 }
 
 impl AudioEngine for FakeAudio {
@@ -327,6 +329,20 @@ impl AudioEngine for FakeAudio {
         self.playing = false;
         self.interrupted = true;
         Ok(())
+    }
+
+    fn start_listen(&mut self) -> Result<(), CoreError> {
+        self.listening = true;
+        Ok(())
+    }
+
+    fn stop_listen(&mut self) -> Result<(), CoreError> {
+        self.listening = false;
+        Ok(())
+    }
+
+    fn poll_capture_16k(&mut self) -> Vec<i16> {
+        std::mem::take(&mut self.capture_queue)
     }
 }
 

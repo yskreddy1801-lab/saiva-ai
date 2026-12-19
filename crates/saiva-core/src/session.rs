@@ -41,6 +41,7 @@ pub struct Session {
     pub focused_id: Option<u32>,
     pub onboarding: bool,
     pub last_transcript: Option<String>,
+    pub pending_command: Option<saiva_protocol::Command>,
 }
 
 impl Session {
@@ -55,6 +56,7 @@ impl Session {
             focused_id: None,
             onboarding: false,
             last_transcript: None,
+            pending_command: None,
         }
     }
 
@@ -131,5 +133,6 @@ impl Session {
     pub fn stop(&mut self) {
         self.state = SessionState::Stopped;
         self.gate.pending_confirm = None;
+        self.pending_command = None;
     }
 }

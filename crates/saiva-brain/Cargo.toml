@@ -12,7 +12,10 @@ authors.workspace = true
 base64 = { workspace = true }
 futures-util = { workspace = true }
 hex = { workspace = true }
+ndarray = { workspace = true }
+ort = { workspace = true, optional = true }
 reqwest = { workspace = true }
+whisper-rs = { workspace = true, optional = true }
 saiva-core = { workspace = true }
 saiva-protocol = { workspace = true }
 serde = { workspace = true }
@@ -23,6 +26,11 @@ tokio = { workspace = true }
 tokio-tungstenite = { workspace = true }
 toml = { workspace = true }
 tracing = { workspace = true }
+
+[features]
+default = ["native-stt"]
+native-stt = ["dep:ort"]
+whisper-rs = ["dep:whisper-rs"]
 
 [dev-dependencies]
 tokio = { workspace = true }

@@ -15,6 +15,8 @@ SaiVa follows DeskDive’s resident-daemon structure and aims at an OpenAI Skydi
 
 ## Quick start
 
+Linux / development:
+
 ```bash
 cargo build --release -p saiva-cli
 ./target/release/saiva models list
@@ -23,6 +25,26 @@ cargo build --release -p saiva-cli
 ./target/release/saiva status --json
 ./target/release/saiva run --text "scroll down"
 ```
+
+Windows 11 (PowerShell), from a checkout of this repo:
+
+```powershell
+# 1. Install Rust stable (MSVC) and Visual Studio Build Tools with the C++ workload.
+# 2. Download the official ONNX Runtime CPU package and keep onnxruntime.dll:
+#    https://github.com/microsoft/onnxruntime/releases
+rustup default stable-x86_64-pc-windows-msvc
+cargo build --release -p saiva-cli
+Copy-Item C:\path\to\onnxruntime.dll .\target\release\onnxruntime.dll
+# or: $env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"
+.\target\release\saiva.exe models download parakeet:v3
+.\target\release\saiva.exe daemon --mode drive
+.\target\release\saiva.exe status --json
+.\target\release\saiva.exe listen
+```
+
+The daemon opens a layered HUD pill, starts continuous WASAPI capture, and uses Windows.Graphics.Capture plus UI Automation. Allow microphone access if Windows prompts. If `parakeet:v3` is not downloaded yet, transcription reports `saiva models download parakeet:v3` and then tries loopback STT on `127.0.0.1` / `::1`.
+
+Native STT needs the downloaded SHA-256-verified model files and a loadable ONNX Runtime library. If the model is missing, SaiVa asks you to run `saiva models download` and then tries loopback STT on `127.0.0.1` / `::1`.
 
 On first daemon start, SaiVa speaks a local onboarding prompt and enters **Listening**. No paid API key is required for the default voice path.
 

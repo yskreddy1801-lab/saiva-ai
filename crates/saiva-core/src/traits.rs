@@ -93,6 +93,16 @@ pub trait AudioEngine: Send {
     fn sample_rate_hz(&self) -> u32 {
         24_000
     }
+    fn start_listen(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn stop_listen(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Drain newly captured 16 kHz mono PCM for VoiceGate.
+    fn poll_capture_16k(&mut self) -> Vec<i16> {
+        Vec::new()
+    }
 }
 
 /// Local TTS. Windows uses SAPI / SpeechSynthesizer; tests use a fake.

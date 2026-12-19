@@ -41,6 +41,7 @@ impl Owner {
         if !onboarding_done() {
             owner.begin_voice_onboarding();
         }
+        let _ = owner.backends.audio.start_listen();
         Ok(owner)
     }
 
@@ -77,6 +78,7 @@ impl Owner {
             ),
             IpcMethod::Listen => {
                 self.session.listen();
+                let _ = self.backends.audio.start_listen();
                 self.sync_hud();
                 IpcResponse::ok(
                     req.id,
@@ -93,6 +95,7 @@ impl Owner {
                 let _ = self.backends.hud.clear_guide();
                 let _ = self.backends.hud.clear_target_cue();
                 let _ = self.backends.audio.interrupt_playback();
+                let _ = self.backends.audio.stop_listen();
                 let _ = self.backends.speech.interrupt();
                 self.sync_hud();
                 IpcResponse::ok(req.id, json!({"stopped": true}))
@@ -260,7 +263,7 @@ impl Owner {
         }
     }
 
-    pub fn poll_local(&mut self) {
+    pub async fn poll_local(&mut self) {
         for event in self.backends.hooks.poll() {
             let _ = self.session.takeover.on_event(&event);
         }
@@ -270,7 +273,70 @@ impl Owner {
         } else if self.session.takeover.paused() {
             self.session.pause();
         }
+        if self.session.state == saiva_core::SessionState::Confirming {
+            if let Some((decision, origin)) = self.backends.hud.poll_confirm() {
+                if decision == saiva_core::ConfirmDecision::ApprovedPhysical
+                    && origin.can_approve_confirm()
+                {
+                    if let Some(cmd) = self.session.pending_command.clone() {
+                        let _ = execute_command(
+                            &mut self.session,
+                            &mut self.backends,
+                            &cmd,
+                            Origin::LocalPhysical,
+                        );
+                    }
+                } else {
+                    self.session.gate.pending_confirm = None;
+                    self.session.pending_command = None;
+                    self.session.state = saiva_core::SessionState::Idle;
+                }
+            }
+        }
+        let pcm = self.backends.audio.poll_capture_16k();
+        if !pcm.is_empty()
+            && matches!(
+                self.session.state,
+                saiva_core::SessionState::Listening
+                    | saiva_core::SessionState::Thinking
+                    | saiva_core::SessionState::Acting
+                    | saiva_core::SessionState::Confirming
+            )
+        {
+            let _ = self.ingest_captured_pcm(&pcm).await;
+        }
         self.sync_hud();
+    }
+
+    async fn ingest_captured_pcm(&mut self, samples: &[i16]) {
+        if let Ok(push) = self
+            .voice
+            .push_pcm(samples, &mut self.session, &mut self.backends)
+        {
+            if let Some(pcm) = push.utterance {
+                if let Ok(text) = self.voice.transcribe_utterance(&pcm).await {
+                    self.session.last_transcript = Some(text.clone());
+                    if self.session.onboarding {
+                        self.session.complete_onboarding();
+                        mark_onboarding_done();
+                    }
+                    let _ = run_turn(
+                        &self.plan,
+                        &mut self.session,
+                        &mut self.backends,
+                        &text,
+                        None,
+                    )
+                    .await;
+                    if self.session.state != saiva_core::SessionState::Stopped
+                        && self.session.state != saiva_core::SessionState::Paused
+                        && self.session.state != saiva_core::SessionState::Confirming
+                    {
+                        self.session.listen();
+                    }
+                }
+            }
+        }
     }
 }
 

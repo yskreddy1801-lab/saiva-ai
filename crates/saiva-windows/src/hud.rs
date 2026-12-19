@@ -2,26 +2,34 @@
 
 use std::sync::{Arc, Mutex};
 
-use saiva_core::{ConfirmDecision, CoreError, HudPill, OverlayHud, TargetCue};
-use saiva_protocol::{GuideShape, Origin, SYNTHETIC_INPUT_MARKER};
+use saiva_core::{
+    physical_confirm_decision, ConfirmDecision, CoreError, HudPill, OverlayHud, TargetCue,
+    CONFIRM_H as CORE_CONFIRM_H, PILL_H as CORE_PILL_H, PILL_W as CORE_PILL_W,
+};
+use saiva_protocol::{GuideShape, Origin};
 use windows::core::w;
-use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    BeginPaint, CreateSolidBrush, DeleteObject, DrawTextW, EndPaint, FillRect, GetStockObject,
-    InvalidateRect, SetBkMode, SetTextColor, BLACK_BRUSH, DT_CENTER, DT_SINGLELINE, DT_VCENTER,
-    HBRUSH, HGDIOBJ, PAINTSTRUCT, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreatePen, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
+    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ,
+    PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, PeekMessageW, RegisterClassW,
-    SetLayeredWindowAttributes, SetWindowDisplayAffinity, SetWindowPos, ShowWindow, CS_HREDRAW,
-    CS_VREDRAW, HWND_TOPMOST, LWA_ALPHA, PM_REMOVE, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOWNOACTIVATE,
-    WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_PAINT, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, PeekMessageW,
+    RegisterClassW, RegisterWindowMessageW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
+    UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
+    HTTRANSPARENT, HWND_TOPMOST, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOWNOACTIVATE, ULW_ALPHA,
+    UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
-const PILL_W: i32 = 280;
-const PILL_H: i32 = 56;
-const CONFIRM_H: i32 = 120;
+use crate::tray::WindowsTray;
+
+const PILL_W: i32 = CORE_PILL_W;
+const PILL_H: i32 = CORE_PILL_H;
+const CONFIRM_H: i32 = CORE_CONFIRM_H;
 
 #[derive(Default)]
 struct HudInner {
@@ -35,7 +43,9 @@ struct HudInner {
 
 pub struct WindowsHud {
     hwnd: HWND,
+    overlay: HWND,
     inner: Arc<Mutex<HudInner>>,
+    tray: WindowsTray,
 }
 
 unsafe impl Send for WindowsHud {}
@@ -49,15 +59,33 @@ impl WindowsHud {
         HUD_STATE.with(|slot| {
             *slot.borrow_mut() = Some(inner.clone());
         });
+        TASKBAR_CREATED.with(|slot| {
+            *slot.borrow_mut() = unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) };
+        });
         let hwnd = unsafe { create_layered_hud() }.unwrap_or(HWND::default());
+        let overlay = unsafe { create_overlay() }.unwrap_or(HWND::default());
         if !hwnd.0.is_null() {
             unsafe {
                 let _ = SetWindowDisplayAffinity(hwnd, WDA_EXCLUDEFROMCAPTURE);
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 230, LWA_ALPHA);
                 let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
             }
         }
-        Self { hwnd, inner }
+        if !overlay.0.is_null() {
+            unsafe {
+                let _ = SetWindowDisplayAffinity(overlay, WDA_EXCLUDEFROMCAPTURE);
+                let _ = ShowWindow(overlay, SW_SHOWNOACTIVATE);
+            }
+        }
+        let mut tray = WindowsTray::new(hwnd);
+        let _ = tray.add();
+        let hud = Self {
+            hwnd,
+            overlay,
+            inner,
+            tray,
+        };
+        hud.redraw(false);
+        hud
     }
 
     fn redraw(&self, confirm: bool) {
@@ -75,8 +103,9 @@ impl WindowsHud {
                 height,
                 SWP_NOMOVE | SWP_NOACTIVATE,
             );
-            let _ = InvalidateRect(Some(self.hwnd), None, true);
-            pump(self.hwnd, &self.inner);
+            paint_layered(self.hwnd, PILL_W, height, &self.inner);
+            paint_overlay(self.overlay, &self.inner);
+            pump(self.hwnd, &self.inner, &self.tray);
         }
     }
 }
@@ -96,11 +125,13 @@ impl OverlayHud for WindowsHud {
 
     fn show_target_cue(&mut self, cue: &TargetCue) -> Result<(), CoreError> {
         self.inner.lock().unwrap().cue = Some(cue.clone());
+        self.redraw(self.inner.lock().unwrap().pending.is_some());
         Ok(())
     }
 
     fn clear_target_cue(&mut self) -> Result<(), CoreError> {
         self.inner.lock().unwrap().cue = None;
+        self.redraw(self.inner.lock().unwrap().pending.is_some());
         Ok(())
     }
 
@@ -118,7 +149,7 @@ impl OverlayHud for WindowsHud {
     fn poll_confirm(&mut self) -> Option<(ConfirmDecision, Origin)> {
         if !self.hwnd.0.is_null() {
             unsafe {
-                pump(self.hwnd, &self.inner);
+                pump(self.hwnd, &self.inner, &self.tray);
             }
         }
         self.inner.lock().unwrap().decision.take()
@@ -126,11 +157,13 @@ impl OverlayHud for WindowsHud {
 
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.push(shape.clone());
+        self.redraw(self.inner.lock().unwrap().pending.is_some());
         Ok(())
     }
 
     fn clear_guide(&mut self) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.clear();
+        self.redraw(self.inner.lock().unwrap().pending.is_some());
         Ok(())
     }
 
@@ -142,13 +175,13 @@ impl OverlayHud for WindowsHud {
 thread_local! {
     static HUD_STATE: std::cell::RefCell<Option<Arc<Mutex<HudInner>>>> =
         const { std::cell::RefCell::new(None) };
+    static TASKBAR_CREATED: std::cell::RefCell<u32> = const { std::cell::RefCell::new(0) };
 }
 
 unsafe fn create_layered_hud() -> windows::core::Result<HWND> {
     let class = WNDCLASSW {
         style: CS_HREDRAW | CS_VREDRAW,
         lpfnWndProc: Some(wnd_proc),
-        hbrBackground: HBRUSH(unsafe { GetStockObject(BLACK_BRUSH) }.0),
         lpszClassName: w!("SaiVaHud"),
         ..Default::default()
     };
@@ -171,11 +204,55 @@ unsafe fn create_layered_hud() -> windows::core::Result<HWND> {
     }
 }
 
-unsafe fn pump(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
+unsafe fn create_overlay() -> windows::core::Result<HWND> {
+    let class = WNDCLASSW {
+        style: CS_HREDRAW | CS_VREDRAW,
+        lpfnWndProc: Some(overlay_proc),
+        lpszClassName: w!("SaiVaGuide"),
+        ..Default::default()
+    };
+    unsafe {
+        RegisterClassW(&class);
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let w = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let h = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        CreateWindowExW(
+            WS_EX_LAYERED | WS_EX_TOPMOST | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE | WS_EX_TRANSPARENT,
+            w!("SaiVaGuide"),
+            w!("SaiVa Guide"),
+            WS_POPUP,
+            x,
+            y,
+            w,
+            h,
+            None,
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+unsafe fn pump(hwnd: HWND, inner: &Arc<Mutex<HudInner>>, tray: &WindowsTray) {
     let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
-    while unsafe { PeekMessageW(&mut msg, Some(hwnd), 0, 0, PM_REMOVE) }.as_bool() {
+    while unsafe {
+        PeekMessageW(
+            &mut msg,
+            Some(hwnd),
+            0,
+            0,
+            windows::Win32::UI::WindowsAndMessaging::PM_REMOVE,
+        )
+    }
+    .as_bool()
+    {
+        let taskbar = TASKBAR_CREATED.with(|slot| *slot.borrow());
+        if taskbar != 0 && msg.message == taskbar {
+            let _ = tray.readd();
+        }
         if msg.message == WM_LBUTTONDOWN {
-            handle_click(msg.lParam, inner);
+            handle_click(hwnd, msg.lParam, inner);
         }
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
@@ -184,25 +261,16 @@ unsafe fn pump(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
     }
 }
 
-fn handle_click(lparam: LPARAM, inner: &Arc<Mutex<HudInner>>) {
+fn handle_click(hwnd: HWND, lparam: LPARAM, inner: &Arc<Mutex<HudInner>>) {
     let extra = unsafe { GetMessageExtraInfo() }.0 as usize;
-    if extra == SYNTHETIC_INPUT_MARKER {
-        return;
-    }
-    let x = (lparam.0 as u32 & 0xffff) as i32;
-    let y = ((lparam.0 as u32 >> 16) & 0xffff) as i32;
+    let x = (lparam.0 as u32 & 0xffff) as i16 as i32;
+    let y = ((lparam.0 as u32 >> 16) & 0xffff) as i16 as i32;
     let mut state = inner.lock().unwrap();
-    if state.pending.is_none() {
-        return;
-    }
-    if y >= PILL_H {
-        if x < PILL_W / 2 {
-            state.decision = Some((ConfirmDecision::ApprovedPhysical, Origin::LocalPhysical));
-        } else {
-            state.decision = Some((ConfirmDecision::Denied, Origin::LocalPhysical));
-        }
+    if let Some(decision) = physical_confirm_decision(x, y, state.pending.is_some(), extra) {
+        state.decision = Some(decision);
         state.pending = None;
     }
+    let _ = hwnd;
 }
 
 unsafe extern "system" fn wnd_proc(
@@ -211,62 +279,114 @@ unsafe extern "system" fn wnd_proc(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
-    if msg == WM_PAINT {
-        unsafe { paint(hwnd) };
+    let taskbar = TASKBAR_CREATED.with(|slot| *slot.borrow());
+    if taskbar != 0 && msg == taskbar {
         return LRESULT(0);
+    }
+    if msg == WM_NCHITTEST {
+        let pending = HUD_STATE.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .map(|inner| inner.lock().unwrap().pending.is_some())
+                .unwrap_or(false)
+        });
+        let mut pt = POINT {
+            x: (lparam.0 as u32 & 0xffff) as i16 as i32,
+            y: ((lparam.0 as u32 >> 16) & 0xffff) as i16 as i32,
+        };
+        unsafe {
+            let _ = ScreenToClient(hwnd, &mut pt);
+        }
+        return if saiva_core::confirm_card_hit(pt.x, pt.y, pending) != saiva_core::ConfirmHit::Miss
+        {
+            LRESULT(HTCLIENT as isize)
+        } else {
+            LRESULT(HTTRANSPARENT as isize)
+        };
     }
     if msg == WM_LBUTTONDOWN {
         HUD_STATE.with(|slot| {
             if let Some(inner) = slot.borrow().as_ref() {
-                handle_click(lparam, inner);
+                handle_click(hwnd, lparam, inner);
             }
         });
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
-unsafe fn paint(hwnd: HWND) {
-    let mut ps = PAINTSTRUCT::default();
-    let hdc = unsafe { BeginPaint(hwnd, &mut ps) };
-    let brush = unsafe { CreateSolidBrush(COLORREF(0x001A1A1A)) };
-    let rect = RECT {
-        left: 0,
-        top: 0,
-        right: PILL_W,
-        bottom: CONFIRM_H,
+unsafe extern "system" fn overlay_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if msg == WM_NCHITTEST {
+        return LRESULT(HTTRANSPARENT as isize);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<HudInner>>) {
+    let screen = unsafe { GetDC(None) };
+    let mem = unsafe { CreateCompatibleDC(Some(screen)) };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let bmp = unsafe { CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) };
+    let Ok(bmp) = bmp else {
+        unsafe {
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+        return;
+    };
+    let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
+    if !bits.is_null() {
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
+        };
+        for px in pixels.as_chunks_mut::<4>().0 {
+            px[0] = 0x1A;
+            px[1] = 0x1A;
+            px[2] = 0x1A;
+            px[3] = 230;
+        }
+    }
+    let (label, pending) = {
+        let state = inner.lock().unwrap();
+        (
+            if state.status.is_empty() {
+                state.pill.clone()
+            } else {
+                format!("{}  {}", state.pill, state.status)
+            },
+            state.pending.clone(),
+        )
     };
     unsafe {
-        FillRect(hdc, &rect, brush);
-        let _ = DeleteObject(HGDIOBJ(brush.0));
-        let _ = SetBkMode(hdc, TRANSPARENT);
-        let _ = SetTextColor(hdc, COLORREF(0x00F2F2F2));
+        let _ = SetBkMode(mem, TRANSPARENT);
+        let _ = SetTextColor(mem, COLORREF(0x00F2F2F2));
     }
-    let (label, pending) = HUD_STATE.with(|slot| {
-        slot.borrow()
-            .as_ref()
-            .map(|inner| {
-                let state = inner.lock().unwrap();
-                (
-                    if state.status.is_empty() {
-                        state.pill.clone()
-                    } else {
-                        format!("{}  {}", state.pill, state.status)
-                    },
-                    state.pending.clone(),
-                )
-            })
-            .unwrap_or_else(|| ("Idle".into(), None))
-    });
     let mut wide: Vec<u16> = label.encode_utf16().collect();
     let mut pill_rect = RECT {
         left: 8,
         top: 0,
-        right: PILL_W - 8,
+        right: width - 8,
         bottom: PILL_H,
     };
     unsafe {
         DrawTextW(
-            hdc,
+            mem,
             &mut wide,
             &mut pill_rect,
             DT_CENTER | DT_VCENTER | DT_SINGLELINE,
@@ -279,19 +399,201 @@ unsafe fn paint(hwnd: HWND) {
         let mut confirm_rect = RECT {
             left: 8,
             top: PILL_H,
-            right: PILL_W - 8,
-            bottom: CONFIRM_H,
+            right: width - 8,
+            bottom: height,
         };
         unsafe {
             DrawTextW(
-                hdc,
+                mem,
                 &mut confirm,
                 &mut confirm_rect,
                 DT_CENTER | DT_VCENTER | DT_SINGLELINE,
             );
         }
     }
+    if !bits.is_null() {
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
+        };
+        for px in pixels.as_chunks_mut::<4>().0 {
+            let a = px[3] as u16;
+            px[0] = ((px[0] as u16 * a) / 255) as u8;
+            px[1] = ((px[1] as u16 * a) / 255) as u8;
+            px[2] = ((px[2] as u16 * a) / 255) as u8;
+        }
+    }
+    let src = POINT { x: 0, y: 0 };
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
+        BlendOp: 0,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1,
+    };
+    let info = UPDATELAYEREDWINDOWINFO {
+        cbSize: std::mem::size_of::<UPDATELAYEREDWINDOWINFO>() as u32,
+        hdcDst: HDC::default(),
+        pptDst: std::ptr::null(),
+        psize: &size,
+        hdcSrc: mem,
+        pptSrc: &src,
+        crKey: COLORREF(0),
+        pblend: &blend,
+        dwFlags: ULW_ALPHA,
+        prcDirty: std::ptr::null(),
+    };
     unsafe {
-        let _ = EndPaint(hwnd, &ps);
+        let _ = UpdateLayeredWindowIndirect(hwnd, &info as *const _);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
+    }
+    let _ = info;
+    let _ = src;
+}
+
+unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
+    if hwnd.0.is_null() {
+        return;
+    }
+    let width = unsafe { GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) };
+    let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) };
+    let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
+    let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let screen = unsafe { GetDC(None) };
+    let mem = unsafe { CreateCompatibleDC(Some(screen)) };
+    let info = BITMAPINFO {
+        bmiHeader: BITMAPINFOHEADER {
+            biSize: std::mem::size_of::<BITMAPINFOHEADER>() as u32,
+            biWidth: width,
+            biHeight: -height,
+            biPlanes: 1,
+            biBitCount: 32,
+            biCompression: BI_RGB.0,
+            ..Default::default()
+        },
+        ..Default::default()
+    };
+    let mut bits = std::ptr::null_mut();
+    let Ok(bmp) =
+        (unsafe { CreateDIBSection(Some(mem), &info, DIB_RGB_COLORS, &mut bits, None, 0) })
+    else {
+        unsafe {
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
+        }
+        return;
+    };
+    let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
+    if !bits.is_null() {
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
+        };
+        pixels.fill(0);
+    }
+    let (drawings, cue) = {
+        let state = inner.lock().unwrap();
+        (state.drawings.clone(), state.cue.clone())
+    };
+    let pen = unsafe { CreatePen(PS_SOLID, 3, COLORREF(0x0000C8FF)) };
+    let old_pen = unsafe { SelectObject(mem, HGDIOBJ(pen.0)) };
+    for shape in drawings {
+        match shape {
+            GuideShape::Circle { x, y, r } => unsafe {
+                let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                    mem,
+                    x - origin_x - r,
+                    y - origin_y - r,
+                    x - origin_x + r,
+                    y - origin_y + r,
+                );
+            },
+            GuideShape::Box { x, y, w, h } => unsafe {
+                let _ = windows::Win32::Graphics::Gdi::Rectangle(
+                    mem,
+                    x - origin_x,
+                    y - origin_y,
+                    x - origin_x + w,
+                    y - origin_y + h,
+                );
+            },
+            GuideShape::Arrow { x1, y1, x2, y2 } => unsafe {
+                let _ = MoveToEx(mem, x1 - origin_x, y1 - origin_y, None);
+                let _ = LineTo(mem, x2 - origin_x, y2 - origin_y);
+            },
+            GuideShape::Label { x, y, text } => {
+                let mut wide: Vec<u16> = text.encode_utf16().collect();
+                let mut rect = RECT {
+                    left: x - origin_x,
+                    top: y - origin_y,
+                    right: x - origin_x + 240,
+                    bottom: y - origin_y + 24,
+                };
+                unsafe {
+                    let _ = SetTextColor(mem, COLORREF(0x0000C8FF));
+                    DrawTextW(mem, &mut wide, &mut rect, DT_SINGLELINE);
+                }
+            }
+            GuideShape::Clear => {}
+        }
+    }
+    if let Some(cue) = cue {
+        unsafe {
+            let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                mem,
+                cue.x - origin_x - 18,
+                cue.y - origin_y - 18,
+                cue.x - origin_x + 18,
+                cue.y - origin_y + 18,
+            );
+        }
+    }
+    if !bits.is_null() {
+        let pixels = unsafe {
+            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
+        };
+        for px in pixels.as_chunks_mut::<4>().0 {
+            if px[0] != 0 || px[1] != 0 || px[2] != 0 {
+                px[3] = 220;
+                let a = px[3] as u16;
+                px[0] = ((px[0] as u16 * a) / 255) as u8;
+                px[1] = ((px[1] as u16 * a) / 255) as u8;
+                px[2] = ((px[2] as u16 * a) / 255) as u8;
+            }
+        }
+    }
+    let size = SIZE {
+        cx: width,
+        cy: height,
+    };
+    let src = POINT { x: 0, y: 0 };
+    let blend = windows::Win32::Graphics::Gdi::BLENDFUNCTION {
+        BlendOp: 0,
+        BlendFlags: 0,
+        SourceConstantAlpha: 255,
+        AlphaFormat: 1,
+    };
+    unsafe {
+        let _ = UpdateLayeredWindow(
+            hwnd,
+            None,
+            None,
+            Some(&size),
+            Some(mem),
+            Some(&src),
+            COLORREF(0),
+            Some(&blend),
+            ULW_ALPHA,
+        );
+        SelectObject(mem, old_pen);
+        SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(pen.0));
+        let _ = DeleteObject(HGDIOBJ(bmp.0));
+        let _ = DeleteDC(mem);
+        ReleaseDC(None, screen);
     }
 }

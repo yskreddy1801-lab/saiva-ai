@@ -1,23 +1,35 @@
 //! Five-role model router, streaming dispatcher, free-first STT, and Live voice.
 
+#[cfg(feature = "native-stt")]
+mod asr_native;
+mod asr_whisper_rs;
 mod catalog;
 mod config;
 mod dispatcher;
 mod download;
 mod error;
+mod features;
 mod live;
+mod ort_runtime;
 mod provider;
 mod roles;
 mod router;
 mod stt;
+mod tokenizer;
 mod voice;
 
-pub use catalog::{default_model, find_model, local_model_catalog, LocalModel, ModelFile};
+#[cfg(feature = "native-stt")]
+pub use asr_native::{tdt_step, TdtStep};
+pub use catalog::{
+    default_model, find_model, local_model_catalog, model_files_ready, LocalModel, ModelFile,
+};
 pub use config::{default_model_dir, AppConfig, ProviderConfig, RoutingConfig, VoiceConfig};
 pub use dispatcher::{run_turn, TurnLog};
 pub use download::{download_model, sha256_hex, verify_sha256, HttpFetcher, ModelFetcher};
 pub use error::BrainError;
+pub use features::{nemo_log_mel, whisper_log_mel};
 pub use live::{LiveProvider, LiveSession};
+pub use ort_runtime::{find_ort_dylib, route_engine};
 pub use provider::{planner_system_prompt, stream_brain};
 pub use roles::{Role, RoleBinding};
 pub use router::{local_decide_addressed, local_motor_center, local_verify_changed, RoutePlan};

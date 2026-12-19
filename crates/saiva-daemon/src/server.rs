@@ -31,27 +31,40 @@ async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
     let _ = std::fs::remove_file(&sock);
     let listener = tokio::net::UnixListener::bind(&sock)?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700))?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     loop {
-        let (stream, _) = listener.accept().await?;
-        let client = owner.clone();
-        tokio::spawn(async move {
-            let _ = handle_stream(stream, client).await;
-        });
-        // Keep the accept loop single-owner: poll local events between clients.
-        owner.lock().await.poll_local();
+        tokio::select! {
+            accepted = listener.accept() => {
+                let (stream, _) = accepted?;
+                let client = owner.clone();
+                tokio::spawn(async move {
+                    let _ = handle_stream(stream, client).await;
+                });
+            }
+            _ = tick.tick() => {
+                owner.lock().await.poll_local().await;
+            }
+        }
     }
 }
 
 #[cfg(windows)]
 async fn serve_pipe(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonError> {
     let mut listener = crate::pipe::PipeListener::bind(&endpoint())?;
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
     loop {
-        let stream = listener.accept().await?;
-        let client = owner.clone();
-        tokio::spawn(async move {
-            let _ = handle_stream(stream, client).await;
-        });
-        owner.lock().await.poll_local();
+        tokio::select! {
+            accepted = listener.accept() => {
+                let stream = accepted?;
+                let client = owner.clone();
+                tokio::spawn(async move {
+                    let _ = handle_stream(stream, client).await;
+                });
+            }
+            _ = tick.tick() => {
+                owner.lock().await.poll_local().await;
+            }
+        }
     }
 }
 

@@ -13,7 +13,7 @@ members = [
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-rust-version = "1.85"
+rust-version = "1.92"
 repository = "https://origin.cursor.com/git/snapwork-technologies-pvt-ltd/tmp-4e1456af58eadc98"
 authors = ["SaiVa AI contributors"]
 
@@ -29,6 +29,9 @@ clap = { version = "4.5", features = ["derive"] }
 crossterm = "0.28"
 futures-util = "0.3"
 hex = "0.4"
+ndarray = "0.17"
+ort = { version = "=2.0.0-rc.15", default-features = false, features = ["std", "ndarray", "load-dynamic"] }
+whisper-rs = "0.14"
 ratatui = "0.29"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream", "multipart", "blocking"] }
 serde = { version = "1.0", features = ["derive"] }

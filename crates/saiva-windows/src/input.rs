@@ -123,10 +123,27 @@ impl InputDriver for WindowsInput {
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
         unsafe {
             let hwnd = WindowFromPoint(POINT { x, y });
-            if hwnd.0.is_null() {
+            if hwnd.0.is_null()
+                || !windows::Win32::UI::WindowsAndMessaging::IsWindow(Some(hwnd)).as_bool()
+            {
                 return Err(CoreError::Backend("WindowFromPoint missed".into()));
             }
-            let lp = LPARAM(((y as u32) << 16 | (x as u32 & 0xffff)) as isize);
+            let mut client = POINT { x, y };
+            if !windows::Win32::Graphics::Gdi::ScreenToClient(hwnd, &mut client).as_bool() {
+                return Err(CoreError::Backend("ScreenToClient failed".into()));
+            }
+            let again = WindowFromPoint(POINT { x, y });
+            if again != hwnd
+                && windows::Win32::UI::WindowsAndMessaging::GetAncestor(
+                    again,
+                    windows::Win32::UI::WindowsAndMessaging::GA_ROOT,
+                ) != hwnd
+            {
+                return Err(CoreError::Backend(
+                    "WindowFromPoint changed before PostMessageW".into(),
+                ));
+            }
+            let lp = LPARAM(saiva_core::client_lparam(client.x, client.y));
             PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), lp)
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
             PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lp)

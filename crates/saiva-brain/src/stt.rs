@@ -3,11 +3,9 @@ use std::path::Path;
 use saiva_core::VoicePolicy;
 use serde::Deserialize;
 
-use crate::catalog::find_model;
+use crate::catalog::{find_model, model_files_ready};
 use crate::config::VoiceConfig;
-use crate::download::verify_sha256;
 use crate::error::BrainError;
-
 /// Pure-Rust local ASR. Phase 1 ships a deterministic engine plus a trait
 /// ready for `ort` / `whisper-rs` without any Python runtime.
 pub trait LocalAsr: Send {
@@ -38,42 +36,61 @@ impl LocalAsr for FixtureAsr {
 }
 
 /// ONNX engine: models are catalogued and hash-verified. Inference binds to
-/// `ort` / `whisper-rs` behind this trait; no Python runtime is required.
+/// `ort` (and optional `whisper-rs`) with no Python runtime.
 pub struct OnnxAsr {
     pub model_id: String,
     pub ready: bool,
+    dir: std::path::PathBuf,
+    #[cfg(feature = "native-stt")]
+    engine: Option<crate::asr_native::NativeEngine>,
 }
 
 impl OnnxAsr {
     pub fn from_disk(model_id: &str, model_dir: &Path) -> Self {
-        let ready = find_model(model_id)
-            .map(|model| {
-                let dir = model_dir.join(model.id.replace(':', "_"));
-                model.files.iter().all(|file| {
-                    let path = dir.join(&file.path);
-                    path.exists() && verify_sha256(&path, &file.sha256).is_ok()
-                })
-            })
-            .unwrap_or(false);
+        let ready = model_files_ready(model_id, model_dir);
         Self {
             model_id: model_id.to_string(),
             ready,
+            dir: model_dir.join(model_id.replace(':', "_")),
+            #[cfg(feature = "native-stt")]
+            engine: None,
         }
+    }
+
+    pub fn missing_model_error(&self) -> BrainError {
+        BrainError::Provider(format!(
+            "local model {} is not downloaded; run `saiva models download {}`",
+            self.model_id, self.model_id
+        ))
     }
 }
 
 impl LocalAsr for OnnxAsr {
     fn transcribe(&mut self, pcm16_16khz: &[i16]) -> Result<String, BrainError> {
         if !self.ready {
-            return Err(BrainError::Provider(format!(
-                "local model {} is not loaded; run `saiva models download {}`",
-                self.model_id, self.model_id
-            )));
+            return Err(self.missing_model_error());
         }
-        // Hash-verified weights are present. Until the `ort` session is bound,
-        // keep a deterministic local transcript so the free path stays usable
-        // in tests and dry-run onboarding.
-        FixtureAsr::default().transcribe(pcm16_16khz)
+        #[cfg(feature = "native-stt")]
+        {
+            if self.engine.is_none() {
+                self.engine = Some(crate::asr_native::NativeEngine::load(
+                    &self.model_id,
+                    &self.dir,
+                )?);
+            }
+            self.engine
+                .as_mut()
+                .expect("engine loaded")
+                .transcribe(pcm16_16khz)
+        }
+        #[cfg(not(feature = "native-stt"))]
+        {
+            let _ = pcm16_16khz;
+            Err(BrainError::Provider(format!(
+                "native STT is disabled; cannot run {}",
+                crate::ort_runtime::route_engine(&self.model_id)
+            )))
+        }
     }
 
     fn engine_id(&self) -> &str {
@@ -217,10 +234,16 @@ struct TranscribeResponse {
 
 pub enum SttBackend {
     Local(Box<dyn LocalAsr>),
+    LocalThenLoopback {
+        local: Box<dyn LocalAsr>,
+        loopback: LoopbackStt,
+    },
     Loopback(LoopbackStt),
     Groq(GroqWhisper),
     GeminiLive,
-    Cloud { name: String },
+    Cloud {
+        name: String,
+    },
 }
 
 impl SttBackend {
@@ -236,7 +259,10 @@ impl SttBackend {
     }
 
     pub fn is_local(&self) -> bool {
-        matches!(self, SttBackend::Local(_) | SttBackend::Loopback(_))
+        matches!(
+            self,
+            SttBackend::Local(_) | SttBackend::LocalThenLoopback { .. } | SttBackend::Loopback(_)
+        )
     }
 
     pub async fn transcribe_pcm(
@@ -247,6 +273,20 @@ impl SttBackend {
         self.ensure_allowed(policy)?;
         match self {
             SttBackend::Local(asr) => asr.transcribe(pcm16_16khz),
+            SttBackend::LocalThenLoopback { local, loopback } => {
+                match local.transcribe(pcm16_16khz) {
+                    Ok(text) => Ok(text),
+                    Err(local_err) => match loopback
+                        .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
+                        .await
+                    {
+                        Ok(text) => Ok(text),
+                        Err(loop_err) => Err(BrainError::Provider(format!(
+                            "{local_err}. Loopback fallback also failed: {loop_err}"
+                        ))),
+                    },
+                }
+            }
             SttBackend::Loopback(client) => {
                 client
                     .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
@@ -279,6 +319,9 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
                 .unwrap_or_else(|| "http://127.0.0.1:8178/v1".into());
             Ok(SttBackend::Loopback(LoopbackStt::new(url)?))
         }
+        "whisper-rs" => Ok(SttBackend::Local(Box::new(
+            crate::asr_whisper_rs::WhisperRsAsr::from_env()?,
+        ))),
         "groq" | "groq:whisper" => {
             let backend = SttBackend::Groq(GroqWhisper::new(
                 std::env::var("GROQ_API_KEY").unwrap_or_default(),
@@ -304,9 +347,15 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
             if id == "fixture" || id == "fake:demo" {
                 Ok(SttBackend::Local(Box::new(FixtureAsr::default())))
             } else {
-                Ok(SttBackend::Local(Box::new(OnnxAsr::from_disk(
-                    id, model_dir,
-                ))))
+                let local = Box::new(OnnxAsr::from_disk(id, model_dir));
+                if let Some(url) = voice.loopback_url.clone() {
+                    Ok(SttBackend::LocalThenLoopback {
+                        local,
+                        loopback: LoopbackStt::new(url)?,
+                    })
+                } else {
+                    Ok(SttBackend::Local(local))
+                }
             }
         }
     }
@@ -373,8 +422,36 @@ mod tests {
             stt_from_config(&VoiceConfig::default(), Path::new("/tmp/saiva-missing")).unwrap();
         assert!(backend.is_local());
         match backend {
+            SttBackend::LocalThenLoopback { local, .. } => assert_eq!(local.engine_id(), "onnx"),
             SttBackend::Local(asr) => assert_eq!(asr.engine_id(), "onnx"),
             _ => panic!("expected local ONNX"),
+        }
+    }
+
+    #[test]
+    fn missing_local_model_asks_for_download() {
+        let mut asr = OnnxAsr::from_disk("parakeet:v3", Path::new("/tmp/saiva-missing-models"));
+        assert!(!asr.ready);
+        let err = asr.transcribe(&[1, 2, 3]).unwrap_err().to_string();
+        assert!(err.contains("saiva models download parakeet:v3"));
+    }
+
+    #[test]
+    fn routes_whisper_and_canary_to_onnx() {
+        for id in ["whisper:small", "whisper:turbo", "canary:180m-flash"] {
+            let backend = stt_from_config(
+                &VoiceConfig {
+                    stt: id.into(),
+                    loopback_url: None,
+                    ..VoiceConfig::default()
+                },
+                Path::new("/tmp/saiva-missing"),
+            )
+            .unwrap();
+            match backend {
+                SttBackend::Local(asr) => assert_eq!(asr.engine_id(), "onnx"),
+                _ => panic!("expected local ONNX for {id}"),
+            }
         }
     }
 }

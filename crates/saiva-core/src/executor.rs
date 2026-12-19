@@ -63,6 +63,7 @@ pub fn execute_command(
         SafetyDecision::Confirm { reason } => {
             if session.gate.pending_confirm.is_none() {
                 session.gate.pending_confirm = Some(cmd.summary());
+                session.pending_command = Some(cmd.clone());
                 session.state = SessionState::Confirming;
                 backends.hud.show_pill(session.hud_pill())?;
                 backends.hud.request_confirm(&cmd.summary())?;
@@ -84,8 +85,10 @@ pub fn execute_command(
                         .approve(confirm_origin)
                         .map_err(CoreError::ConfirmRejected)?;
                     session.state = SessionState::Acting;
+                    session.pending_command = None;
                 }
                 _ => {
+                    session.pending_command = None;
                     return Err(CoreError::ConfirmRejected(
                         "only a physical local Confirm click can approve".into(),
                     ));
@@ -256,12 +259,15 @@ fn act(
             }
         }
         Command::PressElement { id } => {
+            let _ = backends.accessibility.refresh();
             backends.accessibility.press(*id)?;
         }
         Command::TypeElement { id, text } => {
+            let _ = backends.accessibility.refresh();
             backends.accessibility.set_value(*id, text)?;
         }
         Command::FocusElement { id } => {
+            let _ = backends.accessibility.refresh();
             backends.accessibility.focus(*id)?;
             session.focused_id = Some(*id);
         }

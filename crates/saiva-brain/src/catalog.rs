@@ -41,6 +41,18 @@ pub fn local_model_catalog() -> Vec<LocalModel> {
                         .into(),
                     size: 138778,
                 },
+                ModelFile {
+                    path: "vocab.txt".into(),
+                    sha256: "d58544679ea4bc6ac563d1f545eb7d474bd6cfa467f0a6e2c1dc1c7d37e3c35d"
+                        .into(),
+                    size: 93939,
+                },
+                ModelFile {
+                    path: "config.json".into(),
+                    sha256: "eaab520009b972fb278a2ecdadb80661031aac7d14cda8b23b6a89eefe1ddd1c"
+                        .into(),
+                    size: 221,
+                },
             ],
         },
         LocalModel {
@@ -60,6 +72,12 @@ pub fn local_model_catalog() -> Vec<LocalModel> {
                         .into(),
                     size: 155989346,
                 },
+                ModelFile {
+                    path: "tokenizer.json".into(),
+                    sha256: "27fc476bfe7f17299480be2273fc0608e4d5a99aba2ab5dec5374b4482d1a566"
+                        .into(),
+                    size: 2480466,
+                },
             ],
         },
         LocalModel {
@@ -75,9 +93,15 @@ pub fn local_model_catalog() -> Vec<LocalModel> {
                 },
                 ModelFile {
                     path: "onnx/decoder_model_int8.onnx".into(),
-                    sha256: "dacc6ea7994f1f669b8d477fd2043a77703e15fae16d7b748fde235748170057"
+                    sha256: "b54c67a80cf31304d75b8d525393e8758c23f848027d4fa916f26077e9f4bde2"
                         .into(),
                     size: 439684851,
+                },
+                ModelFile {
+                    path: "tokenizer.json".into(),
+                    sha256: "6d8cbd7cd0d8d5815e478dac67b85a26bbe77c1f5e0c6d76d1ce2abc0e5f21ca"
+                        .into(),
+                    size: 2480617,
                 },
             ],
         },
@@ -98,6 +122,18 @@ pub fn local_model_catalog() -> Vec<LocalModel> {
                         .into(),
                     size: 85230868,
                 },
+                ModelFile {
+                    path: "vocab.txt".into(),
+                    sha256: "2dae6fc7815f9640645e0c765522b278ee0cef49b482d91f6913e334628d3e77"
+                        .into(),
+                    size: 53555,
+                },
+                ModelFile {
+                    path: "config.json".into(),
+                    sha256: "9aaa81c1b2c812b338e9ad4fbe008ce5e8f0dea54adcf7730b5409af0e494734"
+                        .into(),
+                    size: 193,
+                },
             ],
         },
     ]
@@ -112,6 +148,18 @@ pub fn default_model() -> LocalModel {
         .into_iter()
         .find(|m| m.default)
         .expect("catalog has a default")
+}
+
+pub fn model_files_ready(model_id: &str, model_dir: &std::path::Path) -> bool {
+    find_model(model_id)
+        .map(|model| {
+            let dir = model_dir.join(model.id.replace(':', "_"));
+            model.files.iter().all(|file| {
+                let path = dir.join(&file.path);
+                path.exists() && crate::download::verify_sha256(&path, &file.sha256).is_ok()
+            })
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]
@@ -132,5 +180,15 @@ mod tests {
         assert!(find_model("whisper:small").is_some());
         assert!(find_model("whisper:turbo").is_some());
         assert!(find_model("canary:180m-flash").is_some());
+        assert!(find_model("parakeet:v3")
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == "vocab.txt"));
+        assert!(find_model("whisper:small")
+            .unwrap()
+            .files
+            .iter()
+            .any(|f| f.path == "tokenizer.json"));
     }
 }

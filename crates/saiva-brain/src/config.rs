@@ -55,8 +55,12 @@ pub struct VoiceConfig {
     pub stt: String,
     #[serde(default = "default_tts")]
     pub tts: String,
-    #[serde(default)]
+    #[serde(default = "default_loopback")]
     pub loopback_url: Option<String>,
+}
+
+fn default_loopback() -> Option<String> {
+    Some("http://127.0.0.1:8178/v1".into())
 }
 
 fn default_true() -> bool {

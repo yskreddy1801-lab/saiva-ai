@@ -74,7 +74,7 @@ Wake-word mode sets `VoicePolicy.local_only` and refuses every cloud STT adapter
 | `whisper:turbo` | `onnx-community/whisper-large-v3-turbo` | no |
 | `canary:180m-flash` | `istupakov/canary-180m-flash-onnx` | no |
 
-Inference sits behind the pure-Rust `LocalAsr` trait so `ort` / `whisper-rs` can bind without Python. Until a model is downloaded, transcription asks the user to run the downloader.
+Inference sits behind the pure-Rust `LocalAsr` trait. The default `native-stt` feature loads ONNX Runtime dynamically through `ort` (`ORT_DYLIB_PATH` or a sibling `onnxruntime` library) and runs `parakeet:v3`, `whisper:small`, `whisper:turbo`, and `canary:180m-flash` with no Python. Optional `whisper-rs` is feature-gated because it compiles C++. Until a model is downloaded, transcription asks the user to run the downloader and then tries loopback `/audio/transcriptions` on `127.0.0.1` / `::1`.
 
 ### Loopback STT
 
@@ -110,12 +110,12 @@ Wake-word or `local_only = true` refuses them.
 | 300 ms Calm guard | yes | — | yes |
 | Streaming line-by-line planner | — | yes | yes |
 | Instant local commands | — | yes | yes |
-| Windows.Graphics.Capture + Private mode | — | yes | GDI fallback + Private composite; WGC session on real desktop |
-| IUIAutomation `#N` + password exclusion | — | yes | tree walk + `#N`; invoke/value on hardware |
+| Windows.Graphics.Capture + Private mode | — | yes | WGC `CreateForMonitor` / `CreateForWindow`, D3D11 readback, WIC JPEG; GDI fallback |
+| IUIAutomation `#N` + password exclusion | — | yes | cached `ElementFromHandleBuildCache`, password skip, Invoke/Value/Focus |
 | Background / Drive / Guide | — | yes | yes |
 | Takeover hooks, Esc×2 | — | yes | yes |
-| WASAPI PTT / Live | — | yes | WASAPI init + Live scaffold |
-| Free local STT catalog | partial | yes | yes |
+| WASAPI PTT / Live | — | yes | continuous shared-mode capture into VoiceGate; interruption-aware render |
+| Free local STT catalog | partial | yes | native `ort` inference + loopback fallback |
 | Adaptive VoiceGate | yes | — | yes (80 ms pre-roll) |
 
 ## IPC protocol
@@ -173,15 +173,15 @@ Drive clicks wait 300 ms (Calm guard). Unicode typing is paced at 15 ms/char for
 | Concern | API |
 | --- | --- |
 | DPI | Per-Monitor V2, per capture thread |
-| Capture | `Windows.Graphics.Capture` + D3D11 + WIC JPEG when a compositor session exists; otherwise GDI `BitBlt` of the virtual screen |
-| Private mode | process-lifetime `CoIncrementMTAUsage`; enumerate visible HWNDs by exe name; composite matches, fail closed |
-| Accessibility | `IUIAutomation` control-view walk, `#N` ids, `IsPassword` skip |
+| Capture | `Windows.Graphics.Capture` (`CreateForMonitor`, Private `CreateForWindow`), D3D11 staging readback, aspect-preserving scale to 1920 px, WIC JPEG; GDI `BitBlt` fallback |
+| Private mode | process-lifetime `CoIncrementMTAUsage`; per-window capture composited onto black; fail closed |
+| Accessibility | `ElementFromHandleBuildCache`, `#N` ids, `IsPassword` skip, Invoke/Toggle/SelectionItem/ExpandCollapse/Value/SetFocus |
 | Drive input | `SendInput` with extra-info marker |
-| Background click | `WindowFromPoint` + `PostMessageW` |
+| Background click | `WindowFromPoint` validation, `ScreenToClient`, `PostMessageW` |
 | Takeover | `WH_KEYBOARD_LL` / `WH_MOUSE_LL` |
-| HUD | layered topmost tool window, `WDA_EXCLUDEFROMCAPTURE`, Confirm hit-test |
-| Tray | `Shell_NotifyIconW` |
-| Audio | WASAPI shared-mode capture/render, 24 kHz playback; VoiceGate consumes 16 kHz |
+| HUD | `UpdateLayeredWindowIndirect`, `WDA_EXCLUDEFROMCAPTURE`, click-through except Confirm buttons, Guide overlay |
+| Tray | `Shell_NotifyIconW` with `TaskbarCreated` recovery |
+| Audio | continuous WASAPI shared-mode capture resampled to 16 kHz for VoiceGate; barge-in interrupts SAPI/WASAPI |
 | TTS | SAPI `ISpVoice` |
 | Secrets | Windows Credential Manager |
 | IPC | named pipe + `ConvertStringSecurityDescriptorToSecurityDescriptorW` |
@@ -200,13 +200,10 @@ Instant phrases (`scroll down`, `next tab`, `type …`) skip the LLM and still p
 
 ## Tests
 
-Linux and Windows CI run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. Coverage includes the streaming parser, five execution modes, Confirm origin checks, takeover, VoiceGate speculative/retract/barge-in, loopback host checks, wake-word cloud refusal, daemon IPC, voice PCM onboarding, and MCP tools.
+Linux and Windows CI run `cargo fmt --check`, `cargo clippy --workspace --all-targets -- -D warnings`, and `cargo test --workspace`. Coverage includes the streaming parser, five execution modes, Confirm origin checks, takeover, VoiceGate speculative/retract/barge-in, loopback host checks, wake-word cloud refusal, daemon IPC, voice PCM onboarding, MCP tools, 16 kHz resampling into VoiceGate, local ONNX routing and TDT duration steps, Private compositing, UIA password filtering and `#N` dispatch, and HUD Confirm-card click gating.
 
 ## Phase 2 (real Windows hardware)
 
-- Bind `ort` / `whisper-rs` inference for the downloaded ONNX models
-- Full WGC + WIC JPEG path on a live compositor
-- UIA Invoke/Value patterns for `#N` press/type
-- Continuous WASAPI capture into VoiceGate
-- Tray recovery and HUD cue painting on a physical display
+Phase 2 binds native `ort` inference, live WGC + WIC capture, cached UIA `#N` actions, continuous WASAPI into VoiceGate, and the layered HUD / tray. Remaining optional work:
+
 - Gemini Live / OpenAI Realtime duplex on device

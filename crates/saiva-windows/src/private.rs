@@ -58,6 +58,23 @@ pub struct WindowRect {
 
 /// Visible top-level windows whose process image matches the private target.
 pub fn matching_windows(target: &PrivateTarget) -> Vec<WindowRect> {
+    matching_hwnds(target)
+        .into_iter()
+        .filter_map(|hwnd| {
+            let mut rect = RECT::default();
+            unsafe { GetWindowRect(hwnd, &mut rect) }.ok()?;
+            Some(WindowRect {
+                left: rect.left,
+                top: rect.top,
+                right: rect.right,
+                bottom: rect.bottom,
+            })
+        })
+        .collect()
+}
+
+/// Visible HWNDs for the private target, used by `CreateForWindow`.
+pub fn matching_hwnds(target: &PrivateTarget) -> Vec<HWND> {
     let mut found = Vec::new();
     let mut ctx = EnumCtx {
         target: target.clone(),
@@ -71,7 +88,7 @@ pub fn matching_windows(target: &PrivateTarget) -> Vec<WindowRect> {
 
 struct EnumCtx {
     target: PrivateTarget,
-    found: *mut Vec<WindowRect>,
+    found: *mut Vec<HWND>,
 }
 
 unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -89,16 +106,8 @@ unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
     if !process_matches(pid, &ctx.target) {
         return BOOL(1);
     }
-    let mut rect = RECT::default();
-    if unsafe { GetWindowRect(hwnd, &mut rect) }.is_ok() {
-        unsafe {
-            (*ctx.found).push(WindowRect {
-                left: rect.left,
-                top: rect.top,
-                right: rect.right,
-                bottom: rect.bottom,
-            });
-        }
+    unsafe {
+        (*ctx.found).push(hwnd);
     }
     BOOL(1)
 }

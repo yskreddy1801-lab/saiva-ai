@@ -21,6 +21,8 @@ mod hud;
 #[cfg(windows)]
 mod input;
 #[cfg(windows)]
+mod jpeg;
+#[cfg(windows)]
 mod private;
 #[cfg(windows)]
 mod tray;

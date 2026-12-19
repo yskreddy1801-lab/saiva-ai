@@ -129,7 +129,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 "stopped",
             )
         }
-        Commands::Ui => tui::run_tui().map_err(|e| e.to_string()),
+        Commands::Ui => tui::run_tui().await.map_err(|e| e.to_string()),
         Commands::Mcp => {
             let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
             mcp::serve_stdio(&mut owner)

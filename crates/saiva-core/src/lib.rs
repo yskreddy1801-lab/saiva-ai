@@ -1,17 +1,28 @@
 //! Session control, safety, execution modes, and OS-neutral desktop traits.
 
+mod audio;
+mod capture_util;
 mod claim;
 mod error;
 mod executor;
 mod fake;
 mod hud;
+mod hud_hit;
 mod instant;
 mod mode;
 mod safety;
 mod session;
 mod takeover;
 mod traits;
+mod uia_dispatch;
+mod uia_index;
 mod voice_gate;
+
+pub use audio::{downmix_to_mono, resample_mono_i16, to_voice_gate_pcm};
+pub use capture_util::{composite_private, scale_to_max_edge, Rect as CaptureRect};
+pub use hud_hit::{
+    confirm_card_hit, physical_confirm_decision, ConfirmHit, CONFIRM_H, PILL_H, PILL_W,
+};
 
 pub use claim::DesktopClaim;
 pub use error::CoreError;
@@ -31,6 +42,10 @@ pub use traits::{
     CredentialStore, DesktopBackends, InputDriver, OverlayHud, ScreenCapture, SpeechSynth,
     TakeoverHooks,
 };
+pub use uia_dispatch::{
+    client_lparam, press_pattern_order, require_actionable_node, screen_to_client, UiaPattern,
+};
+pub use uia_index::{find_indexed, index_visible_nodes};
 pub use voice_gate::{
     tone, VoiceGate, VoiceGateEvent, VoicePolicy, END_PAUSE_WINDOWS, ONSET_WINDOWS,
     PREROLL_SAMPLES, SAMPLE_RATE_HZ, SPECULATIVE_PAUSE_WINDOWS, WINDOW_SAMPLES,

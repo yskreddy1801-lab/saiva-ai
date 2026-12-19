@@ -64,8 +64,18 @@ impl VoicePipeline {
                 }
                 VoiceGateEvent::Speculative { pcm } => {
                     self.stt.ensure_allowed(self.policy)?;
-                    if let SttBackend::Local(asr) = &mut self.stt {
-                        self.speculative = Some(asr.transcribe(pcm)?);
+                    match &mut self.stt {
+                        SttBackend::Local(asr) => {
+                            if let Ok(text) = asr.transcribe(pcm) {
+                                self.speculative = Some(text);
+                            }
+                        }
+                        SttBackend::LocalThenLoopback { local, .. } => {
+                            if let Ok(text) = local.transcribe(pcm) {
+                                self.speculative = Some(text);
+                            }
+                        }
+                        _ => {}
                     }
                 }
                 VoiceGateEvent::RetractSpeculative => {
