@@ -113,11 +113,7 @@ impl InputDriver for WindowsInput {
     }
 
     fn open_target(&mut self, target: &str) -> Result<(), CoreError> {
-        std::process::Command::new("cmd")
-            .args(["/C", "start", "", target])
-            .spawn()
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-        Ok(())
+        crate::launch::open_target(target)
     }
 
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {

@@ -33,6 +33,16 @@ pub fn execute_command(
     cmd: &Command,
     origin: Origin,
 ) -> Result<ExecReport, CoreError> {
+    // Defensive: drop ASR sentence punctuation from open targets ("notepad.").
+    let cleaned_open;
+    let cmd = if let Command::Open { target } = cmd {
+        cleaned_open = Command::Open {
+            target: crate::instant::clean_open_target(target),
+        };
+        &cleaned_open
+    } else {
+        cmd
+    };
     poll_takeover(session, backends)?;
     if session.state == SessionState::Stopped {
         return Err(CoreError::Stopped);

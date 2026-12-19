@@ -23,6 +23,8 @@ mod input;
 #[cfg(windows)]
 mod jpeg;
 #[cfg(windows)]
+mod launch;
+#[cfg(windows)]
 mod private;
 #[cfg(windows)]
 mod tray;
