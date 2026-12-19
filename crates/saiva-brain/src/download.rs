@@ -35,6 +35,9 @@ impl HttpFetcher {
         let client = reqwest::blocking::Client::builder()
             .https_only(true)
             .redirect(reqwest::redirect::Policy::limited(4))
+            // The blocking client defaults to a 30 s total timeout, which aborts the
+            // ~636 MB parakeet encoder download on ordinary connections.
+            .timeout(std::time::Duration::from_secs(30 * 60))
             .build()
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         Ok(Self { client })

@@ -59,7 +59,11 @@ enum ModelCmd {
     Download { id: String },
 }
 
-#[tokio::main]
+// Keep every task on the thread that created the HUD windows. Win32 sends
+// messages synchronously to a window's owner thread, so repainting the HUD
+// from a multi-thread Tokio worker deadlocks the daemon on Windows.
+#[cfg_attr(windows, tokio::main(flavor = "current_thread"))]
+#[cfg_attr(not(windows), tokio::main)]
 async fn main() {
     tracing_subscriber::fmt()
         .with_env_filter(tracing_subscriber::EnvFilter::from_default_env())

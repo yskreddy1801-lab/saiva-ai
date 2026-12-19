@@ -10,10 +10,12 @@ use saiva_protocol::{GuideShape, Origin};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreatePen, DeleteDC, DeleteObject, DrawTextW, GetDC,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW, GetDC,
     LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
     BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ,
-    PS_SOLID, TRANSPARENT,
+    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
+    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, PeekMessageW,
@@ -113,7 +115,8 @@ impl WindowsHud {
 impl OverlayHud for WindowsHud {
     fn show_status(&mut self, text: &str) -> Result<(), CoreError> {
         self.inner.lock().unwrap().status = text.to_string();
-        self.redraw(self.inner.lock().unwrap().pending.is_some());
+        let confirm = self.inner.lock().unwrap().pending.is_some();
+        self.redraw(confirm);
         Ok(())
     }
 
@@ -125,13 +128,15 @@ impl OverlayHud for WindowsHud {
 
     fn show_target_cue(&mut self, cue: &TargetCue) -> Result<(), CoreError> {
         self.inner.lock().unwrap().cue = Some(cue.clone());
-        self.redraw(self.inner.lock().unwrap().pending.is_some());
+        let confirm = self.inner.lock().unwrap().pending.is_some();
+        self.redraw(confirm);
         Ok(())
     }
 
     fn clear_target_cue(&mut self) -> Result<(), CoreError> {
         self.inner.lock().unwrap().cue = None;
-        self.redraw(self.inner.lock().unwrap().pending.is_some());
+        let confirm = self.inner.lock().unwrap().pending.is_some();
+        self.redraw(confirm);
         Ok(())
     }
 
@@ -157,13 +162,15 @@ impl OverlayHud for WindowsHud {
 
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.push(shape.clone());
-        self.redraw(self.inner.lock().unwrap().pending.is_some());
+        let confirm = self.inner.lock().unwrap().pending.is_some();
+        self.redraw(confirm);
         Ok(())
     }
 
     fn clear_guide(&mut self) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.clear();
-        self.redraw(self.inner.lock().unwrap().pending.is_some());
+        let confirm = self.inner.lock().unwrap().pending.is_some();
+        self.redraw(confirm);
         Ok(())
     }
 
@@ -326,6 +333,80 @@ unsafe extern "system" fn overlay_proc(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+const PILL_ALPHA: f32 = 235.0;
+const BG: [f32; 3] = [30.0, 30.0, 34.0]; // RGB of the dark pill surface
+
+fn state_dot_color(pill: &str) -> [f32; 3] {
+    match pill {
+        "Listening" => [52.0, 211.0, 153.0], // emerald
+        "Thinking" => [56.0, 189.0, 248.0],  // sky blue
+        "Acting" => [167.0, 139.0, 250.0],   // violet
+        "Confirm" => [251.0, 191.0, 36.0],   // amber
+        "Paused" => [148.0, 163.0, 184.0],   // slate
+        _ => [100.0, 116.0, 139.0],          // idle slate
+    }
+}
+
+/// Signed-distance coverage of a rounded rectangle (1 = inside, 0 = outside).
+fn rounded_coverage(x: f32, y: f32, w: f32, h: f32, r: f32) -> f32 {
+    let dx = (x - w / 2.0).abs() - (w / 2.0 - r);
+    let dy = (y - h / 2.0).abs() - (h / 2.0 - r);
+    let outside = (dx.max(0.0).powi(2) + dy.max(0.0).powi(2)).sqrt();
+    let inside = dx.max(dy).min(0.0);
+    let dist = outside + inside - r;
+    (0.5 - dist).clamp(0.0, 1.0)
+}
+
+fn circle_coverage(x: f32, y: f32, cx: f32, cy: f32, r: f32) -> f32 {
+    let d = ((x - cx).powi(2) + (y - cy).powi(2)).sqrt();
+    (r + 0.5 - d).clamp(0.0, 1.0)
+}
+
+unsafe fn make_font(height: i32, weight: i32) -> windows::Win32::Graphics::Gdi::HFONT {
+    unsafe {
+        CreateFontW(
+            -height,
+            0,
+            0,
+            0,
+            weight,
+            0,
+            0,
+            0,
+            DEFAULT_CHARSET,
+            FONT_OUTPUT_PRECISION(OUT_DEFAULT_PRECIS.0),
+            FONT_CLIP_PRECISION(CLIP_DEFAULT_PRECIS.0),
+            FONT_QUALITY(ANTIALIASED_QUALITY.0),
+            DEFAULT_PITCH.0 as u32,
+            w!("Segoe UI"),
+        )
+    }
+}
+
+unsafe fn draw_text(
+    mem: HDC,
+    text: &str,
+    rect: &mut RECT,
+    font: windows::Win32::Graphics::Gdi::HFONT,
+    color: u32,
+    flags: windows::Win32::Graphics::Gdi::DRAW_TEXT_FORMAT,
+) {
+    let mut wide: Vec<u16> = text.encode_utf16().collect();
+    unsafe {
+        let old = SelectObject(mem, HGDIOBJ(font.0));
+        let _ = SetTextColor(mem, COLORREF(color));
+        DrawTextW(mem, &mut wide, rect, flags);
+        SelectObject(mem, old);
+    }
+}
+
+/// Skydive-style floating pill: rounded, dark translucent surface, state dot,
+/// "SaiVa · <state>" title in Segoe UI, optional status subtitle, and the
+/// Confirm / Cancel row while a confirmation is pending.
+///
+/// GDI text drawing writes zero into the alpha byte of every pixel it touches,
+/// so the glyphs are recovered from their luminance against a known background
+/// before the surface is premultiplied for UpdateLayeredWindow.
 unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<HudInner>>) {
     let screen = unsafe { GetDC(None) };
     let mem = unsafe { CreateCompatibleDC(Some(screen)) };
@@ -351,77 +432,133 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
         return;
     };
     let old = unsafe { SelectObject(mem, HGDIOBJ(bmp.0)) };
-    if !bits.is_null() {
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
-        };
-        for px in pixels.as_chunks_mut::<4>().0 {
-            px[0] = 0x1A;
-            px[1] = 0x1A;
-            px[2] = 0x1A;
-            px[3] = 230;
+    if bits.is_null() {
+        unsafe {
+            SelectObject(mem, old);
+            let _ = DeleteObject(HGDIOBJ(bmp.0));
+            let _ = DeleteDC(mem);
+            ReleaseDC(None, screen);
         }
+        return;
     }
-    let (label, pending) = {
+    let count = (width * height) as usize;
+    let pixels = unsafe { std::slice::from_raw_parts_mut(bits as *mut u8, count * 4) };
+    // Known opaque background (BGRA) with alpha 255 so GDI output is predictable.
+    for px in pixels.as_chunks_mut::<4>().0 {
+        px[0] = BG[2] as u8;
+        px[1] = BG[1] as u8;
+        px[2] = BG[0] as u8;
+        px[3] = 255;
+    }
+
+    let (pill, status, pending) = {
         let state = inner.lock().unwrap();
         (
-            if state.status.is_empty() {
-                state.pill.clone()
-            } else {
-                format!("{}  {}", state.pill, state.status)
-            },
+            state.pill.clone(),
+            state.status.clone(),
             state.pending.clone(),
         )
     };
     unsafe {
         let _ = SetBkMode(mem, TRANSPARENT);
-        let _ = SetTextColor(mem, COLORREF(0x00F2F2F2));
     }
-    let mut wide: Vec<u16> = label.encode_utf16().collect();
-    let mut pill_rect = RECT {
-        left: 8,
-        top: 0,
-        right: width - 8,
-        bottom: PILL_H,
+    let title_font = unsafe { make_font(16, FW_SEMIBOLD.0 as i32) };
+    let sub_font = unsafe { make_font(12, FW_NORMAL.0 as i32) };
+    let text_flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
+    let text_left = 40;
+    let has_sub = !status.is_empty() && status != pill;
+    let title = format!("SaiVa  \u{00B7}  {pill}");
+    let (title_top, title_bottom) = if has_sub { (6, 30) } else { (0, PILL_H) };
+    let mut title_rect = RECT {
+        left: text_left,
+        top: title_top,
+        right: width - 14,
+        bottom: title_bottom,
     };
     unsafe {
-        DrawTextW(
-            mem,
-            &mut wide,
-            &mut pill_rect,
-            DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-        );
+        draw_text(mem, &title, &mut title_rect, title_font, 0x00FFFFFF, text_flags);
     }
-    if let Some(summary) = pending {
-        let mut confirm: Vec<u16> = format!("Confirm  {summary}     Cancel")
-            .encode_utf16()
-            .collect();
+    if has_sub {
+        let mut sub_rect = RECT {
+            left: text_left,
+            top: 30,
+            right: width - 14,
+            bottom: PILL_H - 4,
+        };
+        unsafe {
+            draw_text(mem, &status, &mut sub_rect, sub_font, 0x00C8C8C8, text_flags);
+        }
+    }
+    if pending.is_some() {
+        let half = width / 2;
         let mut confirm_rect = RECT {
-            left: 8,
-            top: PILL_H,
-            right: width - 8,
+            left: 0,
+            top: PILL_H + 24,
+            right: half,
+            bottom: height,
+        };
+        let mut cancel_rect = RECT {
+            left: half,
+            top: PILL_H + 24,
+            right: width,
             bottom: height,
         };
         unsafe {
-            DrawTextW(
-                mem,
-                &mut confirm,
-                &mut confirm_rect,
-                DT_CENTER | DT_VCENTER | DT_SINGLELINE,
-            );
+            draw_text(mem, "Confirm", &mut confirm_rect, title_font, 0x0024BFFB, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
+            draw_text(mem, "Cancel", &mut cancel_rect, title_font, 0x00C8C8C8, DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX);
         }
     }
-    if !bits.is_null() {
-        let pixels = unsafe {
-            std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
-        };
-        for px in pixels.as_chunks_mut::<4>().0 {
-            let a = px[3] as u16;
-            px[0] = ((px[0] as u16 * a) / 255) as u8;
-            px[1] = ((px[1] as u16 * a) / 255) as u8;
-            px[2] = ((px[2] as u16 * a) / 255) as u8;
+
+    // Recover glyph coverage, round the corners, paint the state dot, premultiply.
+    let radius = if pending.is_some() {
+        18.0
+    } else {
+        PILL_H as f32 / 2.0
+    };
+    let dot = state_dot_color(&pill);
+    let (dot_cx, dot_cy, dot_r) = (22.0f32, PILL_H as f32 / 2.0, 6.0f32);
+    let bg_lum = 0.299 * BG[0] + 0.587 * BG[1] + 0.114 * BG[2];
+    for y in 0..height {
+        for x in 0..width {
+            let i = ((y * width + x) * 4) as usize;
+            let b = pixels[i] as f32;
+            let g = pixels[i + 1] as f32;
+            let r = pixels[i + 2] as f32;
+            let a = pixels[i + 3];
+            let (fx, fy) = (x as f32 + 0.5, y as f32 + 0.5);
+            let shape = rounded_coverage(fx, fy, width as f32, height as f32, radius);
+            let mut rgb = [r, g, b];
+            if a == 0 {
+                // Touched by GDI text: rebuild coverage from luminance.
+                let lum = 0.299 * r + 0.587 * g + 0.114 * b;
+                let cov = ((lum - bg_lum) / (255.0 - bg_lum)).clamp(0.0, 1.0);
+                for k in 0..3 {
+                    rgb[k] = BG[k] * (1.0 - cov) + 255.0 * cov;
+                }
+                // Tinted glyphs (amber Confirm label): keep GDI hue when clearly coloured.
+                if cov > 0.2 && (r - b).abs() > 40.0 {
+                    rgb = [
+                        (r / cov).min(255.0),
+                        (g / cov).min(255.0),
+                        (b / cov).min(255.0),
+                    ];
+                }
+            }
+            let dc = circle_coverage(fx, fy, dot_cx, dot_cy, dot_r);
+            if dc > 0.0 {
+                for k in 0..3 {
+                    rgb[k] = rgb[k] * (1.0 - dc) + dot[k] * dc;
+                }
+            }
+            let alpha = PILL_ALPHA * shape;
+            let pm = alpha / 255.0;
+            pixels[i] = (rgb[2] * pm).round().clamp(0.0, 255.0) as u8;
+            pixels[i + 1] = (rgb[1] * pm).round().clamp(0.0, 255.0) as u8;
+            pixels[i + 2] = (rgb[0] * pm).round().clamp(0.0, 255.0) as u8;
+            pixels[i + 3] = alpha.round().clamp(0.0, 255.0) as u8;
         }
     }
+
     let src = POINT { x: 0, y: 0 };
     let size = SIZE {
         cx: width,
@@ -448,12 +585,12 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     unsafe {
         let _ = UpdateLayeredWindowIndirect(hwnd, &info as *const _);
         SelectObject(mem, old);
+        let _ = DeleteObject(HGDIOBJ(title_font.0));
+        let _ = DeleteObject(HGDIOBJ(sub_font.0));
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
     }
-    let _ = info;
-    let _ = src;
 }
 
 unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {

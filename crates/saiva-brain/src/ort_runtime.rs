@@ -9,7 +9,7 @@ use crate::error::BrainError;
 #[cfg(feature = "native-stt")]
 use ort::session::Session;
 
-static ORT_ENV: OnceLock<Result<(), String>> = OnceLock::new();
+static ORT_ENV: OnceLock<Result<ort::environment::Environment, String>> = OnceLock::new();
 
 /// Locate `onnxruntime` next to the binary, via `ORT_DYLIB_PATH`, or on PATH.
 pub fn find_ort_dylib() -> Option<PathBuf> {
@@ -69,16 +69,17 @@ pub fn missing_runtime_error() -> BrainError {
 pub fn ensure_ort() -> Result<ort::environment::Environment, BrainError> {
     let init = ORT_ENV.get_or_init(|| {
         let path = find_ort_dylib().ok_or_else(|| missing_runtime_error().to_string())?;
-        let _env = ort::init_from(&path)
+        // Keep the environment alive for the whole process: dropping it would leave
+        // ort's global slot dangling, and building a second one fails with
+        // "only one environment is allowed per process".
+        let env = ort::init_from(&path)
             .map_err(|e| format!("failed to load ONNX Runtime from {}: {e}", path.display()))?
             .build()
             .map_err(|e| format!("failed to start ONNX Runtime: {e}"))?;
-        Ok(())
+        Ok(env)
     });
     match init {
-        Ok(()) => ort::init()
-            .build()
-            .map_err(|e| BrainError::Provider(e.to_string())),
+        Ok(env) => Ok(env.clone()),
         Err(err) => Err(BrainError::Provider(err.clone())),
     }
 }

@@ -41,7 +41,11 @@ impl Owner {
         if !onboarding_done() {
             owner.begin_voice_onboarding();
         }
-        let _ = owner.backends.audio.start_listen();
+        // Fixture STT is the deterministic test/demo path: injected IPC voice PCM
+        // drives VoiceGate, so the live microphone must not feed the same gate.
+        if !fixture_audio() {
+            let _ = owner.backends.audio.start_listen();
+        }
         Ok(owner)
     }
 
@@ -293,7 +297,11 @@ impl Owner {
                 }
             }
         }
-        let pcm = self.backends.audio.poll_capture_16k();
+        let pcm = if fixture_audio() {
+            Vec::new()
+        } else {
+            self.backends.audio.poll_capture_16k()
+        };
         if !pcm.is_empty()
             && matches!(
                 self.session.state,
@@ -362,4 +370,8 @@ fn onboarding_done() -> bool {
 
 fn mark_onboarding_done() {
     let _ = std::fs::write(onboarding_path(), b"1");
+}
+
+fn fixture_audio() -> bool {
+    std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture")
 }
