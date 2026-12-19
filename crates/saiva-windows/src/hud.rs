@@ -1,30 +1,33 @@
 #![cfg(windows)]
 
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 use saiva_core::{
-    physical_confirm_decision, ConfirmDecision, CoreError, HudPill, OverlayHud, TargetCue,
-    CONFIRM_H as CORE_CONFIRM_H, PILL_H as CORE_PILL_H, PILL_W as CORE_PILL_W,
+    physical_confirm_decision, pill_bar_hit, ActionFx, ConfirmDecision, CoreError, GestureConfig,
+    HudPill, OverlayHud, PillHit, TargetCue, CONFIRM_H as CORE_CONFIRM_H, PILL_H as CORE_PILL_H,
+    PILL_W as CORE_PILL_W, STOP_CHIP_W, STOP_CHIP_X,
 };
-use saiva_protocol::{GuideShape, Origin};
+use saiva_protocol::{GuideShape, MouseButton, Origin};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW, GetDC,
-    LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor, BITMAPINFO,
-    BITMAPINFOHEADER, BI_RGB, DIB_RGB_COLORS, DT_CENTER, DT_SINGLELINE, DT_VCENTER, HDC, HGDIOBJ,
-    ANTIALIASED_QUALITY, CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH,
-    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW,
+    GetDC, LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
+    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
+    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
+    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, PeekMessageW,
-    RegisterClassW, RegisterWindowMessageW, SetWindowDisplayAffinity, SetWindowPos, ShowWindow,
-    UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW, CS_VREDRAW, HTCLIENT,
-    HTTRANSPARENT, HWND_TOPMOST, SM_CXSCREEN, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SWP_NOACTIVATE, SWP_NOMOVE, SW_SHOWNOACTIVATE, ULW_ALPHA,
-    UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE, WM_LBUTTONDOWN, WM_NCHITTEST, WNDCLASSW,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, KillTimer,
+    PeekMessageW, RegisterClassW, RegisterWindowMessageW, SetTimer, SetWindowDisplayAffinity,
+    SetWindowPos, ShowWindow, UpdateLayeredWindow, UpdateLayeredWindowIndirect, CS_HREDRAW,
+    CS_VREDRAW, HTCLIENT, HTTRANSPARENT, HWND_TOPMOST, SM_CXSCREEN, SM_CXVIRTUALSCREEN,
+    SM_CYSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SWP_NOACTIVATE,
+    SWP_NOMOVE, SW_SHOWNOACTIVATE, ULW_ALPHA, UPDATELAYEREDWINDOWINFO, WDA_EXCLUDEFROMCAPTURE,
+    WM_LBUTTONDOWN, WM_NCHITTEST, WM_TIMER, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
+    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
 };
 
 use crate::tray::WindowsTray;
@@ -32,6 +35,18 @@ use crate::tray::WindowsTray;
 const PILL_W: i32 = CORE_PILL_W;
 const PILL_H: i32 = CORE_PILL_H;
 const CONFIRM_H: i32 = CORE_CONFIRM_H;
+const FX_TIMER_ID: usize = 0x5346; // "SF"
+const RIPPLE_DURATION_MS: f32 = 520.0;
+const FX_BADGE_TTL_MS: u64 = 2_500;
+
+#[derive(Clone)]
+struct Ripple {
+    x: i32,
+    y: i32,
+    started: Instant,
+    max_radius: f32,
+    color: [f32; 3],
+}
 
 #[derive(Default)]
 struct HudInner {
@@ -42,6 +57,12 @@ struct HudInner {
     cue: Option<TargetCue>,
     drawings: Vec<GuideShape>,
     toggle_requested: bool,
+    stop_requested: bool,
+    visual_controls: bool,
+    last_fx: Option<(ActionFx, Instant)>,
+    ripples: Vec<Ripple>,
+    confirm_anchor: Option<(i32, i32, String)>,
+    timer_active: bool,
 }
 
 pub struct WindowsHud {
@@ -55,8 +76,10 @@ unsafe impl Send for WindowsHud {}
 
 impl WindowsHud {
     pub fn new() -> Self {
+        let visual_controls = GestureConfig::from_env().visual_controls;
         let inner = Arc::new(Mutex::new(HudInner {
             pill: HudPill::Idle.label().into(),
+            visual_controls,
             ..HudInner::default()
         }));
         HUD_STATE.with(|slot| {
@@ -108,7 +131,20 @@ impl WindowsHud {
             );
             paint_layered(self.hwnd, PILL_W, height, &self.inner);
             paint_overlay(self.overlay, &self.inner);
-            pump(self.hwnd, &self.inner, &self.tray);
+            pump(self.hwnd, self.overlay, &self.inner, &self.tray);
+        }
+    }
+
+    fn ensure_fx_timer(&self) {
+        if self.hwnd.0.is_null() {
+            return;
+        }
+        let mut state = self.inner.lock().unwrap();
+        if !state.timer_active {
+            unsafe {
+                let _ = SetTimer(Some(self.hwnd), FX_TIMER_ID, 33, None);
+            }
+            state.timer_active = true;
         }
     }
 }
@@ -141,6 +177,81 @@ impl OverlayHud for WindowsHud {
         Ok(())
     }
 
+    fn show_action_fx(&mut self, fx: &ActionFx) -> Result<(), CoreError> {
+        let mut needs_timer = false;
+        let confirm = {
+            let mut state = self.inner.lock().unwrap();
+            if !state.visual_controls {
+                return Ok(());
+            }
+            let now = Instant::now();
+            match fx {
+                ActionFx::Clear => {
+                    state.last_fx = None;
+                    state.confirm_anchor = None;
+                    state.ripples.clear();
+                }
+                ActionFx::ConfirmAnchor { x, y, label } => {
+                    state.confirm_anchor = Some((*x, *y, label.clone()));
+                }
+                ActionFx::Click { x, y, button } => {
+                    let color = match button {
+                        MouseButton::Right => [251.0, 191.0, 36.0], // amber for right-click
+                        _ => [56.0, 189.0, 248.0],                  // sky cyan
+                    };
+                    state.last_fx = Some((fx.clone(), now));
+                    state.ripples.push(Ripple {
+                        x: *x,
+                        y: *y,
+                        started: now,
+                        max_radius: 36.0,
+                        color,
+                    });
+                    needs_timer = true;
+                }
+                ActionFx::DoubleClick { x, y } => {
+                    state.last_fx = Some((fx.clone(), now));
+                    state.ripples.push(Ripple {
+                        x: *x,
+                        y: *y,
+                        started: now,
+                        max_radius: 42.0,
+                        color: [56.0, 189.0, 248.0],
+                    });
+                    state.ripples.push(Ripple {
+                        x: *x,
+                        y: *y,
+                        started: now,
+                        max_radius: 26.0,
+                        color: [167.0, 139.0, 250.0],
+                    });
+                    needs_timer = true;
+                }
+                ActionFx::Drag { x1, y1, .. } => {
+                    state.last_fx = Some((fx.clone(), now));
+                    state.ripples.push(Ripple {
+                        x: *x1,
+                        y: *y1,
+                        started: now,
+                        max_radius: 32.0,
+                        color: [56.0, 189.0, 248.0],
+                    });
+                    needs_timer = true;
+                }
+                _ => {
+                    state.last_fx = Some((fx.clone(), now));
+                    needs_timer = true;
+                }
+            }
+            state.pending.is_some()
+        };
+        if needs_timer {
+            self.ensure_fx_timer();
+        }
+        self.redraw(confirm);
+        Ok(())
+    }
+
     fn request_confirm(&mut self, summary: &str) -> Result<(), CoreError> {
         {
             let mut inner = self.inner.lock().unwrap();
@@ -155,7 +266,7 @@ impl OverlayHud for WindowsHud {
     fn poll_confirm(&mut self) -> Option<(ConfirmDecision, Origin)> {
         if !self.hwnd.0.is_null() {
             unsafe {
-                pump(self.hwnd, &self.inner, &self.tray);
+                pump(self.hwnd, self.overlay, &self.inner, &self.tray);
             }
         }
         self.inner.lock().unwrap().decision.take()
@@ -164,10 +275,19 @@ impl OverlayHud for WindowsHud {
     fn poll_toggle(&mut self) -> bool {
         if !self.hwnd.0.is_null() {
             unsafe {
-                pump(self.hwnd, &self.inner, &self.tray);
+                pump(self.hwnd, self.overlay, &self.inner, &self.tray);
             }
         }
         std::mem::take(&mut self.inner.lock().unwrap().toggle_requested)
+    }
+
+    fn poll_stop(&mut self) -> bool {
+        if !self.hwnd.0.is_null() {
+            unsafe {
+                pump(self.hwnd, self.overlay, &self.inner, &self.tray);
+            }
+        }
+        std::mem::take(&mut self.inner.lock().unwrap().stop_requested)
     }
 
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
@@ -253,8 +373,9 @@ unsafe fn create_overlay() -> windows::core::Result<HWND> {
     }
 }
 
-unsafe fn pump(hwnd: HWND, inner: &Arc<Mutex<HudInner>>, tray: &WindowsTray) {
+unsafe fn pump(hwnd: HWND, overlay: HWND, inner: &Arc<Mutex<HudInner>>, tray: &WindowsTray) {
     let mut msg = windows::Win32::UI::WindowsAndMessaging::MSG::default();
+    let mut repaint_fx = false;
     while unsafe {
         PeekMessageW(
             &mut msg,
@@ -273,9 +394,41 @@ unsafe fn pump(hwnd: HWND, inner: &Arc<Mutex<HudInner>>, tray: &WindowsTray) {
         if msg.message == WM_LBUTTONDOWN {
             handle_click(hwnd, msg.lParam, inner);
         }
+        if msg.message == WM_TIMER && msg.wParam.0 == FX_TIMER_ID {
+            repaint_fx = true;
+        }
         unsafe {
             let _ = windows::Win32::UI::WindowsAndMessaging::TranslateMessage(&msg);
             windows::Win32::UI::WindowsAndMessaging::DispatchMessageW(&msg);
+        }
+    }
+    if repaint_fx {
+        let stop_timer = {
+            let mut state = inner.lock().unwrap();
+            let now = Instant::now();
+            state
+                .ripples
+                .retain(|r| now.duration_since(r.started).as_secs_f32() * 1000.0 < RIPPLE_DURATION_MS);
+            if let Some((_, ts)) = &state.last_fx {
+                if now.duration_since(*ts) >= Duration::from_millis(FX_BADGE_TTL_MS) {
+                    state.last_fx = None;
+                }
+            }
+            let done = state.ripples.is_empty() && state.last_fx.is_none();
+            if done && state.timer_active {
+                state.timer_active = false;
+                true
+            } else {
+                false
+            }
+        };
+        if stop_timer {
+            unsafe {
+                let _ = KillTimer(Some(hwnd), FX_TIMER_ID);
+            }
+        }
+        unsafe {
+            paint_overlay(overlay, inner);
         }
     }
 }
@@ -289,12 +442,14 @@ fn handle_click(hwnd: HWND, lparam: LPARAM, inner: &Arc<Mutex<HudInner>>) {
         if let Some(decision) = physical_confirm_decision(x, y, true, extra) {
             state.decision = Some(decision);
             state.pending = None;
+            state.confirm_anchor = None;
         }
-    } else if (0..PILL_W).contains(&x)
-        && (0..PILL_H).contains(&y)
-        && extra != saiva_protocol::SYNTHETIC_INPUT_MARKER
-    {
-        state.toggle_requested = true;
+    } else if extra != saiva_protocol::SYNTHETIC_INPUT_MARKER {
+        match pill_bar_hit(x, y, state.visual_controls) {
+            PillHit::Stop => state.stop_requested = true,
+            PillHit::Toggle => state.toggle_requested = true,
+            PillHit::Miss => {}
+        }
     }
     let _ = hwnd;
 }
@@ -357,6 +512,7 @@ unsafe extern "system" fn overlay_proc(
 const PILL_ALPHA: f32 = 238.0;
 const BG: [f32; 3] = [22.0, 24.0, 30.0]; // Sleek dark slate surface
 const CHIP_BG: [f32; 3] = [44.0, 48.0, 62.0]; // Subtle right-side button chip
+const STOP_BG: [f32; 3] = [110.0, 36.0, 46.0]; // Dedicated Stop chip surface
 
 fn state_dot_color(pill: &str) -> [f32; 3] {
     match pill {
@@ -423,8 +579,8 @@ unsafe fn draw_text(
 
 /// Skydive-style floating pill positioned top-center: rounded dark translucent
 /// surface with subtle 1px border, glowing state dot, "SaiVa · <State>" header,
-/// live transcript / action subtitle, clickable Pause/Listen chip, and
-/// physical-click-only Confirm / Cancel card when pending.
+/// live transcript / action subtitle, clickable Pause/Listen chip (+ Stop chip
+/// when SAIVA_VISUAL_CONTROLS=1), and physical-click-only Confirm / Cancel card.
 unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<HudInner>>) {
     let screen = unsafe { GetDC(None) };
     let mem = unsafe { CreateCompatibleDC(Some(screen)) };
@@ -468,12 +624,13 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
         px[3] = 255;
     }
 
-    let (pill, status, pending) = {
+    let (pill, status, pending, visual_controls) = {
         let state = inner.lock().unwrap();
         (
             state.pill.clone(),
             state.status.clone(),
             state.pending.clone(),
+            state.visual_controls,
         )
     };
     unsafe {
@@ -484,19 +641,22 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     let chip_font = unsafe { make_font(12, FW_SEMIBOLD.0 as i32) };
     let text_flags = DT_LEFT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX;
 
-    let chip_w = 64;
     let chip_h = 26;
-    let chip_x = width - chip_w - 14;
     let chip_y = (PILL_H - chip_h) / 2;
+    let (chip_w, chip_x) = if visual_controls {
+        (56, STOP_CHIP_X - 6 - 56)
+    } else {
+        (64, width - 64 - 14)
+    };
     let chip_label = match pill.as_str() {
         "Paused" | "Idle" => "Listen",
         _ => "Pause",
     };
 
     let text_left = 42;
-    let text_right = chip_x - 10;
+    let text_right = chip_x - 8;
     let has_sub = !status.is_empty() && status != pill;
-    let title = format!("SaiVa  \u{00B7}  {pill}");
+    let title = format!("SaiVa  ·  {pill}");
     let (title_top, title_bottom) = if has_sub { (7, 29) } else { (0, PILL_H) };
     let mut title_rect = RECT {
         left: text_left,
@@ -533,6 +693,24 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
             0x00E8EEF5,
             DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
         );
+    }
+    if visual_controls {
+        let mut stop_rect = RECT {
+            left: STOP_CHIP_X,
+            top: chip_y,
+            right: STOP_CHIP_X + STOP_CHIP_W,
+            bottom: chip_y + chip_h,
+        };
+        unsafe {
+            draw_text(
+                mem,
+                "Stop",
+                &mut stop_rect,
+                chip_font,
+                0x00F8D7DA,
+                DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_NOPREFIX,
+            );
+        }
     }
     if let Some(summary) = pending.as_ref() {
         let mut sum_rect = RECT {
@@ -593,6 +771,7 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     let (dot_cx, dot_cy, dot_r, glow_r) = (22.0f32, PILL_H as f32 / 2.0, 5.5f32, 13.5f32);
     let chip_cx = chip_x as f32 + chip_w as f32 / 2.0;
     let chip_cy = chip_y as f32 + chip_h as f32 / 2.0;
+    let stop_cx = STOP_CHIP_X as f32 + STOP_CHIP_W as f32 / 2.0;
     let bg_lum = 0.299 * BG[0] + 0.587 * BG[1] + 0.114 * BG[2];
 
     for y in 0..height {
@@ -632,6 +811,29 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
             if chip_d > -1.2 && chip_d <= 0.3 {
                 for c_ch in &mut rgb {
                     *c_ch = *c_ch * 0.85 + 255.0 * 0.15;
+                }
+            }
+
+            if visual_controls {
+                let stop_d = rounded_sdf(
+                    fx,
+                    fy,
+                    stop_cx,
+                    chip_cy,
+                    STOP_CHIP_W as f32,
+                    chip_h as f32,
+                    chip_h as f32 / 2.0,
+                );
+                let stop_cov = (0.5 - stop_d).clamp(0.0, 1.0);
+                if stop_cov > 0.0 {
+                    for k in 0..3 {
+                        rgb[k] = rgb[k] * (1.0 - stop_cov) + STOP_BG[k] * stop_cov;
+                    }
+                }
+                if stop_d > -1.2 && stop_d <= 0.3 {
+                    rgb[0] = rgb[0] * 0.7 + 248.0 * 0.3;
+                    rgb[1] = rgb[1] * 0.7 + 113.0 * 0.3;
+                    rgb[2] = rgb[2] * 0.7 + 113.0 * 0.3;
                 }
             }
 
@@ -715,6 +917,133 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     }
 }
 
+/// Blend an RGBA pixel onto a premultiplied BGRA DIB buffer at `(x, y)`.
+fn blend_px(pixels: &mut [u8], width: i32, height: i32, x: i32, y: i32, rgb: [f32; 3], alpha: f32) {
+    if x < 0 || y < 0 || x >= width || y >= height || alpha <= 0.0 {
+        return;
+    }
+    let a = alpha.clamp(0.0, 1.0);
+    let idx = ((y * width + x) * 4) as usize;
+    let dst_a = pixels[idx + 3] as f32 / 255.0;
+    let out_a = a + dst_a * (1.0 - a);
+    if out_a <= 0.001 {
+        return;
+    }
+    let out_b = (rgb[2] * a + pixels[idx] as f32 * (1.0 - a)).clamp(0.0, 255.0);
+    let out_g = (rgb[1] * a + pixels[idx + 1] as f32 * (1.0 - a)).clamp(0.0, 255.0);
+    let out_r = (rgb[0] * a + pixels[idx + 2] as f32 * (1.0 - a)).clamp(0.0, 255.0);
+    pixels[idx] = out_b as u8;
+    pixels[idx + 1] = out_g as u8;
+    pixels[idx + 2] = out_r as u8;
+    pixels[idx + 3] = (out_a * 255.0).round().clamp(0.0, 255.0) as u8;
+}
+
+fn draw_ring_px(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    cx: i32,
+    cy: i32,
+    radius: f32,
+    thickness: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) {
+    let bound = (radius + thickness + 2.0).ceil() as i32;
+    let min_x = (cx - bound).max(0);
+    let max_x = (cx + bound).min(width - 1);
+    let min_y = (cy - bound).max(0);
+    let max_y = (cy + bound).min(height - 1);
+    let half_t = thickness * 0.5;
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let d = (((x - cx) as f32).powi(2) + ((y - cy) as f32).powi(2)).sqrt();
+            let edge = (d - radius).abs();
+            let cov = (half_t + 0.7 - edge).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                blend_px(pixels, width, height, x, y, rgb, alpha * cov);
+            }
+        }
+    }
+}
+
+fn draw_dot_px(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    cx: i32,
+    cy: i32,
+    radius: f32,
+    rgb: [f32; 3],
+    alpha: f32,
+) {
+    let bound = (radius + 2.0).ceil() as i32;
+    let min_x = (cx - bound).max(0);
+    let max_x = (cx + bound).min(width - 1);
+    let min_y = (cy - bound).max(0);
+    let max_y = (cy + bound).min(height - 1);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let cov = circle_coverage(x as f32 + 0.5, y as f32 + 0.5, cx as f32 + 0.5, cy as f32 + 0.5, radius);
+            if cov > 0.0 {
+                blend_px(pixels, width, height, x, y, rgb, alpha * cov);
+            }
+        }
+    }
+}
+
+fn draw_rounded_badge_bg(
+    pixels: &mut [u8],
+    width: i32,
+    height: i32,
+    left: i32,
+    top: i32,
+    bw: i32,
+    bh: i32,
+    border_rgb: [f32; 3],
+    alpha: f32,
+) {
+    let cx = left as f32 + bw as f32 / 2.0;
+    let cy = top as f32 + bh as f32 / 2.0;
+    let r = (bh as f32 / 2.0).min(11.0);
+    let min_x = left.max(0);
+    let max_x = (left + bw).min(width - 1);
+    let min_y = top.max(0);
+    let max_y = (top + bh).min(height - 1);
+    for y in min_y..=max_y {
+        for x in min_x..=max_x {
+            let d = rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, cx, cy, bw as f32, bh as f32, r);
+            let cov = (0.5 - d).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let is_border = d > -1.4 && d <= 0.4;
+                let rgb = if is_border { border_rgb } else { [20.0, 23.0, 32.0] };
+                let a = if is_border { alpha } else { alpha * 0.88 };
+                blend_px(pixels, width, height, x, y, rgb, a * cov);
+            }
+        }
+    }
+}
+
+fn fx_badge_info(fx: &ActionFx, screen_w: i32) -> Option<(i32, i32, String, [f32; 3])> {
+    match fx {
+        ActionFx::Click { x, y, button } => {
+            let (label, color) = match button {
+                MouseButton::Right => ("Right-click", [251.0, 191.0, 36.0]),
+                MouseButton::Middle => ("Middle-click", [56.0, 189.0, 248.0]),
+                MouseButton::Left => ("Click", [56.0, 189.0, 248.0]),
+            };
+            Some((*x, *y, label.into(), color))
+        }
+        ActionFx::DoubleClick { x, y } => Some((*x, *y, "Double-click".into(), [167.0, 139.0, 250.0])),
+        ActionFx::Move { x, y } => Some((*x, *y, "Move".into(), [56.0, 189.0, 248.0])),
+        ActionFx::Hover { x, y } => Some((*x, *y, "Hover".into(), [52.0, 211.0, 153.0])),
+        ActionFx::Drag { x2, y2, .. } => Some((*x2, *y2, "Drag".into(), [56.0, 189.0, 248.0])),
+        ActionFx::Scroll { x, y, .. } => Some((*x, *y, "Scroll".into(), [56.0, 189.0, 248.0])),
+        ActionFx::Type { label } => Some((screen_w / 2, 86, label.clone(), [167.0, 139.0, 250.0])),
+        ActionFx::ConfirmAnchor { .. } | ActionFx::Clear => None,
+    }
+}
+
 unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
     if hwnd.0.is_null() {
         return;
@@ -723,6 +1052,8 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
     let height = unsafe { GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) };
     let origin_x = unsafe { GetSystemMetrics(SM_XVIRTUALSCREEN) };
     let origin_y = unsafe { GetSystemMetrics(SM_YVIRTUALSCREEN) };
+    let primary_w = unsafe { GetSystemMetrics(SM_CXSCREEN).max(1) };
+    let primary_h = unsafe { GetSystemMetrics(SM_CYSCREEN).max(1) };
     let screen = unsafe { GetDC(None) };
     let mem = unsafe { CreateCompatibleDC(Some(screen)) };
     let info = BITMAPINFO {
@@ -754,9 +1085,17 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
         };
         pixels.fill(0);
     }
-    let (drawings, cue) = {
+    let (drawings, cue, visual_controls, pill, last_fx, ripples, confirm_anchor) = {
         let state = inner.lock().unwrap();
-        (state.drawings.clone(), state.cue.clone())
+        (
+            state.drawings.clone(),
+            state.cue.clone(),
+            state.visual_controls,
+            state.pill.clone(),
+            state.last_fx.clone(),
+            state.ripples.clone(),
+            state.confirm_anchor.clone(),
+        )
     };
     let pen = unsafe { CreatePen(PS_SOLID, 3, COLORREF(0x0000C8FF)) };
     let old_pen = unsafe { SelectObject(mem, HGDIOBJ(pen.0)) };
@@ -801,16 +1140,19 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
         }
     }
     if let Some(cue) = cue {
-        unsafe {
-            let _ = windows::Win32::Graphics::Gdi::Ellipse(
-                mem,
-                cue.x - origin_x - 18,
-                cue.y - origin_y - 18,
-                cue.x - origin_x + 18,
-                cue.y - origin_y + 18,
-            );
+        if !visual_controls {
+            unsafe {
+                let _ = windows::Win32::Graphics::Gdi::Ellipse(
+                    mem,
+                    cue.x - origin_x - 18,
+                    cue.y - origin_y - 18,
+                    cue.x - origin_x + 18,
+                    cue.y - origin_y + 18,
+                );
+            }
         }
     }
+    // Premultiply GDI-drawn guide shapes before compositing anti-aliased visual FX.
     if !bits.is_null() {
         let pixels = unsafe {
             std::slice::from_raw_parts_mut(bits as *mut u8, (width * height * 4) as usize)
@@ -822,6 +1164,169 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                 px[0] = ((px[0] as u16 * a) / 255) as u8;
                 px[1] = ((px[1] as u16 * a) / 255) as u8;
                 px[2] = ((px[2] as u16 * a) / 255) as u8;
+            }
+        }
+
+        if visual_controls {
+            let now = Instant::now();
+            // 1. Subtle screen border glow while Acting (cyan) or Thinking (soft violet).
+            let glow_color = match pill.as_str() {
+                "Acting" => Some([56.0f32, 189.0, 248.0]),
+                "Thinking" => Some([167.0f32, 139.0, 250.0]),
+                _ => None,
+            };
+            if let Some(rgb) = glow_color {
+                let left = (-origin_x).max(0);
+                let top = (-origin_y).max(0);
+                let right = (primary_w - origin_x).min(width);
+                let bottom = (primary_h - origin_y).min(height);
+                let border = 5;
+                for d in 0..border {
+                    let a = 0.55 * (1.0 - d as f32 / border as f32);
+                    for x in left..right {
+                        blend_px(pixels, width, height, x, top + d, rgb, a);
+                        blend_px(pixels, width, height, x, bottom - 1 - d, rgb, a);
+                    }
+                    for y in (top + border)..(bottom - border) {
+                        blend_px(pixels, width, height, left + d, y, rgb, a);
+                        blend_px(pixels, width, height, right - 1 - d, y, rgb, a);
+                    }
+                }
+            }
+
+            // 2. Expanding / fading click ripples.
+            for r in &ripples {
+                let age_ms = now.duration_since(r.started).as_secs_f32() * 1000.0;
+                if age_ms < RIPPLE_DURATION_MS {
+                    let t = (age_ms / RIPPLE_DURATION_MS).clamp(0.0, 1.0);
+                    let ease = 1.0 - (1.0 - t).powi(3);
+                    let radius = 8.0 + (r.max_radius - 8.0) * ease;
+                    let alpha = (1.0 - t) * 0.85;
+                    draw_ring_px(
+                        pixels,
+                        width,
+                        height,
+                        r.x - origin_x,
+                        r.y - origin_y,
+                        radius,
+                        2.6,
+                        r.color,
+                        alpha,
+                    );
+                }
+            }
+
+            // 3. Agent cursor marker + drag trajectory + action badge.
+            let mut badge_draws: Vec<(i32, i32, i32, i32, String, u32)> = Vec::new();
+            if let Some((ref fx, ts)) = last_fx {
+                let age = now.duration_since(ts).as_millis() as u64;
+                if age < FX_BADGE_TTL_MS {
+                    let fade = if age > FX_BADGE_TTL_MS - 500 {
+                        (FX_BADGE_TTL_MS - age) as f32 / 500.0
+                    } else {
+                        1.0
+                    };
+                    if let ActionFx::Drag { x1, y1, x2, y2 } = fx {
+                        // Draw start dot and dashed trajectory line.
+                        draw_dot_px(
+                            pixels,
+                            width,
+                            height,
+                            *x1 - origin_x,
+                            *y1 - origin_y,
+                            5.0,
+                            [56.0, 189.0, 248.0],
+                            0.85 * fade,
+                        );
+                        let steps = 24;
+                        for s in 1..steps {
+                            let t = s as f32 / steps as f32;
+                            let lx = *x1 + ((*x2 - *x1) as f32 * t).round() as i32 - origin_x;
+                            let ly = *y1 + ((*y2 - *y1) as f32 * t).round() as i32 - origin_y;
+                            draw_dot_px(
+                                pixels,
+                                width,
+                                height,
+                                lx,
+                                ly,
+                                2.0,
+                                [56.0, 189.0, 248.0],
+                                0.65 * fade,
+                            );
+                        }
+                    }
+                    if let Some((ax, ay, label, color)) = fx_badge_info(fx, primary_w) {
+                        let px = ax - origin_x;
+                        let py = ay - origin_y;
+                        if !matches!(fx, ActionFx::Type { .. }) {
+                            // Glowing agent cursor dot with crisp white core.
+                            draw_ring_px(pixels, width, height, px, py, 11.0, 2.2, color, 0.9 * fade);
+                            draw_dot_px(pixels, width, height, px, py, 4.5, [255.0, 255.0, 255.0], 0.95 * fade);
+                        }
+                        let bw = ((label.len() as i32) * 7 + 22).clamp(62, 160);
+                        let bh = 24;
+                        let bx = (px + 16).min(width - bw - 8).max(8);
+                        let by = (py - 12).min(height - bh - 8).max(8);
+                        draw_rounded_badge_bg(pixels, width, height, bx, by, bw, bh, color, 0.92 * fade);
+                        badge_draws.push((bx, by, bw, bh, label, 0x00F1F5F9));
+                    }
+                }
+            }
+
+            // 4. Anchored confirmation target ring + label.
+            if let Some((cx, cy, ref label)) = confirm_anchor {
+                let px = cx - origin_x;
+                let py = cy - origin_y;
+                let amber = [251.0f32, 191.0, 36.0];
+                draw_ring_px(pixels, width, height, px, py, 22.0, 3.0, amber, 0.95);
+                draw_ring_px(pixels, width, height, px, py, 14.0, 1.8, [255.0, 255.0, 255.0], 0.85);
+                let text = format!("Confirm: {label}");
+                let bw = ((text.len() as i32) * 7 + 24).clamp(96, 260);
+                let bh = 26;
+                let bx = (px + 26).min(width - bw - 8).max(8);
+                let by = (py - 13).min(height - bh - 8).max(8);
+                draw_rounded_badge_bg(pixels, width, height, bx, by, bw, bh, amber, 0.95);
+                badge_draws.push((bx, by, bw, bh, text, 0x0036C0FB));
+            }
+
+            // Render crisp badge text via GDI and fix up glyph alpha in badge rects.
+            if !badge_draws.is_empty() {
+                let badge_font = unsafe { make_font(12, FW_SEMIBOLD.0 as i32) };
+                unsafe {
+                    let _ = SetBkMode(mem, TRANSPARENT);
+                }
+                for (bx, by, bw, bh, text, color) in badge_draws {
+                    let mut rect = RECT {
+                        left: bx + 6,
+                        top: by,
+                        right: bx + bw - 6,
+                        bottom: by + bh,
+                    };
+                    unsafe {
+                        draw_text(
+                            mem,
+                            &text,
+                            &mut rect,
+                            badge_font,
+                            color,
+                            DT_CENTER | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS | DT_NOPREFIX,
+                        );
+                    }
+                    // GDI DrawText clears alpha byte on glyph pixels; restore solid premultiplied alpha.
+                    for y in by.max(0)..(by + bh).min(height) {
+                        for x in bx.max(0)..(bx + bw).min(width) {
+                            let idx = ((y * width + x) * 4) as usize;
+                            if pixels[idx + 3] == 0
+                                && (pixels[idx] != 0 || pixels[idx + 1] != 0 || pixels[idx + 2] != 0)
+                            {
+                                pixels[idx + 3] = 245;
+                            }
+                        }
+                    }
+                }
+                unsafe {
+                    let _ = DeleteObject(HGDIOBJ(badge_font.0));
+                }
             }
         }
     }

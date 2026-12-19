@@ -1,7 +1,7 @@
 use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
 use saiva_core::{
-    execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
-    TakeoverAction, ONBOARDING_PROMPT,
+    execute_command, ActionFx, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig,
+    HudPill, Session, SessionState, TakeoverAction, ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;
@@ -32,8 +32,10 @@ impl Owner {
             VoicePipeline::from_config(&cfg.voice, &default_model_dir())
                 .unwrap_or_else(|_| VoicePipeline::free_default())
         };
+        let mut session = Session::new(mode);
+        session.gesture_config = GestureConfig::from_env();
         let mut owner = Self {
-            session: Session::new(mode),
+            session,
             backends: desktop_backends(),
             plan,
             voice,
@@ -91,6 +93,11 @@ impl Owner {
                     "voice_active": self.session.voice_active,
                     "local_only": self.voice.policy.local_only,
                     "onboarding": self.session.onboarding,
+                    "visual_controls": self.session.gesture_config.visual_controls,
+                    "gestures": self.session.gesture_config.gestures,
+                    "mouse_speed": self.session.gesture_config.mouse_speed.as_str(),
+                    "park_pointer": self.session.gesture_config.park_pointer,
+                    "hotkey": self.session.gesture_config.hotkey,
                 }),
             ),
             IpcMethod::Listen => {
@@ -111,6 +118,9 @@ impl Owner {
                 let _ = self.backends.input.release_held();
                 let _ = self.backends.hud.clear_guide();
                 let _ = self.backends.hud.clear_target_cue();
+                if self.session.gesture_config.visual_controls {
+                    let _ = self.backends.hud.show_action_fx(&ActionFx::Clear);
+                }
                 let _ = self.backends.audio.interrupt_playback();
                 let _ = self.backends.audio.stop_listen();
                 let _ = self.backends.speech.interrupt();
@@ -341,6 +351,9 @@ impl Owner {
                     let _ = self.backends.input.release_held();
                     let _ = self.backends.hud.clear_guide();
                     let _ = self.backends.hud.clear_target_cue();
+                    if self.session.gesture_config.visual_controls {
+                        let _ = self.backends.hud.show_action_fx(&ActionFx::Clear);
+                    }
                     let _ = self.backends.audio.interrupt_playback();
                     let _ = self.backends.speech.interrupt();
                 }
@@ -350,7 +363,21 @@ impl Owner {
         if self.session.poll_yield_resume(std::time::Instant::now()) && !fixture_audio() {
             let _ = self.backends.audio.start_listen();
         }
-        if self.backends.hud.poll_toggle() {
+        if self.backends.hud.poll_stop() {
+            self.session.pause();
+            self.session.voice_active = false;
+            self.session.yield_resume_at = None;
+            let _ = self.backends.input.release_held();
+            let _ = self.backends.hud.clear_guide();
+            let _ = self.backends.hud.clear_target_cue();
+            if self.session.gesture_config.visual_controls {
+                let _ = self.backends.hud.show_action_fx(&ActionFx::Clear);
+            }
+            let _ = self.backends.audio.interrupt_playback();
+            let _ = self.backends.speech.interrupt();
+            self.sync_hud();
+        }
+        if self.backends.hud.poll_toggle() || self.backends.hooks.poll_hotkey() {
             if matches!(
                 self.session.state,
                 SessionState::Paused | SessionState::Idle | SessionState::Stopped
@@ -383,6 +410,9 @@ impl Owner {
                     self.session.finish_turn();
                 } else {
                     self.session.cancel_confirm();
+                    if self.session.gesture_config.visual_controls {
+                        let _ = self.backends.hud.show_action_fx(&ActionFx::Clear);
+                    }
                 }
             }
         }

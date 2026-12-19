@@ -281,7 +281,7 @@ fn parse_sse_line(line: &str) -> String {
 
 pub fn planner_system_prompt() -> &'static str {
     "You are SaiVa, a Windows desktop agent. Reply with one command per line.\n\
-     Commands: click X Y, move X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, drag, press #N, type #N \"...\",\n\
+     Commands: click X Y, right_click X Y, double X Y, move X Y, hover X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, swipe up|down|left|right [N], drag X1 Y1 X2 Y2, press #N, type #N \"...\",\n\
      open \"...\", say \"...\", done, guide circle/box/arrow/label/clear.\n\
      Start with the most useful command.\n\
      You run in a multi-step loop: each step you receive the recent session history, a fresh screenshot, the screen size, and the visible accessibility elements with their #id and (x,y) center coordinates, plus the actions already taken. If you omit done, you will receive a fresh screenshot and accessibility tree on the next step.\n\

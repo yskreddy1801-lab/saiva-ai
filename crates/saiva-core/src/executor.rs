@@ -1,9 +1,11 @@
 use std::thread;
 use std::time::Duration;
 
-use saiva_protocol::{Command, GuideShape, Origin};
+use saiva_protocol::{Command, GuideShape, MouseButton, Origin, ScrollDir};
 
 use crate::error::CoreError;
+use crate::gesture::{interpolate_path, smooth_scroll_steps, MouseSpeed};
+use crate::hud::ActionFx;
 use crate::mode::ExecutionMode;
 use crate::safety::{SafetyDecision, CALM_GUARD_MS};
 use crate::session::{Session, SessionState};
@@ -76,6 +78,15 @@ pub fn execute_command(
                 session.pending_command = Some(cmd.clone());
                 session.state = SessionState::Confirming;
                 backends.hud.show_pill(session.hud_pill())?;
+                if session.gesture_config.visual_controls {
+                    if let Some((x, y)) = cmd.target_coords() {
+                        backends.hud.show_action_fx(&ActionFx::ConfirmAnchor {
+                            x,
+                            y,
+                            label: cmd.summary(),
+                        })?;
+                    }
+                }
                 backends.hud.request_confirm(&cmd.summary())?;
                 return Ok(ExecReport {
                     outcome: ExecOutcome::WaitingConfirm,
@@ -96,9 +107,15 @@ pub fn execute_command(
                         .map_err(CoreError::ConfirmRejected)?;
                     session.state = SessionState::Acting;
                     session.pending_command = None;
+                    if session.gesture_config.visual_controls {
+                        backends.hud.show_action_fx(&ActionFx::Clear)?;
+                    }
                 }
                 _ => {
                     session.pending_command = None;
+                    if session.gesture_config.visual_controls {
+                        backends.hud.show_action_fx(&ActionFx::Clear)?;
+                    }
                     return Err(CoreError::ConfirmRejected(
                         "only a physical local Confirm click can approve".into(),
                     ));
@@ -136,11 +153,30 @@ fn poll_takeover(session: &mut Session, backends: &mut DesktopBackends) -> Resul
                 backends.input.release_held()?;
                 backends.hud.clear_guide()?;
                 backends.hud.clear_target_cue()?;
+                if session.gesture_config.visual_controls {
+                    backends.hud.show_action_fx(&ActionFx::Clear)?;
+                }
                 backends.audio.interrupt_playback()?;
                 backends.speech.interrupt()?;
             }
             TakeoverAction::None => {}
         }
+    }
+    Ok(())
+}
+
+/// Check takeover hooks mid-gesture; returns `Err(CoreError::Stopped | Paused)`
+/// immediately if the user touched the mouse or keyboard.
+fn check_mid_gesture_takeover(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+) -> Result<(), CoreError> {
+    poll_takeover(session, backends)?;
+    if session.state == SessionState::Stopped {
+        return Err(CoreError::Stopped);
+    }
+    if session.state == SessionState::Paused {
+        return Err(CoreError::Paused);
     }
     Ok(())
 }
@@ -201,6 +237,17 @@ fn act(
     cmd: &Command,
 ) -> Result<ExecReport, CoreError> {
     let background = session.mode == ExecutionMode::Background;
+    let visual = session.gesture_config.visual_controls;
+    let gestures = session.gesture_config.gestures;
+    let speed = session.gesture_config.mouse_speed;
+    let park_pointer = session.gesture_config.park_pointer;
+
+    let saved_pointer = if park_pointer && session.mode.uses_pointer() && is_pointer_action(cmd) {
+        Some(backends.input.actual_pointer())
+    } else {
+        None
+    };
+
     match cmd {
         Command::Click {
             x,
@@ -213,19 +260,40 @@ fn act(
                 y: *y,
                 label: format!("#{count}"),
             })?;
+            if visual {
+                let fx = if *count == 2 && *button == MouseButton::Left {
+                    ActionFx::DoubleClick { x: *x, y: *y }
+                } else {
+                    ActionFx::Click {
+                        x: *x,
+                        y: *y,
+                        button: *button,
+                    }
+                };
+                backends.hud.show_action_fx(&fx)?;
+            }
             if session.mode.uses_pointer() {
                 calm_guard(backends)?;
+                if gestures {
+                    glide_to(session, backends, *x, *y, speed)?;
+                }
                 backends.input.click(*x, *y, *button, *count)?;
             } else if background {
                 backends.input.background_click(*x, *y)?;
             }
         }
         Command::Double { x, y } => {
+            if visual {
+                backends
+                    .hud
+                    .show_action_fx(&ActionFx::DoubleClick { x: *x, y: *y })?;
+            }
             if session.mode.uses_pointer() {
                 calm_guard(backends)?;
-                backends
-                    .input
-                    .click(*x, *y, saiva_protocol::MouseButton::Left, 2)?;
+                if gestures {
+                    glide_to(session, backends, *x, *y, speed)?;
+                }
+                backends.input.click(*x, *y, MouseButton::Left, 2)?;
             } else if background {
                 backends.input.background_click(*x, *y)?;
             }
@@ -236,11 +304,49 @@ fn act(
                 y: *y,
                 label: "move".into(),
             })?;
+            if visual {
+                backends
+                    .hud
+                    .show_action_fx(&ActionFx::Move { x: *x, y: *y })?;
+            }
             if session.mode.uses_pointer() {
-                backends.input.move_pointer(*x, *y)?;
+                if gestures {
+                    glide_to(session, backends, *x, *y, speed)?;
+                } else {
+                    backends.input.move_pointer(*x, *y)?;
+                }
+            }
+        }
+        Command::Hover { x, y } => {
+            backends.hud.show_target_cue(&crate::TargetCue {
+                x: *x,
+                y: *y,
+                label: "hover".into(),
+            })?;
+            if visual {
+                backends
+                    .hud
+                    .show_action_fx(&ActionFx::Hover { x: *x, y: *y })?;
+            }
+            if session.mode.uses_pointer() {
+                if gestures {
+                    glide_to(session, backends, *x, *y, speed)?;
+                } else {
+                    backends.input.move_pointer(*x, *y)?;
+                }
+                // Brief hover dwell with takeover checks so tooltips/menus open cleanly.
+                for _ in 0..3 {
+                    thread::sleep(Duration::from_millis(40));
+                    check_mid_gesture_takeover(session, backends)?;
+                }
             }
         }
         Command::Type { text } => {
+            if visual {
+                backends.hud.show_action_fx(&ActionFx::Type {
+                    label: "Typing…".into(),
+                })?;
+            }
             backends.input.type_text(text)?;
         }
         Command::Press { keys } => {
@@ -253,15 +359,65 @@ fn act(
             backends.input.release_key(key)?;
         }
         Command::Scroll { x, y, dx, dy } => {
-            let (px, py) = backends.input.pointer();
-            backends
-                .input
-                .scroll(x.unwrap_or(px), y.unwrap_or(py), *dx, *dy)?;
+            let (px, py) = if gestures {
+                backends.input.actual_pointer()
+            } else {
+                backends.input.pointer()
+            };
+            let tx = x.unwrap_or(px);
+            let ty = y.unwrap_or(py);
+            if visual {
+                backends.hud.show_action_fx(&ActionFx::Scroll {
+                    x: tx,
+                    y: ty,
+                    dx: *dx,
+                    dy: *dy,
+                })?;
+            }
+            if gestures {
+                smooth_scroll(session, backends, tx, ty, *dx, *dy, speed)?;
+            } else {
+                backends.input.scroll(tx, ty, *dx, *dy)?;
+            }
+        }
+        Command::Swipe { dir, amount } => {
+            let (dx, dy) = match dir {
+                ScrollDir::Up => (0, *amount),
+                ScrollDir::Down => (0, -*amount),
+                ScrollDir::Left => (-*amount, 0),
+                ScrollDir::Right => (*amount, 0),
+            };
+            let (tx, ty) = backends.input.actual_pointer();
+            if visual {
+                backends.hud.show_action_fx(&ActionFx::Scroll {
+                    x: tx,
+                    y: ty,
+                    dx,
+                    dy,
+                })?;
+            }
+            if gestures {
+                smooth_scroll(session, backends, tx, ty, dx, dy, speed)?;
+            } else {
+                backends.input.scroll(tx, ty, dx, dy)?;
+            }
         }
         Command::Drag { x1, y1, x2, y2 } => {
+            if visual {
+                backends.hud.show_action_fx(&ActionFx::Drag {
+                    x1: *x1,
+                    y1: *y1,
+                    x2: *x2,
+                    y2: *y2,
+                })?;
+            }
             if session.mode.uses_pointer() {
                 calm_guard(backends)?;
-                backends.input.drag(*x1, *y1, *x2, *y2)?;
+                if gestures {
+                    stepped_drag(session, backends, *x1, *y1, *x2, *y2, speed)?;
+                } else {
+                    backends.input.drag(*x1, *y1, *x2, *y2)?;
+                }
             } else if background {
                 backends.input.background_click(*x1, *y1)?;
             }
@@ -271,6 +427,11 @@ fn act(
             backends.accessibility.press(*id)?;
         }
         Command::TypeElement { id, text } => {
+            if visual {
+                backends.hud.show_action_fx(&ActionFx::Type {
+                    label: "Typing…".into(),
+                })?;
+            }
             let _ = backends.accessibility.refresh();
             backends.accessibility.set_value(*id, text)?;
         }
@@ -284,10 +445,124 @@ fn act(
         }
         _ => {}
     }
+
+    if let Some((rx, ry)) = saved_pointer {
+        // Restore the user's parked cursor unless they took over mid-action.
+        if check_mid_gesture_takeover(session, backends).is_ok() {
+            if gestures {
+                let _ = glide_to(session, backends, rx, ry, MouseSpeed::Fast);
+            } else {
+                let _ = backends.input.move_pointer(rx, ry);
+            }
+        }
+    }
+
     Ok(ExecReport {
         outcome: ExecOutcome::Executed,
         detail: cmd.summary(),
     })
+}
+
+fn is_pointer_action(cmd: &Command) -> bool {
+    matches!(
+        cmd,
+        Command::Click { .. }
+            | Command::Double { .. }
+            | Command::Move { .. }
+            | Command::Hover { .. }
+            | Command::Drag { .. }
+            | Command::Scroll { .. }
+            | Command::Swipe { .. }
+    )
+}
+
+/// Smooth cubic ease-out pointer glide with takeover checks between every step.
+fn glide_to(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    target_x: i32,
+    target_y: i32,
+    speed: MouseSpeed,
+) -> Result<(), CoreError> {
+    let start = backends.input.actual_pointer();
+    let steps = speed.steps();
+    let pts = interpolate_path(start, (target_x, target_y), steps);
+    let step_ms = (speed.glide_duration_ms() / (pts.len() as u64).max(1)).max(4);
+    for (px, py) in pts {
+        check_mid_gesture_takeover(session, backends)?;
+        backends.input.move_pointer(px, py)?;
+        thread::sleep(Duration::from_millis(step_ms));
+    }
+    Ok(())
+}
+
+/// Real stepped animated drag: glide to start, press, interpolate intermediate
+/// moves with takeover checks, settle, and release (always releasing on abort).
+fn stepped_drag(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    speed: MouseSpeed,
+) -> Result<(), CoreError> {
+    glide_to(session, backends, x1, y1, speed)?;
+    backends.input.mouse_down(x1, y1, MouseButton::Left)?;
+    thread::sleep(Duration::from_millis(20));
+    let pts = interpolate_path((x1, y1), (x2, y2), speed.steps());
+    let step_ms = (speed.glide_duration_ms() / (pts.len() as u64).max(1)).max(6);
+    let mut last = (x1, y1);
+    for (px, py) in pts {
+        if let Err(err) = check_mid_gesture_takeover(session, backends) {
+            let _ = backends.input.mouse_up(last.0, last.1, MouseButton::Left);
+            return Err(err);
+        }
+        if let Err(err) = backends.input.move_pointer(px, py) {
+            let _ = backends.input.mouse_up(last.0, last.1, MouseButton::Left);
+            return Err(err);
+        }
+        last = (px, py);
+        thread::sleep(Duration::from_millis(step_ms));
+    }
+    thread::sleep(Duration::from_millis(30));
+    backends.input.mouse_up(x2, y2, MouseButton::Left)
+}
+
+/// Multi-step eased scroll swipe with takeover checks between increments.
+fn smooth_scroll(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    x: i32,
+    y: i32,
+    dx: i32,
+    dy: i32,
+    speed: MouseSpeed,
+) -> Result<(), CoreError> {
+    glide_to(session, backends, x, y, speed)?;
+    let max_chunks = match speed {
+        MouseSpeed::Slow => 8,
+        MouseSpeed::Normal => 5,
+        MouseSpeed::Fast => 3,
+    };
+    let step_ms = match speed {
+        MouseSpeed::Slow => 35,
+        MouseSpeed::Normal => 20,
+        MouseSpeed::Fast => 10,
+    };
+    let dy_steps = smooth_scroll_steps(dy, max_chunks);
+    let dx_steps = smooth_scroll_steps(dx, max_chunks);
+    let count = dy_steps.len().max(dx_steps.len());
+    for i in 0..count {
+        check_mid_gesture_takeover(session, backends)?;
+        let sdx = dx_steps.get(i).copied().unwrap_or(0);
+        let sdy = dy_steps.get(i).copied().unwrap_or(0);
+        backends.input.scroll(x, y, sdx, sdy)?;
+        if i + 1 < count {
+            thread::sleep(Duration::from_millis(step_ms));
+        }
+    }
+    Ok(())
 }
 
 fn calm_guard(backends: &mut DesktopBackends) -> Result<(), CoreError> {
@@ -310,7 +585,6 @@ fn calm_guard(backends: &mut DesktopBackends) -> Result<(), CoreError> {
     Ok(())
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -319,9 +593,11 @@ mod tests {
     #[test]
     fn queued_mouse_bumps_while_thinking_or_listening_do_not_pause_execution() {
         let mut fake = FakeDesktop::default();
-        fake.hooks.queue
+        fake.hooks
+            .queue
             .push(TakeoverEvent::PhysicalPointer { x: 100, y: 120 });
-        fake.hooks.queue
+        fake.hooks
+            .queue
             .push(TakeoverEvent::PhysicalKey { key: "65".into() });
         let mut backends = fake.into_backends();
         let mut session = Session::new(ExecutionMode::DryRun);
@@ -347,7 +623,8 @@ mod tests {
     #[test]
     fn physical_takeover_while_acting_still_pauses_execution() {
         let mut fake = FakeDesktop::default();
-        fake.hooks.queue
+        fake.hooks
+            .queue
             .push(TakeoverEvent::PhysicalPointer { x: 200, y: 240 });
         let mut backends = fake.into_backends();
         let mut session = Session::new(ExecutionMode::DryRun);
@@ -369,5 +646,210 @@ mod tests {
         assert!(matches!(err, CoreError::Paused));
         assert_eq!(session.state, SessionState::Paused);
         assert!(session.yield_resume_at.is_some());
+    }
+
+    #[test]
+    fn flag_off_parity_emits_no_action_fx_and_uses_direct_drag() {
+        let fake = FakeDesktop::default();
+        let hud_inner = fake.hud_handle.inner.clone();
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        assert!(!session.gesture_config.visual_controls);
+        assert!(!session.gesture_config.gestures);
+
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Drag {
+                x1: 10,
+                y1: 20,
+                x2: 110,
+                y2: 120,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+
+        assert!(hud_inner.lock().unwrap().fx.is_empty());
+        assert_eq!(*input_log.lock().unwrap(), vec!["drag 10 20 110 120"]);
+    }
+
+    #[test]
+    fn visual_controls_emits_action_fx_and_confirm_anchor() {
+        let fake = FakeDesktop::default();
+        let hud_inner = fake.hud_handle.inner.clone();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.gesture_config.visual_controls = true;
+
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 300,
+                y: 200,
+                button: MouseButton::Right,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Hover { x: 400, y: 250 },
+            Origin::LocalUser,
+        )
+        .unwrap();
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Type {
+                text: "hello".into(),
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+
+        let fx = hud_inner.lock().unwrap().fx.clone();
+        assert!(fx.contains(&ActionFx::Click {
+            x: 300,
+            y: 200,
+            button: MouseButton::Right,
+        }));
+        assert!(fx.contains(&ActionFx::Hover { x: 400, y: 250 }));
+        assert!(fx.contains(&ActionFx::Type {
+            label: "Typing…".into(),
+        }));
+
+        // ConfirmAll mode should emit ConfirmAnchor with target coordinates.
+        session.mode = ExecutionMode::ConfirmAll;
+        let report = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 50,
+                y: 60,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::Model,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, ExecOutcome::WaitingConfirm);
+        let fx2 = hud_inner.lock().unwrap().fx.clone();
+        assert!(fx2.iter().any(|e| matches!(
+            e,
+            ActionFx::ConfirmAnchor { x: 50, y: 60, .. }
+        )));
+    }
+
+    #[test]
+    fn gestures_stepped_drag_smooth_scroll_and_park_pointer() {
+        let mut fake = FakeDesktop::default();
+        fake.input.pointer = (10, 10);
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.gesture_config.gestures = true;
+        session.gesture_config.mouse_speed = MouseSpeed::Fast;
+        session.gesture_config.park_pointer = true;
+
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Drag {
+                x1: 50,
+                y1: 50,
+                x2: 200,
+                y2: 200,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+
+        let log = input_log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l == "mouse_down 50 50 Left"));
+        assert!(log.iter().any(|l| l == "mouse_up 200 200 Left"));
+        // Multiple intermediate moves during glide + drag + restore.
+        let move_count = log.iter().filter(|l| l.starts_with("move ")).count();
+        assert!(move_count >= 16, "expected stepped moves, got {move_count}");
+        // Parked pointer should restore back to (10, 10).
+        assert_eq!(backends.input.pointer(), (10, 10));
+
+        // Swipe command splits into multiple scroll increments summing to -6.
+        input_log.lock().unwrap().clear();
+        execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Swipe {
+                dir: ScrollDir::Down,
+                amount: 6,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+        let slog = input_log.lock().unwrap().clone();
+        let scroll_lines: Vec<_> = slog.iter().filter(|l| l.starts_with("scroll ")).collect();
+        assert_eq!(scroll_lines.len(), 3);
+    }
+
+    #[test]
+    fn mid_drag_takeover_releases_mouse_button_and_pauses() {
+        // Inject a custom TakeoverHooks that fires PhysicalPointer on the 3rd poll
+        // (after calm_guard and glide_to start, right in the middle of stepped_drag).
+        struct DelayedTakeover {
+            polls: usize,
+        }
+        impl crate::TakeoverHooks for DelayedTakeover {
+            fn poll(&mut self) -> Vec<TakeoverEvent> {
+                self.polls += 1;
+                if self.polls == 12 {
+                    vec![TakeoverEvent::PhysicalPointer { x: 999, y: 999 }]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+
+        let fake = FakeDesktop::default();
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        backends.hooks = Box::new(DelayedTakeover { polls: 0 });
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.gesture_config.gestures = true;
+        session.gesture_config.mouse_speed = MouseSpeed::Fast;
+
+        let err = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Drag {
+                x1: 50,
+                y1: 50,
+                x2: 400,
+                y2: 400,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Paused));
+        assert_eq!(session.state, SessionState::Paused);
+        let log = input_log.lock().unwrap().clone();
+        assert!(log.iter().any(|l| l.starts_with("mouse_down ")));
+        // Mouse button MUST be released on mid-drag abort.
+        assert!(log.iter().any(|l| l.starts_with("mouse_up ")));
+    }
+
+    #[test]
+    fn fake_hotkey_and_stop_poll_toggle_once() {
+        let mut fake = FakeDesktop::default();
+        fake.hooks.hotkey_triggered = true;
+        fake.hud_handle.inner.lock().unwrap().stop_requested = true;
+        let mut backends = fake.into_backends();
+        assert!(backends.hooks.poll_hotkey());
+        assert!(!backends.hooks.poll_hotkey());
+        assert!(backends.hud.poll_stop());
+        assert!(!backends.hud.poll_stop());
     }
 }

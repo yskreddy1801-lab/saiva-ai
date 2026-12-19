@@ -26,6 +26,14 @@ pub fn lock_path() -> PathBuf {
 pub fn endpoint() -> String {
     #[cfg(windows)]
     {
+        if let Ok(dir) = std::env::var("SAIVA_RUNTIME_DIR") {
+            let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+            for b in dir.as_bytes() {
+                hash ^= u64::from(*b);
+                hash = hash.wrapping_mul(0x0100_0000_01b3);
+            }
+            return format!(r"\\.\pipe\saiva-{hash:016x}");
+        }
         r"\\.\pipe\saiva".into()
     }
     #[cfg(not(windows))]

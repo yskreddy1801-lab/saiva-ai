@@ -9,11 +9,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
@@ -39,10 +39,7 @@ impl InputDriver for WindowsInput {
 
     fn click(&mut self, x: i32, y: i32, button: MouseButton, count: u8) -> Result<(), CoreError> {
         self.move_pointer(x, y)?;
-        let (down, up) = match button {
-            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
-            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
-        };
+        let (down, up) = button_flags(button);
         for _ in 0..count.max(1) {
             send_mouse(x, y, down, 0)?;
             send_mouse(x, y, up, 0)?;
@@ -129,6 +126,27 @@ impl InputDriver for WindowsInput {
         self.pointer
     }
 
+    fn actual_pointer(&self) -> (i32, i32) {
+        let mut pt = POINT::default();
+        if unsafe { GetCursorPos(&mut pt) }.is_ok() {
+            (pt.x, pt.y)
+        } else {
+            self.pointer
+        }
+    }
+
+    fn mouse_down(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), CoreError> {
+        self.move_pointer(x, y)?;
+        let (down, _) = button_flags(button);
+        send_mouse(x, y, down, 0)
+    }
+
+    fn mouse_up(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), CoreError> {
+        self.move_pointer(x, y)?;
+        let (_, up) = button_flags(button);
+        send_mouse(x, y, up, 0)
+    }
+
     fn open_target(&mut self, target: &str) -> Result<(), CoreError> {
         crate::launch::open_target(target)
     }
@@ -163,6 +181,19 @@ impl InputDriver for WindowsInput {
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
         }
         Ok(())
+    }
+}
+
+fn button_flags(
+    button: MouseButton,
+) -> (
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+) {
+    match button {
+        MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+        MouseButton::Middle => (MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP),
+        MouseButton::Left => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
     }
 }
 

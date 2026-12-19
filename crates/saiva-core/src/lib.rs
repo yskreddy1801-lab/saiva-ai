@@ -6,6 +6,7 @@ mod claim;
 mod error;
 mod executor;
 mod fake;
+mod gesture;
 mod hud;
 mod hud_hit;
 mod instant;
@@ -20,8 +21,13 @@ mod voice_gate;
 
 pub use audio::{downmix_to_mono, resample_mono_i16, to_voice_gate_pcm};
 pub use capture_util::{composite_private, scale_to_max_edge, Rect as CaptureRect};
+pub use gesture::{
+    ease_out_cubic, interpolate_path, parse_hotkey_spec, smooth_scroll_steps, GestureConfig,
+    MouseSpeed, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,
+};
 pub use hud_hit::{
-    confirm_card_hit, physical_confirm_decision, ConfirmHit, CONFIRM_H, PILL_H, PILL_W,
+    confirm_card_hit, physical_confirm_decision, pill_bar_hit, ConfirmHit, PillHit, CONFIRM_H,
+    PILL_H, PILL_W, STOP_CHIP_W, STOP_CHIP_X,
 };
 
 pub use claim::DesktopClaim;
@@ -31,7 +37,7 @@ pub use fake::{
     FakeAccessibility, FakeAudio, FakeCapture, FakeCredentials, FakeDesktop, FakeHud, FakeInput,
     FakeTakeover,
 };
-pub use hud::{HudPill, TargetCue};
+pub use hud::{ActionFx, HudPill, TargetCue};
 pub use instant::{instant_command, session_reflex, SessionReflex};
 pub use mode::ExecutionMode;
 pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
