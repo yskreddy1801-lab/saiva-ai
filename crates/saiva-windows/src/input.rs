@@ -1,0 +1,239 @@
+#![cfg(windows)]
+
+use std::thread;
+use std::time::Duration;
+
+use saiva_core::{CoreError, InputDriver};
+use saiva_protocol::{MouseButton, SYNTHETIC_INPUT_MARKER};
+use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
+    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    VIRTUAL_KEY,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    WM_LBUTTONDOWN, WM_LBUTTONUP,
+};
+
+pub struct WindowsInput {
+    held: Vec<String>,
+    pointer: (i32, i32),
+}
+
+impl WindowsInput {
+    pub fn new() -> Self {
+        Self {
+            held: Vec::new(),
+            pointer: (0, 0),
+        }
+    }
+}
+
+impl InputDriver for WindowsInput {
+    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
+        self.pointer = (x, y);
+        send_mouse(x, y, MOUSEEVENTF_MOVE | MOUSEEVENTF_ABSOLUTE, 0)
+    }
+
+    fn click(&mut self, x: i32, y: i32, button: MouseButton, count: u8) -> Result<(), CoreError> {
+        self.move_pointer(x, y)?;
+        let (down, up) = match button {
+            MouseButton::Right => (MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP),
+            _ => (MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP),
+        };
+        for _ in 0..count.max(1) {
+            send_mouse(x, y, down, 0)?;
+            send_mouse(x, y, up, 0)?;
+        }
+        Ok(())
+    }
+
+    fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), CoreError> {
+        self.move_pointer(x1, y1)?;
+        send_mouse(x1, y1, MOUSEEVENTF_LEFTDOWN, 0)?;
+        self.move_pointer(x2, y2)?;
+        send_mouse(x2, y2, MOUSEEVENTF_LEFTUP, 0)
+    }
+
+    fn scroll(&mut self, x: i32, y: i32, _dx: i32, dy: i32) -> Result<(), CoreError> {
+        self.move_pointer(x, y)?;
+        send_mouse(x, y, MOUSEEVENTF_WHEEL, dy * 120)
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), CoreError> {
+        for ch in text.encode_utf16() {
+            send_unicode(ch, false)?;
+            send_unicode(ch, true)?;
+            // Win11 Notepad drops characters without pacing.
+            thread::sleep(Duration::from_millis(15));
+        }
+        Ok(())
+    }
+
+    fn press_keys(&mut self, keys: &[String]) -> Result<(), CoreError> {
+        for key in keys {
+            send_vk(vk_from_name(key), false)?;
+        }
+        for key in keys.iter().rev() {
+            send_vk(vk_from_name(key), true)?;
+        }
+        Ok(())
+    }
+
+    fn hold_key(&mut self, key: &str) -> Result<(), CoreError> {
+        send_vk(vk_from_name(key), false)?;
+        if !self.held.iter().any(|k| k == key) {
+            self.held.push(key.to_string());
+        }
+        Ok(())
+    }
+
+    fn release_key(&mut self, key: &str) -> Result<(), CoreError> {
+        send_vk(vk_from_name(key), true)?;
+        self.held.retain(|k| k != key);
+        Ok(())
+    }
+
+    fn release_held(&mut self) -> Result<(), CoreError> {
+        let held = std::mem::take(&mut self.held);
+        for key in held {
+            send_vk(vk_from_name(&key), true)?;
+        }
+        Ok(())
+    }
+
+    fn held_keys(&self) -> Vec<String> {
+        self.held.clone()
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        self.pointer
+    }
+
+    fn open_target(&mut self, target: &str) -> Result<(), CoreError> {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", target])
+            .spawn()
+            .map_err(|e| CoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
+        unsafe {
+            let hwnd = WindowFromPoint(POINT { x, y });
+            if hwnd.0.is_null() {
+                return Err(CoreError::Backend("WindowFromPoint missed".into()));
+            }
+            let lp = LPARAM(((y as u32) << 16 | (x as u32 & 0xffff)) as isize);
+            PostMessageW(Some(hwnd), WM_LBUTTONDOWN, WPARAM(1), lp)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+            PostMessageW(Some(hwnd), WM_LBUTTONUP, WPARAM(0), lp)
+                .map_err(|e| CoreError::Backend(e.to_string()))?;
+        }
+        Ok(())
+    }
+}
+
+fn send_mouse(
+    x: i32,
+    y: i32,
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    data: i32,
+) -> Result<(), CoreError> {
+    unsafe {
+        let vx = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
+        let vy = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
+        let abs_x = (x * 65535) / vx;
+        let abs_y = (y * 65535) / vy;
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: abs_x,
+                    dy: abs_y,
+                    mouseData: data as u32,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: SYNTHETIC_INPUT_MARKER,
+                },
+            },
+        };
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent != 1 {
+            return Err(CoreError::Backend("SendInput mouse failed".into()));
+        }
+    }
+    Ok(())
+}
+
+fn send_unicode(unit: u16, up: bool) -> Result<(), CoreError> {
+    unsafe {
+        let mut flags = KEYEVENTF_UNICODE;
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(0),
+                    wScan: unit,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: SYNTHETIC_INPUT_MARKER,
+                },
+            },
+        };
+        if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 {
+            return Err(CoreError::Backend("SendInput unicode failed".into()));
+        }
+    }
+    Ok(())
+}
+
+fn send_vk(vk: u16, up: bool) -> Result<(), CoreError> {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(vk),
+                    wScan: 0,
+                    dwFlags: if up {
+                        KEYEVENTF_KEYUP
+                    } else {
+                        Default::default()
+                    },
+                    time: 0,
+                    dwExtraInfo: SYNTHETIC_INPUT_MARKER,
+                },
+            },
+        };
+        if SendInput(&[input], std::mem::size_of::<INPUT>() as i32) != 1 {
+            return Err(CoreError::Backend("SendInput vk failed".into()));
+        }
+    }
+    Ok(())
+}
+
+fn vk_from_name(name: &str) -> u16 {
+    match name.to_ascii_lowercase().as_str() {
+        "ctrl" => 0x11,
+        "alt" => 0x12,
+        "shift" => 0x10,
+        "win" => 0x5B,
+        "enter" => 0x0D,
+        "esc" => 0x1B,
+        "tab" => 0x09,
+        "space" => 0x20,
+        "backspace" => 0x08,
+        "delete" => 0x2E,
+        other if other.len() == 1 => other.chars().next().unwrap().to_ascii_uppercase() as u16,
+        _ => 0,
+    }
+}
+
+#[allow(dead_code)]
+fn _hwnd(_: HWND) {}

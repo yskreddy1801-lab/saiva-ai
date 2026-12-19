@@ -1,0 +1,411 @@
+use std::collections::HashMap;
+use std::sync::{Arc, Mutex};
+
+use saiva_protocol::{GuideShape, MouseButton, Origin};
+
+use crate::error::CoreError;
+use crate::takeover::TakeoverEvent;
+use crate::traits::{
+    AccessibilityNode, AccessibilityTree, AudioEngine, CapturedFrame, ConfirmDecision,
+    CredentialStore, DesktopBackends, InputDriver, OverlayHud, ScreenCapture, SpeechSynth,
+    TakeoverHooks,
+};
+
+#[derive(Debug, Clone, Default)]
+pub struct FakeCapture {
+    pub private_target: Option<String>,
+    pub fail_private: bool,
+}
+
+impl ScreenCapture for FakeCapture {
+    fn capture(&mut self) -> Result<CapturedFrame, CoreError> {
+        if self.private_target.is_some() && self.fail_private {
+            return Err(CoreError::PrivateFailedClosed(
+                "target window missing".into(),
+            ));
+        }
+        Ok(CapturedFrame {
+            width: 64,
+            height: 48,
+            jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            private_mode: self.private_target.is_some(),
+        })
+    }
+
+    fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError> {
+        self.private_target = app;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct FakeAccessibility {
+    pub nodes: Vec<AccessibilityNode>,
+    pub actions: Arc<Mutex<Vec<String>>>,
+}
+
+impl Default for FakeAccessibility {
+    fn default() -> Self {
+        Self {
+            nodes: vec![
+                AccessibilityNode {
+                    id: 1,
+                    name: "OK".into(),
+                    role: "button".into(),
+                    is_password: false,
+                    enabled: true,
+                    bounds: (10, 10, 40, 20),
+                },
+                AccessibilityNode {
+                    id: 2,
+                    name: "Password".into(),
+                    role: "edit".into(),
+                    is_password: true,
+                    enabled: true,
+                    bounds: (10, 40, 80, 20),
+                },
+                AccessibilityNode {
+                    id: 3,
+                    name: "Delete".into(),
+                    role: "button".into(),
+                    is_password: false,
+                    enabled: true,
+                    bounds: (60, 10, 40, 20),
+                },
+            ],
+            actions: Arc::new(Mutex::new(Vec::new())),
+        }
+    }
+}
+
+impl AccessibilityTree for FakeAccessibility {
+    fn refresh(&mut self) -> Result<Vec<AccessibilityNode>, CoreError> {
+        Ok(self
+            .nodes
+            .iter()
+            .filter(|n| !n.is_password)
+            .cloned()
+            .collect())
+    }
+
+    fn node(&self, id: u32) -> Option<&AccessibilityNode> {
+        self.nodes.iter().find(|n| n.id == id)
+    }
+
+    fn press(&mut self, id: u32) -> Result<(), CoreError> {
+        let node = self
+            .node(id)
+            .cloned()
+            .ok_or(CoreError::MissingElement(id))?;
+        if node.is_password {
+            return Err(CoreError::PasswordExcluded);
+        }
+        self.actions.lock().unwrap().push(format!("press #{id}"));
+        Ok(())
+    }
+
+    fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError> {
+        let node = self
+            .node(id)
+            .cloned()
+            .ok_or(CoreError::MissingElement(id))?;
+        if node.is_password {
+            return Err(CoreError::PasswordExcluded);
+        }
+        self.actions
+            .lock()
+            .unwrap()
+            .push(format!("type #{id} {text}"));
+        Ok(())
+    }
+
+    fn focus(&mut self, id: u32) -> Result<(), CoreError> {
+        if self.node(id).is_none() {
+            return Err(CoreError::MissingElement(id));
+        }
+        self.actions.lock().unwrap().push(format!("focus #{id}"));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FakeInput {
+    pub log: Arc<Mutex<Vec<String>>>,
+    pub held: Vec<String>,
+    pub pointer: (i32, i32),
+    pub typed_delay_ms: u64,
+}
+
+impl FakeInput {
+    fn push(&self, s: impl Into<String>) {
+        self.log.lock().unwrap().push(s.into());
+    }
+}
+
+impl InputDriver for FakeInput {
+    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
+        self.pointer = (x, y);
+        self.push(format!("move {x} {y}"));
+        Ok(())
+    }
+
+    fn click(&mut self, x: i32, y: i32, button: MouseButton, count: u8) -> Result<(), CoreError> {
+        self.pointer = (x, y);
+        self.push(format!("click {x} {y} {button:?} x{count}"));
+        Ok(())
+    }
+
+    fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), CoreError> {
+        self.push(format!("drag {x1} {y1} {x2} {y2}"));
+        Ok(())
+    }
+
+    fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), CoreError> {
+        self.push(format!("scroll {x} {y} {dx} {dy}"));
+        Ok(())
+    }
+
+    fn type_text(&mut self, text: &str) -> Result<(), CoreError> {
+        self.typed_delay_ms = 15;
+        self.push(format!("type {text}"));
+        Ok(())
+    }
+
+    fn press_keys(&mut self, keys: &[String]) -> Result<(), CoreError> {
+        self.push(format!("press {}", keys.join("+")));
+        Ok(())
+    }
+
+    fn hold_key(&mut self, key: &str) -> Result<(), CoreError> {
+        if !self.held.iter().any(|k| k == key) {
+            self.held.push(key.to_string());
+        }
+        self.push(format!("hold {key}"));
+        Ok(())
+    }
+
+    fn release_key(&mut self, key: &str) -> Result<(), CoreError> {
+        self.held.retain(|k| k != key);
+        self.push(format!("release {key}"));
+        Ok(())
+    }
+
+    fn release_held(&mut self) -> Result<(), CoreError> {
+        let held = std::mem::take(&mut self.held);
+        for key in held {
+            self.push(format!("release {key}"));
+        }
+        Ok(())
+    }
+
+    fn held_keys(&self) -> Vec<String> {
+        self.held.clone()
+    }
+
+    fn pointer(&self) -> (i32, i32) {
+        self.pointer
+    }
+
+    fn open_target(&mut self, target: &str) -> Result<(), CoreError> {
+        self.push(format!("open {target}"));
+        Ok(())
+    }
+
+    fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
+        self.push(format!("background_click {x} {y}"));
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeTakeover {
+    pub queue: Vec<TakeoverEvent>,
+}
+
+impl TakeoverHooks for FakeTakeover {
+    fn poll(&mut self) -> Vec<TakeoverEvent> {
+        std::mem::take(&mut self.queue)
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+pub struct FakeHud {
+    pub inner: Arc<Mutex<FakeHudInner>>,
+}
+
+#[derive(Debug, Default)]
+pub struct FakeHudInner {
+    pub status: String,
+    pub pending: Option<String>,
+    pub decision: Option<(ConfirmDecision, Origin)>,
+    pub drawings: Vec<GuideShape>,
+    pub pill: String,
+    pub cue: Option<(i32, i32, String)>,
+}
+
+impl FakeHud {
+    pub fn approve_physical(&self) {
+        self.inner.lock().unwrap().decision =
+            Some((ConfirmDecision::ApprovedPhysical, Origin::LocalPhysical));
+    }
+
+    pub fn approve_as(&self, origin: Origin) {
+        self.inner.lock().unwrap().decision = Some((ConfirmDecision::ApprovedPhysical, origin));
+    }
+}
+
+impl OverlayHud for FakeHud {
+    fn show_status(&mut self, text: &str) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().status = text.to_string();
+        Ok(())
+    }
+
+    fn show_pill(&mut self, pill: crate::HudPill) -> Result<(), CoreError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.pill = pill.label().to_string();
+        inner.status = pill.label().to_string();
+        Ok(())
+    }
+
+    fn show_target_cue(&mut self, cue: &crate::TargetCue) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().cue = Some((cue.x, cue.y, cue.label.clone()));
+        Ok(())
+    }
+
+    fn clear_target_cue(&mut self) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().cue = None;
+        Ok(())
+    }
+
+    fn request_confirm(&mut self, summary: &str) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().pending = Some(summary.to_string());
+        Ok(())
+    }
+
+    fn poll_confirm(&mut self) -> Option<(ConfirmDecision, Origin)> {
+        self.inner.lock().unwrap().decision.take()
+    }
+
+    fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().drawings.push(shape.clone());
+        Ok(())
+    }
+
+    fn clear_guide(&mut self) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().drawings.clear();
+        Ok(())
+    }
+
+    fn exclude_from_capture(&self) -> bool {
+        true
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeAudio {
+    pub playing: bool,
+    pub interrupted: bool,
+    pub recorded: Vec<i16>,
+}
+
+impl AudioEngine for FakeAudio {
+    fn start_ptt(&mut self) -> Result<(), CoreError> {
+        self.recorded = vec![0; 240];
+        Ok(())
+    }
+
+    fn stop_ptt(&mut self) -> Result<Vec<i16>, CoreError> {
+        Ok(std::mem::take(&mut self.recorded))
+    }
+
+    fn play_pcm16(&mut self, _samples: &[i16]) -> Result<(), CoreError> {
+        self.playing = true;
+        Ok(())
+    }
+
+    fn interrupt_playback(&mut self) -> Result<(), CoreError> {
+        self.playing = false;
+        self.interrupted = true;
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeCredentials {
+    pub map: HashMap<String, String>,
+}
+
+impl CredentialStore for FakeCredentials {
+    fn get(&self, name: &str) -> Result<Option<String>, CoreError> {
+        Ok(self.map.get(name).cloned())
+    }
+
+    fn set(&mut self, name: &str, secret: &str) -> Result<(), CoreError> {
+        self.map.insert(name.to_string(), secret.to_string());
+        Ok(())
+    }
+
+    fn delete(&mut self, name: &str) -> Result<(), CoreError> {
+        self.map.remove(name);
+        Ok(())
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct FakeSpeech {
+    pub spoken: Vec<String>,
+    pub speaking: bool,
+    pub interrupted: bool,
+}
+
+impl SpeechSynth for FakeSpeech {
+    fn speak(&mut self, text: &str) -> Result<(), CoreError> {
+        self.spoken.push(text.to_string());
+        self.speaking = true;
+        Ok(())
+    }
+
+    fn interrupt(&mut self) -> Result<(), CoreError> {
+        self.speaking = false;
+        self.interrupted = true;
+        Ok(())
+    }
+
+    fn is_speaking(&self) -> bool {
+        self.speaking
+    }
+}
+
+/// Shared fake desktop used by unit and integration tests.
+#[derive(Default)]
+pub struct FakeDesktop {
+    pub capture: FakeCapture,
+    pub accessibility: FakeAccessibility,
+    pub input: FakeInput,
+    pub hooks: FakeTakeover,
+    pub hud: FakeHud,
+    pub audio: FakeAudio,
+    pub credentials: FakeCredentials,
+    pub speech: FakeSpeech,
+    pub hud_handle: FakeHud,
+}
+
+impl FakeDesktop {
+    pub fn into_backends(mut self) -> DesktopBackends {
+        self.hud = self.hud_handle.clone();
+        DesktopBackends {
+            capture: Box::new(self.capture),
+            accessibility: Box::new(self.accessibility),
+            input: Box::new(self.input),
+            hooks: Box::new(self.hooks),
+            hud: Box::new(self.hud),
+            audio: Box::new(self.audio),
+            credentials: Box::new(self.credentials),
+            speech: Box::new(self.speech),
+        }
+    }
+
+    pub fn input_log(&self) -> Vec<String> {
+        self.input.log.lock().unwrap().clone()
+    }
+}

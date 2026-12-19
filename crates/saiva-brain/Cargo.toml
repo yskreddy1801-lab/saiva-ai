@@ -1,0 +1,31 @@
+[package]
+name = "saiva-brain"
+description = "Pure-Rust five-role model router, streaming dispatcher, and Live duplex voice scaffolding"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+base64 = { workspace = true }
+futures-util = { workspace = true }
+hex = { workspace = true }
+reqwest = { workspace = true }
+saiva-core = { workspace = true }
+saiva-protocol = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tokio-tungstenite = { workspace = true }
+toml = { workspace = true }
+tracing = { workspace = true }
+
+[dev-dependencies]
+tokio = { workspace = true }
+
+[lints]
+workspace = true

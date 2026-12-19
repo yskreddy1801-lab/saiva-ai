@@ -1,0 +1,122 @@
+use serde::{Deserialize, Serialize};
+
+use crate::CoreError;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedFrame {
+    pub width: u32,
+    pub height: u32,
+    pub jpeg: Vec<u8>,
+    pub private_mode: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AccessibilityNode {
+    pub id: u32,
+    pub name: String,
+    pub role: String,
+    pub is_password: bool,
+    pub enabled: bool,
+    pub bounds: (i32, i32, i32, i32),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ConfirmDecision {
+    ApprovedPhysical,
+    Denied,
+    Unavailable,
+}
+
+pub trait ScreenCapture: Send {
+    fn capture(&mut self) -> Result<CapturedFrame, CoreError>;
+    fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError>;
+}
+
+pub trait AccessibilityTree: Send {
+    fn refresh(&mut self) -> Result<Vec<AccessibilityNode>, CoreError>;
+    fn node(&self, id: u32) -> Option<&AccessibilityNode>;
+    fn press(&mut self, id: u32) -> Result<(), CoreError>;
+    fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError>;
+    fn focus(&mut self, id: u32) -> Result<(), CoreError>;
+}
+
+pub trait InputDriver: Send {
+    fn move_pointer(&mut self, x: i32, y: i32) -> Result<(), CoreError>;
+    fn click(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: saiva_protocol::MouseButton,
+        count: u8,
+    ) -> Result<(), CoreError>;
+    fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), CoreError>;
+    fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), CoreError>;
+    fn type_text(&mut self, text: &str) -> Result<(), CoreError>;
+    fn press_keys(&mut self, keys: &[String]) -> Result<(), CoreError>;
+    fn hold_key(&mut self, key: &str) -> Result<(), CoreError>;
+    fn release_key(&mut self, key: &str) -> Result<(), CoreError>;
+    fn release_held(&mut self) -> Result<(), CoreError>;
+    fn held_keys(&self) -> Vec<String>;
+    fn pointer(&self) -> (i32, i32);
+    fn open_target(&mut self, target: &str) -> Result<(), CoreError>;
+    fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError>;
+}
+
+pub trait TakeoverHooks: Send {
+    fn poll(&mut self) -> Vec<crate::TakeoverEvent>;
+}
+
+pub trait OverlayHud: Send {
+    fn show_status(&mut self, text: &str) -> Result<(), CoreError>;
+    fn show_pill(&mut self, pill: crate::HudPill) -> Result<(), CoreError> {
+        self.show_status(pill.label())
+    }
+    fn show_target_cue(&mut self, cue: &crate::TargetCue) -> Result<(), CoreError> {
+        let _ = cue;
+        Ok(())
+    }
+    fn clear_target_cue(&mut self) -> Result<(), CoreError> {
+        Ok(())
+    }
+    fn request_confirm(&mut self, summary: &str) -> Result<(), CoreError>;
+    fn poll_confirm(&mut self) -> Option<(ConfirmDecision, saiva_protocol::Origin)>;
+    fn draw_guide(&mut self, shape: &saiva_protocol::GuideShape) -> Result<(), CoreError>;
+    fn clear_guide(&mut self) -> Result<(), CoreError>;
+    fn exclude_from_capture(&self) -> bool;
+}
+
+pub trait AudioEngine: Send {
+    fn start_ptt(&mut self) -> Result<(), CoreError>;
+    fn stop_ptt(&mut self) -> Result<Vec<i16>, CoreError>;
+    fn play_pcm16(&mut self, samples: &[i16]) -> Result<(), CoreError>;
+    fn interrupt_playback(&mut self) -> Result<(), CoreError>;
+    fn sample_rate_hz(&self) -> u32 {
+        24_000
+    }
+}
+
+/// Local TTS. Windows uses SAPI / SpeechSynthesizer; tests use a fake.
+pub trait SpeechSynth: Send {
+    fn speak(&mut self, text: &str) -> Result<(), CoreError>;
+    fn interrupt(&mut self) -> Result<(), CoreError>;
+    fn is_speaking(&self) -> bool;
+}
+
+pub trait CredentialStore: Send {
+    fn get(&self, name: &str) -> Result<Option<String>, CoreError>;
+    fn set(&mut self, name: &str, secret: &str) -> Result<(), CoreError>;
+    fn delete(&mut self, name: &str) -> Result<(), CoreError>;
+}
+
+/// Bundle of backends used by a session. Tests inject fakes; Windows injects
+/// native implementations.
+pub struct DesktopBackends {
+    pub capture: Box<dyn ScreenCapture>,
+    pub accessibility: Box<dyn AccessibilityTree>,
+    pub input: Box<dyn InputDriver>,
+    pub hooks: Box<dyn TakeoverHooks>,
+    pub hud: Box<dyn OverlayHud>,
+    pub audio: Box<dyn AudioEngine>,
+    pub credentials: Box<dyn CredentialStore>,
+    pub speech: Box<dyn SpeechSynth>,
+}

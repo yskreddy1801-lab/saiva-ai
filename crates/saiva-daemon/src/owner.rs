@@ -1,0 +1,299 @@
+use saiva_brain::{default_model_dir, run_turn, AppConfig, RoutePlan, VoicePipeline};
+use saiva_core::{
+    execute_command, DesktopBackends, DesktopClaim, ExecutionMode, HudPill, Session, SessionState,
+    ONBOARDING_PROMPT,
+};
+use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
+use saiva_windows::desktop_backends;
+use serde_json::json;
+
+use crate::error::DaemonError;
+use crate::paths::{lock_path, runtime_dir};
+
+pub struct Owner {
+    pub session: Session,
+    pub backends: DesktopBackends,
+    pub plan: RoutePlan,
+    pub voice: VoicePipeline,
+    _claim: DesktopClaim,
+}
+
+impl Owner {
+    pub fn start(mode: ExecutionMode) -> Result<Self, DaemonError> {
+        std::fs::create_dir_all(runtime_dir())?;
+        let claim = DesktopClaim::acquire(lock_path())?;
+        let cfg = AppConfig::default();
+        let plan = RoutePlan::from_config(&cfg)?;
+        let voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
+            VoicePipeline::free_default()
+        } else {
+            VoicePipeline::from_config(&cfg.voice, &default_model_dir())
+                .unwrap_or_else(|_| VoicePipeline::free_default())
+        };
+        let mut owner = Self {
+            session: Session::new(mode),
+            backends: desktop_backends(),
+            plan,
+            voice,
+            _claim: claim,
+        };
+        owner.sync_hud();
+        if !onboarding_done() {
+            owner.begin_voice_onboarding();
+        }
+        Ok(owner)
+    }
+
+    fn begin_voice_onboarding(&mut self) {
+        self.session.begin_onboarding();
+        let _ = self.backends.hud.show_status(ONBOARDING_PROMPT);
+        let _ = self.backends.speech.speak(ONBOARDING_PROMPT);
+        self.sync_hud();
+    }
+
+    fn sync_hud(&mut self) {
+        let _ = self.backends.hud.show_pill(self.session.hud_pill());
+    }
+
+    pub fn pill(&self) -> HudPill {
+        self.session.hud_pill()
+    }
+
+    pub async fn handle(&mut self, req: IpcRequest) -> IpcResponse {
+        let origin = req.origin.unwrap_or(Origin::LocalUser);
+        match req.method {
+            IpcMethod::Ping => IpcResponse::ok(req.id, json!({"pong": true})),
+            IpcMethod::Status => IpcResponse::ok(
+                req.id,
+                json!({
+                    "session": self.session.status(),
+                    "pill": self.pill().label(),
+                    "speech": self.plan.speech.spec,
+                    "brain": self.plan.brain.spec,
+                    "stt": self.plan.speech.spec,
+                    "local_only": self.voice.policy.local_only,
+                    "onboarding": self.session.onboarding,
+                }),
+            ),
+            IpcMethod::Listen => {
+                self.session.listen();
+                self.sync_hud();
+                IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "pill": self.pill().label(),
+                        "state": self.session.status(),
+                    }),
+                )
+            }
+            IpcMethod::Voice => self.ingest_voice(req.id, &req.params).await,
+            IpcMethod::Stop => {
+                self.session.stop();
+                let _ = self.backends.input.release_held();
+                let _ = self.backends.hud.clear_guide();
+                let _ = self.backends.hud.clear_target_cue();
+                let _ = self.backends.audio.interrupt_playback();
+                let _ = self.backends.speech.interrupt();
+                self.sync_hud();
+                IpcResponse::ok(req.id, json!({"stopped": true}))
+            }
+            IpcMethod::Resume => {
+                self.session.resume();
+                self.sync_hud();
+                IpcResponse::ok(req.id, json!({"state": self.session.status()}))
+            }
+            IpcMethod::Observe => match self.backends.capture.capture() {
+                Ok(frame) => IpcResponse::ok(
+                    req.id,
+                    json!({
+                        "width": frame.width,
+                        "height": frame.height,
+                        "private_mode": frame.private_mode,
+                        "jpeg_len": frame.jpeg.len(),
+                    }),
+                ),
+                Err(err) => IpcResponse::err(req.id, err.to_string()),
+            },
+            IpcMethod::Act => {
+                let line = req
+                    .params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("");
+                match saiva_protocol::parse_line(line) {
+                    ParseOutcome::Command(cmd) => self.act(req.id, cmd, origin),
+                    ParseOutcome::Rejected { error, .. } => {
+                        IpcResponse::err(req.id, error.to_string())
+                    }
+                    ParseOutcome::Ignored => IpcResponse::err(req.id, "ignored line"),
+                }
+            }
+            IpcMethod::Annotate => {
+                let line = req
+                    .params
+                    .get("command")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("guide clear");
+                match saiva_protocol::parse_line(line) {
+                    ParseOutcome::Command(cmd) => self.act(req.id, cmd, origin),
+                    _ => IpcResponse::err(req.id, "bad annotation"),
+                }
+            }
+            IpcMethod::Confirm => {
+                if !origin.can_approve_confirm() {
+                    return IpcResponse::err(
+                        req.id,
+                        "Confirm can only be approved by a physical local HUD click",
+                    );
+                }
+                IpcResponse::ok(req.id, json!({"confirmed": true}))
+            }
+            IpcMethod::Run => {
+                let text = req
+                    .params
+                    .get("text")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("")
+                    .to_string();
+                if let Some(mode) = req.params.get("mode").and_then(|v| v.as_str()) {
+                    if let Some(parsed) = ExecutionMode::parse(mode) {
+                        self.session.mode = parsed;
+                    }
+                }
+                match run_turn(
+                    &self.plan,
+                    &mut self.session,
+                    &mut self.backends,
+                    &text,
+                    None,
+                )
+                .await
+                {
+                    Ok(log) => IpcResponse::ok(
+                        req.id,
+                        json!({
+                            "skipped_llm": log.skipped_llm,
+                            "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),
+                            "pill": self.pill().label(),
+                        }),
+                    ),
+                    Err(err) => IpcResponse::err(req.id, err.to_string()),
+                }
+            }
+            IpcMethod::Shutdown => {
+                self.session.stop();
+                IpcResponse::ok(req.id, json!({"shutdown": true}))
+            }
+        }
+    }
+
+    async fn ingest_voice(&mut self, id: String, params: &serde_json::Value) -> IpcResponse {
+        let samples = pcm_from_params(params);
+        match self
+            .voice
+            .push_pcm(&samples, &mut self.session, &mut self.backends)
+        {
+            Ok(push) => {
+                self.sync_hud();
+                if let Some(pcm) = push.utterance {
+                    match self.voice.transcribe_utterance(&pcm).await {
+                        Ok(text) => {
+                            self.session.last_transcript = Some(text.clone());
+                            if self.session.onboarding {
+                                self.session.complete_onboarding();
+                                mark_onboarding_done();
+                            }
+                            match run_turn(
+                                &self.plan,
+                                &mut self.session,
+                                &mut self.backends,
+                                &text,
+                                None,
+                            )
+                            .await
+                            {
+                                Ok(log) => {
+                                    self.sync_hud();
+                                    IpcResponse::ok(
+                                        id,
+                                        json!({
+                                            "transcript": text,
+                                            "skipped_llm": log.skipped_llm,
+                                            "reports": log.reports.iter().map(|r| &r.detail).collect::<Vec<_>>(),
+                                            "pill": self.pill().label(),
+                                            "barge_in": push.events.iter().any(|e| matches!(e, saiva_core::VoiceGateEvent::SpeechStarted)),
+                                        }),
+                                    )
+                                }
+                                Err(err) => IpcResponse::err(id, err.to_string()),
+                            }
+                        }
+                        Err(err) => IpcResponse::err(id, err.to_string()),
+                    }
+                } else {
+                    IpcResponse::ok(
+                        id,
+                        json!({
+                            "pill": self.pill().label(),
+                            "speculative": push.speculative,
+                            "barge_in": push.events.iter().any(|e| matches!(e, saiva_core::VoiceGateEvent::SpeechStarted)),
+                        }),
+                    )
+                }
+            }
+            Err(err) => IpcResponse::err(id, err.to_string()),
+        }
+    }
+
+    fn act(&mut self, id: String, cmd: Command, origin: Origin) -> IpcResponse {
+        match execute_command(&mut self.session, &mut self.backends, &cmd, origin) {
+            Ok(report) => IpcResponse::ok(
+                id,
+                json!({
+                    "outcome": format!("{:?}", report.outcome),
+                    "detail": report.detail,
+                    "pill": self.pill().label(),
+                    "waiting_confirm": self.session.state == SessionState::Confirming,
+                }),
+            ),
+            Err(err) => IpcResponse::err(id, err.to_string()),
+        }
+    }
+
+    pub fn poll_local(&mut self) {
+        for event in self.backends.hooks.poll() {
+            let _ = self.session.takeover.on_event(&event);
+        }
+        if self.session.takeover.stopped() {
+            self.session.stop();
+            let _ = self.backends.input.release_held();
+        } else if self.session.takeover.paused() {
+            self.session.pause();
+        }
+        self.sync_hud();
+    }
+}
+
+fn pcm_from_params(params: &serde_json::Value) -> Vec<i16> {
+    params
+        .get("samples")
+        .and_then(|v| v.as_array())
+        .map(|arr| {
+            arr.iter()
+                .filter_map(|v| v.as_i64().map(|n| n as i16))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn onboarding_path() -> std::path::PathBuf {
+    runtime_dir().join("onboarding.done")
+}
+
+fn onboarding_done() -> bool {
+    onboarding_path().exists()
+}
+
+fn mark_onboarding_done() {
+    let _ = std::fs::write(onboarding_path(), b"1");
+}

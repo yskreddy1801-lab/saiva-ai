@@ -1,0 +1,37 @@
+[package]
+name = "saiva-daemon"
+description = "Resident SaiVa daemon with DesktopClaim, SID-restricted IPC, and the single-owner event loop"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+authors.workspace = true
+
+[dependencies]
+saiva-brain = { workspace = true }
+saiva-core = { workspace = true }
+saiva-protocol = { workspace = true }
+saiva-windows = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+
+[target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_System_Memory",
+    "Win32_System_Pipes",
+    "Win32_System_Threading",
+] }
+
+[dev-dependencies]
+tempfile = "3.14"
+tokio = { workspace = true }
+
+[lints]
+workspace = true
