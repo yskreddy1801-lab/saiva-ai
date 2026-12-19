@@ -250,7 +250,6 @@ mod tests {
     }
 
     #[test]
-    #[test]
     fn in_app_open_requests_route_to_the_brain() {
         for phrase in [
             "Open Vani Korivi chat.",
@@ -290,6 +289,20 @@ mod tests {
             open_target("Launch Visual Studio Code").as_deref(),
             Some("Visual Studio Code")
         );
+    }
+
+    #[test]
+    fn pane_scroll_requests_route_to_the_brain() {
+        assert!(instant_command("scroll down chat window").is_none());
+        assert!(instant_command("Scroll down the chat window.").is_none());
+        assert!(instant_command(
+            "go to calendar and check for the meeting which got scheduled for me today"
+        )
+        .is_none());
+        assert!(matches!(
+            instant_command("scroll down"),
+            Some(Command::Scroll { .. })
+        ));
     }
 
     #[test]

@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEINPUT,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -57,9 +57,26 @@ impl InputDriver for WindowsInput {
         send_mouse(x2, y2, MOUSEEVENTF_LEFTUP, 0)
     }
 
-    fn scroll(&mut self, x: i32, y: i32, _dx: i32, dy: i32) -> Result<(), CoreError> {
+    fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), CoreError> {
+        // Put the pointer over the target pane first so Windows delivers the
+        // wheel event to the window under that point.
         self.move_pointer(x, y)?;
-        send_mouse(x, y, MOUSEEVENTF_WHEEL, dy * 120)
+        self.pointer = (x, y);
+        if dy != 0 {
+            // One notch (WHEEL_DELTA = 120) per unit, sent separately so apps
+            // that scroll per wheel message respond reliably.
+            let step = if dy > 0 { WHEEL_DELTA } else { -WHEEL_DELTA };
+            for _ in 0..dy.unsigned_abs().min(30) {
+                send_wheel(MOUSEEVENTF_WHEEL, step)?;
+            }
+        }
+        if dx != 0 {
+            let step = if dx > 0 { WHEEL_DELTA } else { -WHEEL_DELTA };
+            for _ in 0..dx.unsigned_abs().min(30) {
+                send_wheel(MOUSEEVENTF_HWHEEL, step)?;
+            }
+        }
+        Ok(())
     }
 
     fn type_text(&mut self, text: &str) -> Result<(), CoreError> {
@@ -147,6 +164,37 @@ impl InputDriver for WindowsInput {
         }
         Ok(())
     }
+}
+
+const WHEEL_DELTA: i32 = 120;
+
+/// Send a wheel event at the current pointer position. Wheel events ignore
+/// dx/dy coordinates, so no absolute-move flags are mixed in.
+fn send_wheel(
+    flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
+    delta: i32,
+) -> Result<(), CoreError> {
+    unsafe {
+        let input = INPUT {
+            r#type: INPUT_MOUSE,
+            Anonymous: INPUT_0 {
+                mi: MOUSEINPUT {
+                    dx: 0,
+                    dy: 0,
+                    mouseData: delta as u32,
+                    dwFlags: flags,
+                    time: 0,
+                    dwExtraInfo: SYNTHETIC_INPUT_MARKER,
+                },
+            },
+        };
+        let sent = SendInput(&[input], std::mem::size_of::<INPUT>() as i32);
+        if sent != 1 {
+            return Err(CoreError::Backend("SendInput wheel failed".into()));
+        }
+    }
+    std::thread::sleep(std::time::Duration::from_millis(15));
+    Ok(())
 }
 
 fn send_mouse(

@@ -23,10 +23,21 @@ pub async fn stream_brain(
     prompt: &str,
     screenshot_hint: &str,
 ) -> Result<BrainStream, BrainError> {
+    stream_brain_observed(binding, prompt, screenshot_hint, None).await
+}
+
+/// Like stream_brain, but attaches a live JPEG screenshot for vision-capable
+/// OpenAI-compatible planners. Non-vision / fake providers ignore the image.
+pub async fn stream_brain_observed(
+    binding: &RoleBinding,
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<Vec<u8>>,
+) -> Result<BrainStream, BrainError> {
     match binding.provider() {
         "fake" => Ok(fake_demo_stream(prompt)),
         "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
-            openai_compat_stream(binding, prompt, screenshot_hint).await
+            openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
         }
         other => Err(BrainError::UnknownBinding(other.into())),
     }
@@ -54,10 +65,36 @@ fn command_to_line(cmd: &saiva_protocol::Command) -> String {
     cmd.summary()
 }
 
+/// Build the user message content: plain text when there is no screenshot,
+/// or a multimodal array with the text plus a base64 JPEG image_url.
+pub fn user_message_content(
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+) -> serde_json::Value {
+    let text = if screenshot_hint.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n{screenshot_hint}")
+    };
+    match jpeg {
+        Some(bytes) if !bytes.is_empty() => {
+            use base64::Engine as _;
+            let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            json!([
+                {"type": "text", "text": text},
+                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": "auto"}}
+            ])
+        }
+        _ => json!(text),
+    }
+}
+
 async fn openai_compat_stream(
     binding: &RoleBinding,
     prompt: &str,
     screenshot_hint: &str,
+    jpeg: Option<Vec<u8>>,
 ) -> Result<BrainStream, BrainError> {
     let key_env = match binding.provider() {
         "openrouter" => "OPENROUTER_API_KEY",
@@ -93,11 +130,7 @@ async fn openai_compat_stream(
         .timeout(Duration::from_secs(45))
         .build()
         .map_err(|e| BrainError::Provider(e.to_string()))?;
-    let user_content = if screenshot_hint.trim().is_empty() {
-        prompt.to_string()
-    } else {
-        format!("{prompt}\n{screenshot_hint}")
-    };
+    let user_content = user_message_content(prompt, screenshot_hint, jpeg.as_deref());
     let body = json!({
         "model": model,
         "stream": true,
@@ -199,13 +232,18 @@ fn parse_sse_line(line: &str) -> String {
 
 pub fn planner_system_prompt() -> &'static str {
     "You are SaiVa, a Windows desktop agent. Reply with one command per line.\n\
-     Commands: click X Y, type \"...\", press KEY, scroll, drag, press #N, type #N \"...\",\n\
+     Commands: click X Y, move X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, drag, press #N, type #N \"...\",\n\
      open \"...\", say \"...\", done, guide circle/box/arrow/label/clear.\n\
-     Start with the most useful command. End the turn with done.\n\
+     Start with the most useful command.\n\
+     You run in a multi-step loop: each step you receive a fresh screenshot, the screen size, and the visible accessibility elements with their #id and (x,y) center coordinates, plus the actions already taken. If you omit done, you will receive a fresh screenshot and accessibility tree on the next step.\n\
+     Only emit done once the user's ENTIRE request is complete. For example, for \"go to calendar and check today's meetings\": first press or click the Calendar element, do NOT emit done; on the next step read the Calendar screen and then say \"...\" with the meetings found, followed by done.\n\
+     Prefer press #N or click X Y on the listed coordinates of the target element.\n\
+     To scroll a specific window or pane (for example \"scroll down chat window\"), first move X Y or click X Y inside that pane so the pointer is over it, then scroll 0 -5 (negative DY scrolls down, positive scrolls up) or scroll down 5, so Windows delivers the wheel event to that exact pane.\n\
+     Use say \"...\" to tell the user what you found or did.\n\
      User requests come from live speech-to-text, so proper names (including Indian names such as \"Vani Korivi\") may contain minor phonetic spelling errors (for example \"wani koruwu\").\n\
-     Always fuzzy-match spoken names against the visible labels and contacts in the accessibility tree and on screen first, and act on the closest matching visible item.\n\
+     Always fuzzy-match spoken names against the visible labels and contacts in the accessibility tree and screenshot first, and act on the closest matching visible item.\n\
      If a requested person, chat, or item is not currently visible in an app like Microsoft Teams, use the app's search shortcut (Ctrl+E in Microsoft Teams), type the name, press Enter, and select the matching chat or result.\n\
-     Requests like \"open <person> chat\" mean navigate inside the current app; do not launch a new app for them. Use press #N to activate a listed element when its #N id is known."
+     Requests like \"open <person> chat\" mean navigate inside the current app; do not launch a new app for them."
 }
 
 #[cfg(test)]
@@ -219,6 +257,31 @@ mod tests {
         assert_eq!(drain_complete_sse_lines(&mut buf), "");
         buf.push_str("tent\":\"say \\\"hi\\\"\\n\"}}]}\ndata: [DONE]\n");
         assert_eq!(drain_complete_sse_lines(&mut buf), "say \"hi\"\n");
+    }
+
+    #[test]
+    fn multimodal_payload_includes_base64_jpeg() {
+        let content = user_message_content("scroll down chat window", "Screen size: 1920x1080 pixels.", Some(&[0xFF, 0xD8, 0xFF, 0xD9]));
+        let parts = content.as_array().expect("multimodal array");
+        assert_eq!(parts[0]["type"], "text");
+        assert!(parts[0]["text"].as_str().unwrap().contains("1920x1080"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+        assert_eq!(parts[1]["image_url"]["detail"], "auto");
+    }
+
+    #[test]
+    fn text_only_payload_without_screenshot() {
+        let content = user_message_content("hello", "", None);
+        assert_eq!(content, serde_json::json!("hello"));
+    }
+
+    #[test]
+    fn planner_prompt_describes_multistep_and_pane_scroll() {
+        let p = planner_system_prompt();
+        assert!(p.contains("multi-step loop"));
+        assert!(p.contains("scroll down chat window"));
+        assert!(p.contains("Ctrl+E"));
     }
 
     #[test]
