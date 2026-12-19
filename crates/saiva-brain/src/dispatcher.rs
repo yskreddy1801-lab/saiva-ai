@@ -42,7 +42,10 @@ pub async fn run_turn(
     session.think();
     let mut stream = match stream {
         Some(s) => s,
-        None => crate::provider::stream_brain(&plan.brain, user_text, "").await?,
+        None => {
+            let hint = screen_labels_hint(backends);
+            crate::provider::stream_brain(&plan.brain, user_text, &hint).await?
+        }
     };
     let mut parser = StreamingLineParser::new();
     while let Some(chunk) = stream.next().await {
@@ -62,6 +65,44 @@ pub async fn run_turn(
         apply_outcome(session, backends, outcome, &mut log)?;
     }
     Ok(log)
+}
+
+/// Summarize visible accessibility labels so the planner can fuzzy-match
+/// spoken names (e.g. "Vani Korivi") against what is on screen. Password
+/// fields are never included.
+fn screen_labels_hint(backends: &mut DesktopBackends) -> String {
+    let Ok(nodes) = backends.accessibility.refresh() else {
+        return String::new();
+    };
+    let mut labels: Vec<String> = Vec::new();
+    for node in nodes {
+        if node.is_password {
+            continue;
+        }
+        let name = node.name.trim();
+        if name.is_empty() || name.chars().count() > 80 {
+            continue;
+        }
+        let entry = if node.role.trim().is_empty() {
+            format!("#{} {}", node.id, name)
+        } else {
+            format!("#{} {} ({})", node.id, name, node.role.trim())
+        };
+        if !labels.iter().any(|l| l == &entry) {
+            labels.push(entry);
+        }
+        if labels.len() >= 120 {
+            break;
+        }
+    }
+    if labels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Visible accessibility elements on screen (#id name (role)):\n{}",
+            labels.join("\n")
+        )
+    }
 }
 
 fn apply_outcome(

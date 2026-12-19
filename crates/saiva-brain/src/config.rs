@@ -174,6 +174,38 @@ impl AppConfig {
         let openai_key = std::env::var("OPENAI_API_KEY").ok();
         let brain_override = std::env::var("SAIVA_BRAIN").ok();
         self.apply_env_with(openai_key.as_deref(), brain_override.as_deref());
+        let stt_override = std::env::var("SAIVA_STT").ok();
+        self.apply_stt_selection(stt_override.as_deref());
+    }
+
+    /// Choose the speech-to-text engine.
+    ///
+    /// parakeet:v3 stays the default even when OPENAI_API_KEY is set. OpenAI STT
+    /// is opt-in through SAIVA_STT (e.g. SAIVA_STT=openai:gpt-4o-mini-transcribe)
+    /// or by setting routing.speech / voice.stt in config.toml.
+    pub fn apply_stt_selection(&mut self, stt_override: Option<&str>) {
+        if let Some(stt) = stt_override.map(str::trim).filter(|s| !s.is_empty()) {
+            self.voice.stt = stt.to_string();
+            self.routing.speech = stt.to_string();
+        } else {
+            let speech = self.routing.speech.trim().to_string();
+            let voice = self.voice.stt.trim().to_string();
+            if crate::stt::openai_stt_model(&speech).is_some() {
+                self.voice.stt = speech;
+            } else if crate::stt::openai_stt_model(&voice).is_some() {
+                self.routing.speech = voice;
+            } else if !voice.is_empty() && voice != "parakeet:v3" && speech == "parakeet:v3" {
+                self.routing.speech = voice;
+            } else if !speech.is_empty() {
+                // routing.speech is what status reports; keep the engine in sync.
+                self.voice.stt = speech;
+            }
+        }
+        let external = crate::stt::openai_stt_model(&self.voice.stt).is_some()
+            || self.voice.stt.trim().to_ascii_lowercase().starts_with("groq");
+        if external && !self.voice.wake_word {
+            self.voice.local_only = false;
+        }
     }
 
     pub fn apply_env_with(
@@ -245,6 +277,54 @@ api_key = "sk-secret"
         let mut cfg = AppConfig::default();
         cfg.apply_env_with(Some("   "), None);
         assert_eq!(cfg.routing.brain, "fake:demo");
+        assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn openai_key_keeps_parakeet_stt_as_default() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test-not-logged"), None);
+        cfg.apply_stt_selection(None);
+        assert_eq!(cfg.routing.brain, "openai:gpt-4o-mini");
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+        assert_eq!(cfg.voice.stt, "parakeet:v3");
+    }
+
+    #[test]
+    fn saiva_stt_opts_into_openai_transcription() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test"), None);
+        cfg.apply_stt_selection(Some("openai:gpt-4o-mini-transcribe"));
+        assert_eq!(cfg.routing.speech, "openai:gpt-4o-mini-transcribe");
+        assert_eq!(cfg.voice.stt, "openai:gpt-4o-mini-transcribe");
+        assert!(!cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.apply_stt_selection(Some("openai:whisper-1"));
+        assert_eq!(cfg.voice.stt, "openai:whisper-1");
+    }
+
+    #[test]
+    fn saiva_stt_can_pin_parakeet() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test"), None);
+        cfg.apply_stt_selection(Some("parakeet:v3"));
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+        assert_eq!(cfg.voice.stt, "parakeet:v3");
+    }
+
+    #[test]
+    fn config_routing_speech_can_select_openai_stt() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.speech = "openai:gpt-4o-mini-transcribe".into();
+        cfg.apply_stt_selection(None);
+        assert_eq!(cfg.voice.stt, "openai:gpt-4o-mini-transcribe");
+        assert!(!cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.routing.speech = "openai:whisper-1".into();
+        cfg.voice.wake_word = true;
+        cfg.apply_stt_selection(None);
         assert!(cfg.voice.local_only);
     }
 

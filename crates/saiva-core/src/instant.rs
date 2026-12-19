@@ -37,11 +37,65 @@ pub fn clean_open_target(target: &str) -> String {
     t.to_string()
 }
 
-fn normalize(mut cmd: Command) -> Command {
+/// Whole words that mean the user wants to navigate inside the current app
+/// (a chat, email, tab, profile, ...) rather than launch a Windows app.
+const IN_APP_NOUNS: &[&str] = &[
+    "chat", "chats", "message", "messages", "dm", "dms", "email", "emails", "mail", "inbox",
+    "thread", "threads", "channel", "channels", "conversation", "conversations", "contact",
+    "contacts", "tab", "tabs", "link", "links", "button", "menu", "notification",
+    "notifications", "profile", "group", "groups", "meeting", "meetings", "call", "calls",
+    "post", "posts", "comment", "comments", "reply", "replies", "search", "first", "second",
+    "third", "last", "that", "this", "page",
+];
+
+fn is_url_or_path(target: &str) -> bool {
+    let lower = target.to_ascii_lowercase();
+    if lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.starts_with("ms-settings:")
+    {
+        return true;
+    }
+    if target.contains('\\') || target.contains('/') {
+        return true;
+    }
+    // Drive path such as C:\Users\...
+    let bytes = target.as_bytes();
+    bytes.len() >= 3
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes[2] == b'\\' || bytes[2] == b'/')
+}
+
+/// True when an open-target phrase is really in-app navigation and should
+/// be planned by the AI brain instead of launching a Windows app.
+pub fn is_in_app_open(target: &str) -> bool {
+    let target = clean_open_target(target);
+    if target.is_empty() || is_url_or_path(&target) {
+        return false;
+    }
+    let words: Vec<String> = target
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect();
+    if words.len() > 3 {
+        return true;
+    }
+    words.iter().any(|w| IN_APP_NOUNS.contains(&w.as_str()))
+}
+
+/// Clean an instant command. Returns None when an open target is really
+/// in-app navigation, so the request is routed to the AI brain.
+fn normalize(mut cmd: Command) -> Option<Command> {
     if let Command::Open { target } = &mut cmd {
         *target = clean_open_target(target);
+        if target.is_empty() || is_in_app_open(target) {
+            return None;
+        }
     }
-    cmd
+    Some(cmd)
 }
 
 /// Instant local commands skip the LLM. They still pass through the safety gate.
@@ -51,7 +105,7 @@ pub fn instant_command(text: &str) -> Option<Command> {
         return None;
     }
     if let Some(cmd) = match_instant(trimmed) {
-        return Some(normalize(cmd));
+        return normalize(cmd);
     }
     // Voice transcripts usually end with sentence punctuation ("Scroll down!").
     // Retry once with it removed. `type ...` keeps its punctuation verbatim.
@@ -61,7 +115,7 @@ pub fn instant_command(text: &str) -> Option<Command> {
         && !stripped.is_empty()
     {
         if let Some(cmd) = match_instant(stripped) {
-            return Some(normalize(cmd));
+            return normalize(cmd);
         }
     }
     None
@@ -193,6 +247,49 @@ mod tests {
             Some(Command::Press { keys }) if keys == vec!["ctrl".to_string(), "tab".to_string()]
         ));
         assert!(instant_command("Please write a poem.").is_none());
+    }
+
+    #[test]
+    #[test]
+    fn in_app_open_requests_route_to_the_brain() {
+        for phrase in [
+            "Open Vani Korivi chat.",
+            "Open backend chat",
+            "open first email",
+            "open messages",
+            "open profile",
+            "open channel",
+            "open thread",
+            "open tab",
+            "open inbox",
+            "open meeting",
+            "open call",
+            "open the quarterly planning document folder",
+        ] {
+            assert!(instant_command(phrase).is_none(), "{phrase}");
+        }
+    }
+
+    #[test]
+    fn genuine_app_launches_stay_instant() {
+        assert_eq!(open_target("Open notepad.").as_deref(), Some("notepad"));
+        assert_eq!(
+            open_target("Open Microsoft Teams.").as_deref(),
+            Some("Microsoft Teams")
+        );
+        assert_eq!(open_target("Open calc.exe.").as_deref(), Some("calc.exe"));
+        assert_eq!(
+            open_target("Open Google Chrome.").as_deref(),
+            Some("Google Chrome")
+        );
+        assert_eq!(
+            open_target("Open https://example.com").as_deref(),
+            Some("https://example.com")
+        );
+        assert_eq!(
+            open_target("Launch Visual Studio Code").as_deref(),
+            Some("Visual Studio Code")
+        );
     }
 
     #[test]

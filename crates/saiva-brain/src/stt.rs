@@ -232,6 +232,132 @@ struct TranscribeResponse {
     text: String,
 }
 
+
+/// Prompt hint that biases OpenAI transcription toward desktop commands and
+/// proper names (including Indian names) without changing the transcript style.
+pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English, such as: open Microsoft Teams, open notepad, scroll down, open Vani Korivi chat, open backend chat. Transcribe names and app names accurately.";
+
+/// Default OpenAI transcription model.
+pub const OPENAI_STT_DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
+
+/// Map an STT spec to an OpenAI transcription model, if it selects OpenAI STT.
+/// Accepts openai, openai:<model>, openai:gpt-4o-mini-transcribe, openai:whisper-1.
+pub fn openai_stt_model(spec: &str) -> Option<String> {
+    let spec = spec.trim();
+    if spec.eq_ignore_ascii_case("openai") {
+        return Some(OPENAI_STT_DEFAULT_MODEL.into());
+    }
+    let (provider, model) = spec.split_once(':')?;
+    if !provider.eq_ignore_ascii_case("openai") {
+        return None;
+    }
+    let model = model.trim();
+    Some(if model.is_empty() {
+        OPENAI_STT_DEFAULT_MODEL.into()
+    } else {
+        model.to_string()
+    })
+}
+
+/// OpenAI speech-to-text (/v1/audio/transcriptions). Opt-in only via
+/// SAIVA_STT=openai:<model> or routing.speech in config.toml. The API key is
+/// read from OPENAI_API_KEY and is never logged or printed.
+pub struct OpenAiStt {
+    client: reqwest::Client,
+    api_key: String,
+    model: String,
+    base_url: String,
+}
+
+impl OpenAiStt {
+    pub fn new(api_key: impl Into<String>, model: impl Into<String>) -> Result<Self, BrainError> {
+        Self::with_base_url(api_key, model, "https://api.openai.com/v1")
+    }
+
+    pub fn with_base_url(
+        api_key: impl Into<String>,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+    ) -> Result<Self, BrainError> {
+        let api_key = api_key.into();
+        if api_key.trim().is_empty() {
+            return Err(BrainError::Provider(
+                "OpenAI STT needs OPENAI_API_KEY; local parakeet:v3 is the default".into(),
+            ));
+        }
+        let client = reqwest::Client::builder()
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(std::time::Duration::from_secs(10))
+            .timeout(std::time::Duration::from_secs(30))
+            .build()
+            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        let model = model.into();
+        Ok(Self {
+            client,
+            api_key: api_key.trim().to_string(),
+            model: if model.trim().is_empty() {
+                OPENAI_STT_DEFAULT_MODEL.into()
+            } else {
+                model
+            },
+            base_url: base_url.into(),
+        })
+    }
+
+    pub fn model(&self) -> &str {
+        &self.model
+    }
+
+    pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, BrainError> {
+        let url = format!(
+            "{}/audio/transcriptions",
+            self.base_url.trim_end_matches('/')
+        );
+        let part = reqwest::multipart::Part::bytes(wav.to_vec())
+            .file_name("speech.wav")
+            .mime_str("audio/wav")
+            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        let form = reqwest::multipart::Form::new()
+            .text("model", self.model.clone())
+            .text("language", "en")
+            .text("response_format", "json")
+            .text("prompt", OPENAI_STT_PROMPT)
+            .part("file", part);
+        let resp = self
+            .client
+            .post(&url)
+            .bearer_auth(&self.api_key)
+            .multipart(form)
+            .send()
+            .await
+            .map_err(|e| BrainError::Provider(format!("OpenAI STT request failed: {e}")))?;
+        if resp.status().is_redirection() {
+            return Err(BrainError::Provider(
+                "OpenAI STT client refused an HTTP redirect".into(),
+            ));
+        }
+        if !resp.status().is_success() {
+            let status = resp.status();
+            let body = resp.text().await.unwrap_or_default();
+            let detail = serde_json::from_str::<serde_json::Value>(&body)
+                .ok()
+                .and_then(|v| v["error"]["message"].as_str().map(str::to_string))
+                .unwrap_or_default();
+            return Err(BrainError::Provider(format!(
+                "OpenAI STT HTTP {status} {detail}"
+            )));
+        }
+        let body: TranscribeResponse = resp
+            .json()
+            .await
+            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        Ok(body.text.trim().to_string())
+    }
+}
+
+/// Utterances shorter than this (16 kHz samples, ~0.3 s) are treated as noise.
+const MIN_OPENAI_STT_SAMPLES: usize = 16_000 * 3 / 10;
+
 pub enum SttBackend {
     Local(Box<dyn LocalAsr>),
     LocalThenLoopback {
@@ -240,6 +366,7 @@ pub enum SttBackend {
     },
     Loopback(LoopbackStt),
     Groq(GroqWhisper),
+    OpenAi(OpenAiStt),
     GeminiLive,
     Cloud {
         name: String,
@@ -249,7 +376,10 @@ pub enum SttBackend {
 impl SttBackend {
     pub fn ensure_allowed(&self, policy: VoicePolicy) -> Result<(), BrainError> {
         match self {
-            SttBackend::Groq(_) | SttBackend::GeminiLive | SttBackend::Cloud { .. }
+            SttBackend::Groq(_)
+            | SttBackend::OpenAi(_)
+            | SttBackend::GeminiLive
+            | SttBackend::Cloud { .. }
                 if !policy.allows_cloud_stt() =>
             {
                 Err(BrainError::CloudSttRefused)
@@ -297,6 +427,14 @@ impl SttBackend {
                     .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
                     .await
             }
+            SttBackend::OpenAi(client) => {
+                if pcm16_16khz.len() < MIN_OPENAI_STT_SAMPLES {
+                    return Ok(String::new());
+                }
+                client
+                    .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
+                    .await
+            }
             SttBackend::GeminiLive => Err(BrainError::Provider(
                 "Gemini Live is a duplex passthrough; use the Live session, not file STT".into(),
             )),
@@ -326,6 +464,15 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
             let backend = SttBackend::Groq(GroqWhisper::new(
                 std::env::var("GROQ_API_KEY").unwrap_or_default(),
                 "whisper-large-v3",
+            )?);
+            backend.ensure_allowed(policy)?;
+            Ok(backend)
+        }
+        other_openai if openai_stt_model(other_openai).is_some() => {
+            let model = openai_stt_model(other_openai).unwrap_or_default();
+            let backend = SttBackend::OpenAi(OpenAiStt::new(
+                std::env::var("OPENAI_API_KEY").unwrap_or_default(),
+                model,
             )?);
             backend.ensure_allowed(policy)?;
             Ok(backend)
@@ -453,5 +600,46 @@ mod tests {
                 _ => panic!("expected local ONNX for {id}"),
             }
         }
+    }
+
+    #[test]
+    fn openai_specs_map_to_transcription_models() {
+        assert_eq!(openai_stt_model("openai").as_deref(), Some("gpt-4o-mini-transcribe"));
+        assert_eq!(
+            openai_stt_model("openai:gpt-4o-mini-transcribe").as_deref(),
+            Some("gpt-4o-mini-transcribe")
+        );
+        assert_eq!(openai_stt_model("openai:whisper-1").as_deref(), Some("whisper-1"));
+        assert_eq!(openai_stt_model("openai-stt"), None);
+        assert_eq!(openai_stt_model("parakeet:v3"), None);
+    }
+
+    #[test]
+    fn openai_stt_requires_a_key_and_never_echoes_it() {
+        assert!(OpenAiStt::new("", "whisper-1").is_err());
+        let client = OpenAiStt::new("sk-test-secret", "openai-model").unwrap();
+        assert_eq!(client.model(), "openai-model");
+    }
+
+    #[test]
+    fn local_only_policy_blocks_openai_stt() {
+        let backend = SttBackend::OpenAi(OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap());
+        assert!(matches!(
+            backend.ensure_allowed(VoicePolicy::new(false, true)),
+            Err(BrainError::CloudSttRefused)
+        ));
+        assert!(backend.ensure_allowed(VoicePolicy::new(false, false)).is_ok());
+        assert!(!backend.is_local());
+
+    }
+
+    #[tokio::test]
+    async fn short_utterances_skip_openai_stt() {
+        let mut backend = SttBackend::OpenAi(OpenAiStt::new("sk-test", "whisper-1").unwrap());
+        let text = backend
+            .transcribe_pcm(&[0; 1000], VoicePolicy::new(false, false))
+            .await
+            .unwrap();
+        assert_eq!(text, "");
     }
 }
