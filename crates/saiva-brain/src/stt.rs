@@ -371,6 +371,30 @@ impl OpenAiStt {
     }
 
     pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, BrainError> {
+        let text = self.transcribe_wav_with_model(wav, None).await?;
+        // gpt-4o-mini-transcribe / gpt-4o-transcribe can still drift into Hindi,
+        // Urdu, Telugu, Bengali, or Malayalam scripts on Indian-accented English
+        // even when language=en is sent. Fall back once to whisper-1 (which
+        // strictly enforces <|en|> Latin decoding) whenever English was requested
+        // and the transcript is predominantly non-Latin script.
+        if self.language.as_deref() == Some("en")
+            && !self.model.eq_ignore_ascii_case("whisper-1")
+            && is_non_latin_script_drift(&text)
+        {
+            if let Ok(fallback) = self.transcribe_wav_with_model(wav, Some("whisper-1")).await {
+                if !fallback.is_empty() && !is_non_latin_script_drift(&fallback) {
+                    return Ok(fallback);
+                }
+            }
+        }
+        Ok(text)
+    }
+
+    async fn transcribe_wav_with_model(
+        &self,
+        wav: &[u8],
+        model_override: Option<&str>,
+    ) -> Result<String, BrainError> {
         let url = format!(
             "{}/audio/transcriptions",
             self.base_url.trim_end_matches('/')
@@ -381,6 +405,12 @@ impl OpenAiStt {
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let mut form = reqwest::multipart::Form::new();
         for (k, v) in self.form_fields() {
+            if k == "model" {
+                if let Some(m) = model_override {
+                    form = form.text(k, m.to_string());
+                    continue;
+                }
+            }
             form = form.text(k, v);
         }
         form = form.part("file", part);
@@ -413,7 +443,6 @@ impl OpenAiStt {
             .await
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let text = body.text.trim().to_string();
-        // Drop transcripts that are just the prompt echoed back (phantom turn).
         if let Some(prompt) = &self.prompt {
             if is_prompt_echo(&text, prompt) {
                 return Ok(String::new());
@@ -421,6 +450,25 @@ impl OpenAiStt {
         }
         Ok(text)
     }
+}
+
+/// Returns true when a transcript requested in English (language=en) drifted
+/// into a non-Latin script (e.g. Devanagari/Hindi, Arabic/Urdu, Telugu,
+/// Bengali, Malayalam, Cyrillic) for more than half of its alphabetic letters.
+pub fn is_non_latin_script_drift(text: &str) -> bool {
+    let mut total_alpha = 0usize;
+    let mut non_latin = 0usize;
+    for ch in text.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        total_alpha += 1;
+        let is_latin = ch.is_ascii_alphabetic() || ('À'..='ɏ').contains(&ch);
+        if !is_latin {
+            non_latin += 1;
+        }
+    }
+    total_alpha > 0 && non_latin * 2 > total_alpha
 }
 
 fn normalize_words(s: &str) -> Vec<String> {
@@ -877,5 +925,17 @@ mod tests {
         }
         assert!(!is_prompt_echo("open Microsoft Teams", "open Microsoft Teams please"));
         assert!(!is_prompt_echo("anything", ""));
+    }
+
+    #[test]
+    fn non_latin_script_drift_catches_hindi_urdu_telugu_bengali_and_keeps_english() {
+        assert!(is_non_latin_script_drift("మెయిల్ పంపిచ్చాలి."));
+        assert!(is_non_latin_script_drift("लिगानो वानि"));
+        assert!(is_non_latin_script_drift("واںک"));
+        assert!(is_non_latin_script_drift("বানী করিবিচ্ছেদ"));
+        assert!(!is_non_latin_script_drift("send mail to vani.k@snapwork.com"));
+        assert!(!is_non_latin_script_drift("Open Microsoft Teams"));
+        assert!(!is_non_latin_script_drift("12345"));
+        assert!(!is_non_latin_script_drift(""));
     }
 }

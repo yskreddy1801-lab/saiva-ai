@@ -202,3 +202,47 @@ impl CaptureExt for saiva_core::FakeCapture {
         self.capture()
     }
 }
+
+#[test]
+fn click_element_resolves_to_exact_uia_center_and_blocks_password() {
+    let mut fake = FakeDesktop::default();
+    fake.accessibility.nodes = vec![
+        saiva_core::AccessibilityNode {
+            id: 12,
+            name: "Send".into(),
+            role: "Button".into(),
+            is_password: false,
+            enabled: true,
+            bounds: (1000, 180, 84, 36),
+        },
+        saiva_core::AccessibilityNode {
+            id: 13,
+            name: "Password".into(),
+            role: "Edit".into(),
+            is_password: true,
+            enabled: true,
+            bounds: (400, 300, 200, 32),
+        },
+    ];
+    let (mut backends, log) = backends_from(fake);
+    let mut session = Session::new(ExecutionMode::Drive);
+
+    let cmd = Command::ClickElement {
+        id: 12,
+        button: MouseButton::Left,
+        count: 1,
+    };
+    let rep = execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
+    assert_eq!(rep.outcome, ExecOutcome::Executed);
+    assert!(rep.detail.contains("(1042,198)"), "got: {}", rep.detail);
+    let entries = log.lock().unwrap().clone();
+    assert!(entries.iter().any(|e| e.contains("click 1042 198")), "log: {:?}", entries);
+
+    let pw_cmd = Command::ClickElement {
+        id: 13,
+        button: MouseButton::Left,
+        count: 1,
+    };
+    let err = execute_command(&mut session, &mut backends, &pw_cmd, Origin::Model).unwrap_err();
+    assert!(matches!(err, CoreError::PasswordExcluded));
+}

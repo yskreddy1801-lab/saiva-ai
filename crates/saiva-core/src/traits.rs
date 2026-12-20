@@ -29,6 +29,14 @@ pub enum ConfirmDecision {
 
 pub trait ScreenCapture: Send {
     fn capture(&mut self) -> Result<CapturedFrame, CoreError>;
+    fn capture_annotated(
+        &mut self,
+        boxes: &[crate::SomBox],
+        draw_ruler: bool,
+    ) -> Result<CapturedFrame, CoreError> {
+        let _ = (boxes, draw_ruler);
+        self.capture()
+    }
     fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError>;
 }
 

@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use saiva_core::{
-    composite_private, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError, ScreenCapture,
+    composite_private, draw_som_overlay, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError, ScreenCapture, SomBox,
 };
 use windows::core::Interface;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -55,18 +55,15 @@ impl WindowsCapture {
 
 impl ScreenCapture for WindowsCapture {
     fn capture(&mut self) -> Result<CapturedFrame, CoreError> {
-        enable_thread_dpi();
-        crate::private::hold_mta();
-        if self.prefer_wgc {
-            match capture_wgc(self.private.as_ref()) {
-                Ok(frame) => return Ok(frame),
-                Err(CoreError::PrivateFailedClosed(msg)) => {
-                    return Err(CoreError::PrivateFailedClosed(msg));
-                }
-                Err(_) => {}
-            }
-        }
-        capture_gdi(self.private.as_ref())
+        self.capture_with_overlay(None)
+    }
+
+    fn capture_annotated(
+        &mut self,
+        boxes: &[SomBox],
+        draw_ruler: bool,
+    ) -> Result<CapturedFrame, CoreError> {
+        self.capture_with_overlay(Some((boxes, draw_ruler)))
     }
 
     fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError> {
@@ -79,6 +76,28 @@ impl ScreenCapture for WindowsCapture {
     }
 }
 
+impl WindowsCapture {
+    fn capture_with_overlay(
+        &mut self,
+        overlay: Option<(&[SomBox], bool)>,
+    ) -> Result<CapturedFrame, CoreError> {
+        enable_thread_dpi();
+        crate::private::hold_mta();
+        let effective_overlay = if self.private.is_some() { None } else { overlay };
+        if self.prefer_wgc {
+            match capture_wgc(self.private.as_ref(), effective_overlay) {
+                Ok(frame) => return Ok(frame),
+                Err(CoreError::PrivateFailedClosed(msg)) => {
+                    return Err(CoreError::PrivateFailedClosed(msg));
+                }
+                Err(_) => {}
+            }
+        }
+        capture_gdi(self.private.as_ref(), effective_overlay)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn finish_frame(
     mut pixels: Vec<u8>,
     width: i32,
@@ -86,6 +105,7 @@ fn finish_frame(
     origin_x: i32,
     origin_y: i32,
     private: Option<&PrivateTarget>,
+    overlay: Option<(&[SomBox], bool)>,
 ) -> Result<CapturedFrame, CoreError> {
     if let Some(target) = private {
         let windows = crate::private::matching_windows(target);
@@ -105,7 +125,22 @@ fn finish_frame(
             .collect();
         composite_private(&mut pixels, width, height, origin_x, origin_y, &rects);
     }
-    let (nw, nh, scaled) = scale_to_max_edge(&pixels, width as u32, height as u32, MAX_EDGE);
+    let (nw, nh, mut scaled) = scale_to_max_edge(&pixels, width as u32, height as u32, MAX_EDGE);
+    if private.is_none() {
+        if let Some((boxes, draw_ruler)) = overlay {
+            draw_som_overlay(
+                &mut scaled,
+                nw,
+                nh,
+                width.max(0) as u32,
+                height.max(0) as u32,
+                origin_x,
+                origin_y,
+                boxes,
+                draw_ruler,
+            );
+        }
+    }
     let jpeg = encode_jpeg_wic(&scaled, nw, nh)?;
     // Report the real desktop size (virtual-screen pixels), not the downscaled
     // JPEG size, so click/move/scroll coordinates stay in desktop pixels.
@@ -117,7 +152,7 @@ fn finish_frame(
     })
 }
 
-fn capture_gdi(private: Option<&PrivateTarget>) -> Result<CapturedFrame, CoreError> {
+fn capture_gdi(private: Option<&PrivateTarget>, overlay: Option<(&[SomBox], bool)>) -> Result<CapturedFrame, CoreError> {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -163,16 +198,19 @@ fn capture_gdi(private: Option<&PrivateTarget>) -> Result<CapturedFrame, CoreErr
         if got == 0 {
             return Err(CoreError::Backend("GetDIBits failed".into()));
         }
-        finish_frame(pixels, w, h, x, y, private)
+        finish_frame(pixels, w, h, x, y, private, overlay)
     }
 }
 
-fn capture_wgc(private: Option<&PrivateTarget>) -> Result<CapturedFrame, CoreError> {
+fn capture_wgc(
+    private: Option<&PrivateTarget>,
+    overlay: Option<(&[SomBox], bool)>,
+) -> Result<CapturedFrame, CoreError> {
     crate::private::hold_mta();
     if let Some(target) = private {
         return capture_private_windows(target);
     }
-    capture_all_monitors()
+    capture_all_monitors(overlay)
 }
 
 fn capture_private_windows(target: &PrivateTarget) -> Result<CapturedFrame, CoreError> {
@@ -221,14 +259,14 @@ fn capture_private_windows(target: &PrivateTarget) -> Result<CapturedFrame, Core
                 "Windows.Graphics.Capture could not capture the private target".into(),
             ));
         }
-        finish_frame(canvas, width, height, origin_x, origin_y, None).map(|mut frame| {
+        finish_frame(canvas, width, height, origin_x, origin_y, None, None).map(|mut frame| {
             frame.private_mode = true;
             frame
         })
     }
 }
 
-fn capture_all_monitors() -> Result<CapturedFrame, CoreError> {
+fn capture_all_monitors(overlay: Option<(&[SomBox], bool)>) -> Result<CapturedFrame, CoreError> {
     unsafe {
         let origin_x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let origin_y = GetSystemMetrics(SM_YVIRTUALSCREEN);
@@ -270,7 +308,7 @@ fn capture_all_monitors() -> Result<CapturedFrame, CoreError> {
                 "Windows.Graphics.Capture produced no monitor frame".into(),
             ));
         }
-        finish_frame(canvas, width, height, origin_x, origin_y, None)
+        finish_frame(canvas, width, height, origin_x, origin_y, None, overlay)
     }
 }
 

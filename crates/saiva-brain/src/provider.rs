@@ -108,6 +108,37 @@ pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
 /// Build the OpenAI-compatible `/chat/completions` request payload.
 /// Compatible with `gpt-4.1`, `gpt-4.1-mini`, `gpt-4o`, `gpt-4o-mini`, and
 /// OpenAI-compatible vision endpoints (avoids deprecated `max_tokens`).
+/// Returns true for OpenAI GPT-5 and o-series reasoning models that use
+/// max_completion_tokens, reject custom temperature, and accept reasoning_effort.
+pub fn is_reasoning_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gpt-5")
+        || m.starts_with("o1")
+        || m.starts_with("o3")
+        || m.starts_with("o4")
+}
+
+/// Choose reasoning_effort for GPT-5 / o-series models. Defaults to "low" for
+/// fast interactive desktop latency; override via SAIVA_REASONING_EFFORT
+/// (minimal, low, medium, high, or none/off to omit).
+pub fn reasoning_effort_for_request() -> Option<String> {
+    reasoning_effort_from_value(std::env::var("SAIVA_REASONING_EFFORT").ok().as_deref())
+}
+
+pub fn reasoning_effort_from_value(val: Option<&str>) -> Option<String> {
+    let Some(raw) = val else {
+        return Some("low".to_string());
+    };
+    let v = raw.trim().to_ascii_lowercase();
+    if v.is_empty() {
+        Some("low".to_string())
+    } else if matches!(v.as_str(), "none" | "off") {
+        None
+    } else {
+        Some(v)
+    }
+}
+
 pub fn build_openai_chat_body(
     model: &str,
     prompt: &str,
@@ -115,14 +146,23 @@ pub fn build_openai_chat_body(
     jpeg: Option<&[u8]>,
 ) -> serde_json::Value {
     let user_content = user_message_content(prompt, screenshot_hint, jpeg);
-    json!({
+    let mut body = json!({
         "model": model,
         "stream": true,
         "messages": [
             {"role": "system", "content": planner_system_prompt()},
             {"role": "user", "content": user_content}
         ]
-    })
+    });
+    if is_reasoning_model(model) {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("max_completion_tokens".into(), json!(2048));
+            if let Some(effort) = reasoning_effort_for_request() {
+                obj.insert("reasoning_effort".into(), json!(effort));
+            }
+        }
+    }
+    body
 }
 
 async fn openai_compat_stream(
@@ -162,7 +202,7 @@ async fn openai_compat_stream(
     };
     let client = reqwest::Client::builder()
         .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(45))
+        .timeout(Duration::from_secs(60))
         .build()
         .map_err(|e| BrainError::Provider(e.to_string()))?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
@@ -259,7 +299,7 @@ fn parse_sse_line(line: &str) -> String {
 
 pub fn planner_system_prompt() -> &'static str {
     "You are SaiVa, a Windows desktop agent. Reply with one command per line.\n\
-     Commands: click X Y, right_click X Y, double X Y, move X Y, hover X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, swipe up|down|left|right [N], drag X1 Y1 X2 Y2, press #N, type #N \"...\",\n\
+     Commands: click #N, double_click #N, right_click #N, click X Y, right_click X Y, double X Y, move X Y, hover X Y, type \"...\", press KEY, scroll down|up [N], scroll X Y DX DY, swipe up|down|left|right [N], drag X1 Y1 X2 Y2, press #N, type #N \"...\",\n\
      open \"...\", say \"...\", done, guide circle/box/arrow/label/clear.\n\
      Start with the most useful command.\n\
      You run in a multi-step loop: each step you receive the recent session history, a fresh screenshot, the screen size, and the visible accessibility elements with their #id and (x,y) center coordinates, plus the actions already taken. If you omit done, you will receive a fresh screenshot and accessibility tree on the next step.\n\
@@ -269,7 +309,9 @@ pub fn planner_system_prompt() -> &'static str {
      To open a website, emit open \"https://<domain>\" with the bare domain or URL only (drop words like website, site, page), for example open \"https://outlook.com\". If the browser is already open you may instead press ctrl+l, type the URL, and press enter. To open or launch an installed app (for example \"Open Microsoft Edge\", \"open notepad\", \"launch Spotify\"), emit open \"<app name>\" followed by done. Do not click taskbar icons, the desktop, or window buttons to open an app, and do not click inside an unrelated window that happens to be in front.\n\
      If an earlier step failed (see \"Step N failed\" in the actions already taken), recover with a different approach instead of repeating it: use ctrl+l in a browser to type a URL, Ctrl+E in Microsoft Teams to search, or click the matching visible element.\n\
      The screenshot may be downscaled, so use the stated screen size and the listed element coordinates, which are real screen pixels.\n\
-     Prefer press #N or click X Y on the listed coordinates of the target element.\n\
+     Set-of-Mark visual grounding: the screenshot has colored numbered boxes [1], [2], ... drawn over visible UI elements matching #1, #2, ... in the Visible accessibility elements list, plus 200px pixel ruler ticks along the top and left edges. ALWAYS prefer click #N (or double_click #N / right_click #N) when the target control has a numbered box! When a control has no numbered box, read its exact (X, Y) from the 200px ruler or the listed coordinates.\n\
+     Email compose rule: on Outlook/Gmail compose, NEVER click inside the email body area to type a recipient email address; if an autocomplete dropdown appears under To, click the matching suggestion or press enter and verify the recipient chip appears inside To before clicking Subject.\n\
+     Prefer click #N, press #N, or click X Y on the listed coordinates of the target element.\n\
      Screenshot reading & UIA element grounding: carefully read ALL visible text, tabs, filter pills (such as Unread, Channels, Chats), buttons, and list items in BOTH the high-detail screenshot and the Visible accessibility elements list before clicking or answering. Whenever the target control appears in the Visible accessibility elements list, use its exact listed (x, y) center coordinates or press #N instead of guessing pixels. Never substitute a different control (for example clicking Activity or Channels when the user asked for Unread) when the requested control is visible in the current pane. After clicking a filter, tab, or button whose result you need to inspect or read, omit done on that step so you verify the updated screen before speaking.\n\
      Stuck-click recovery: if the action history warns that a previous click at (X, Y) was already tried or caused no visible screen change, NEVER click the same (X, Y) again — pick the matching element from the accessibility list, adjust coordinates to the exact visible control, or use a keyboard shortcut. Never output plain prose explanations outside say \"...\"; every line must be a valid command.\n\
      To scroll a specific window or pane (for example \"scroll down chat window\"), first move X Y or click X Y inside that pane so the pointer is over it, then scroll 0 -5 (negative DY scrolls down, positive scrolls up) or scroll down 5, so Windows delivers the wheel event to that exact pane.\n\
@@ -398,6 +440,41 @@ mod tests {
             assert_eq!(msgs[0]["role"], "system");
             assert!(msgs[0]["content"].as_str().unwrap().contains("Telugu"));
             assert_eq!(msgs[1]["content"][1]["image_url"]["detail"], "high");
+            assert!(body.get("reasoning_effort").is_none());
+            assert!(body.get("temperature").is_none());
         }
+    }
+
+    #[test]
+    fn gpt5_and_o_series_use_max_completion_tokens_and_omit_temperature() {
+        for model in ["gpt-5.5", "gpt-5.4", "gpt-5", "o3", "o4-mini"] {
+            assert!(is_reasoning_model(model));
+            let body = build_openai_chat_body(
+                model,
+                "Current user request: click Send",
+                "Screen size: 1920x1080 pixels.",
+                Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+            );
+            assert_eq!(body["model"], model);
+            assert_eq!(body["stream"], true);
+            assert_eq!(body["max_completion_tokens"], 2048);
+            assert!(body.get("max_tokens").is_none());
+            assert!(body.get("temperature").is_none());
+            assert!(body.get("reasoning_effort").is_some());
+        }
+        assert!(!is_reasoning_model("gpt-4.1"));
+        assert!(!is_reasoning_model("gpt-4o"));
+        assert_eq!(reasoning_effort_from_value(None).as_deref(), Some("low"));
+        assert_eq!(reasoning_effort_from_value(Some("medium")).as_deref(), Some("medium"));
+        assert_eq!(reasoning_effort_from_value(Some("none")), None);
+    }
+
+    #[test]
+    fn planner_prompt_mentions_som_boxes_click_element_and_ruler() {
+        let p = planner_system_prompt();
+        assert!(p.contains("click #N"));
+        assert!(p.contains("Set-of-Mark visual grounding"));
+        assert!(p.contains("200px pixel ruler"));
+        assert!(p.contains("NEVER click inside the email body area to type a recipient email address"));
     }
 }

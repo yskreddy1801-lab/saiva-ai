@@ -82,6 +82,13 @@ pub enum Command {
         dir: ScrollDir,
         amount: i32,
     },
+    ClickElement {
+        id: u32,
+        #[serde(default)]
+        button: MouseButton,
+        #[serde(default = "one")]
+        count: u8,
+    },
     PressElement {
         id: u32,
     },
@@ -126,7 +133,10 @@ impl Command {
     pub fn is_click_like(&self) -> bool {
         matches!(
             self,
-            Command::Click { .. } | Command::Double { .. } | Command::PressElement { .. }
+            Command::Click { .. }
+                | Command::Double { .. }
+                | Command::ClickElement { .. }
+                | Command::PressElement { .. }
         )
     }
 
@@ -175,6 +185,12 @@ impl Command {
                 };
                 format!("swipe {d} {amount}")
             }
+            Command::ClickElement { id, button, count } => match (button, count) {
+                (MouseButton::Left, 1) => format!("click #{id}"),
+                (MouseButton::Left, 2) => format!("double_click #{id}"),
+                (MouseButton::Right, 1) => format!("right_click #{id}"),
+                _ => format!("click #{id} {button:?} x{count}"),
+            },
             Command::PressElement { id } => format!("press #{id}"),
             Command::TypeElement { id, text } => format!("type #{id} {text:?}"),
             Command::FocusElement { id } => format!("focus #{id}"),

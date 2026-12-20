@@ -447,7 +447,7 @@ where
                 jpeg: None,
             }
         } else {
-            observe_screen(backends)
+            observe_screen(backends, step_eval.decision.is_sensitive())
         };
         let current_fp = observation_fingerprint(
             &observation,
@@ -614,14 +614,33 @@ struct Observation {
     jpeg: Option<Vec<u8>>,
 }
 
-fn observe_screen(backends: &mut DesktopBackends) -> Observation {
-    let mut hint = screen_labels_hint(backends);
+fn observe_screen(backends: &mut DesktopBackends, sensitive: bool) -> Observation {
+    let nodes = backends.accessibility.refresh().unwrap_or_default();
+    let mut hint = format_labels(&nodes);
     let mut jpeg = None;
-    if let Ok(frame) = backends.capture.capture() {
-        let dims = format!(
-            "Screen size: {}x{} pixels. Coordinates below and in click/move commands are screen pixels.",
-            frame.width, frame.height
-        );
+    let use_som = !sensitive && saiva_core::som_enabled();
+    let som_boxes = if use_som {
+        saiva_core::select_som_boxes(&nodes, 70)
+    } else {
+        Vec::new()
+    };
+    let frame_res = if use_som {
+        backends.capture.capture_annotated(&som_boxes, true)
+    } else {
+        backends.capture.capture()
+    };
+    if let Ok(frame) = frame_res {
+        let dims = if use_som && !frame.private_mode {
+            format!(
+                "Screen size: {}x{} pixels. Screenshot has numbered Set-of-Mark boxes [N] matching #N below plus 200px ruler ticks on top/left edges; prefer click #N when a numbered box matches your target.",
+                frame.width, frame.height
+            )
+        } else {
+            format!(
+                "Screen size: {}x{} pixels. Coordinates below and in click/move commands are screen pixels.",
+                frame.width, frame.height
+            )
+        };
         hint = if hint.is_empty() {
             dims
         } else {
@@ -634,16 +653,6 @@ fn observe_screen(backends: &mut DesktopBackends) -> Observation {
     Observation { hint, jpeg }
 }
 
-/// Summarize visible accessibility labels so the planner can fuzzy-match
-/// spoken names (e.g. "Vani Korivi") against what is on screen. Password
-/// fields are never included. Each line carries the #id and the element's
-/// center coordinates: "#12 Calendar (Button) @ (24,195)".
-pub fn screen_labels_hint(backends: &mut DesktopBackends) -> String {
-    let Ok(nodes) = backends.accessibility.refresh() else {
-        return String::new();
-    };
-    format_labels(&nodes)
-}
 
 fn observation_fingerprint(obs: &Observation, app: Option<&str>, title: Option<&str>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -780,8 +789,19 @@ fn apply_outcome(
                     if action {
                         result.acted = true;
                     }
-                    if let Command::Click { x, y, .. } = cmd {
-                        result.clicks.push((x, y));
+                    match cmd {
+                        Command::Click { x, y, .. } | Command::Double { x, y } => {
+                            result.clicks.push((x, y));
+                        }
+                        Command::ClickElement { id, .. } => {
+                            if let Some(node) = backends.accessibility.node(id) {
+                                let (bx, by, bw, bh) = node.bounds;
+                                if bw > 0 && bh > 0 {
+                                    result.clicks.push((bx + bw / 2, by + bh / 2));
+                                }
+                            }
+                        }
+                        _ => {}
                     }
                     if report.outcome == ExecOutcome::WaitingConfirm {
                         result.interrupted = true;

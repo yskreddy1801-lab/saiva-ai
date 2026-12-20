@@ -110,6 +110,8 @@ fn looks_like_command(s: &str) -> bool {
         verb.as_str(),
         "click"
             | "double"
+            | "double_click"
+            | "doubleclick"
             | "move"
             | "hover"
             | "right_click"
@@ -145,11 +147,19 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
     let args = &tokens[1..];
     let cmd = match verb.as_str() {
         "click" => parse_click(args)?,
-        "double" => {
-            expect_len(args, 2, "double X Y")?;
-            Command::Double {
-                x: parse_i32(&args[0])?,
-                y: parse_i32(&args[1])?,
+        "double" | "double_click" | "doubleclick" => {
+            if args.len() == 1 && args[0].starts_with('#') {
+                Command::ClickElement {
+                    id: parse_element_id(&args[0])?,
+                    button: MouseButton::Left,
+                    count: 2,
+                }
+            } else {
+                expect_len(args, 2, "double X Y or double #N")?;
+                Command::Double {
+                    x: parse_i32(&args[0])?,
+                    y: parse_i32(&args[1])?,
+                }
             }
         }
         "move" => {
@@ -167,12 +177,20 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
             }
         }
         "right_click" | "rightclick" => {
-            expect_len(args, 2, "right_click X Y")?;
-            Command::Click {
-                x: parse_i32(&args[0])?,
-                y: parse_i32(&args[1])?,
-                button: MouseButton::Right,
-                count: 1,
+            if args.len() == 1 && args[0].starts_with('#') {
+                Command::ClickElement {
+                    id: parse_element_id(&args[0])?,
+                    button: MouseButton::Right,
+                    count: 1,
+                }
+            } else {
+                expect_len(args, 2, "right_click X Y or right_click #N")?;
+                Command::Click {
+                    x: parse_i32(&args[0])?,
+                    y: parse_i32(&args[1])?,
+                    button: MouseButton::Right,
+                    count: 1,
+                }
             }
         }
         "swipe" => parse_swipe(args)?,
@@ -249,9 +267,36 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
 }
 
 fn parse_click(args: &[String]) -> Result<Command, ProtocolError> {
+    if !args.is_empty() && args[0].starts_with('#') {
+        let id = parse_element_id(&args[0])?;
+        let mut button = MouseButton::Left;
+        let mut count = 1u8;
+        for extra in &args[1..] {
+            let lower = extra.to_ascii_lowercase();
+            match lower.as_str() {
+                "left" => button = MouseButton::Left,
+                "right" => button = MouseButton::Right,
+                "middle" => button = MouseButton::Middle,
+                other if other.starts_with('x') => {
+                    count = other[1..]
+                        .parse()
+                        .map_err(|_| ProtocolError::Malformed(format!("bad click count {extra}")))?;
+                    if !(1..=3).contains(&count) {
+                        return Err(ProtocolError::Malformed("click count must be 1..=3".into()));
+                    }
+                }
+                _ => {
+                    return Err(ProtocolError::Malformed(format!(
+                        "unexpected click option {extra}"
+                    )));
+                }
+            }
+        }
+        return Ok(Command::ClickElement { id, button, count });
+    }
     if args.len() < 2 {
         return Err(ProtocolError::Malformed(
-            "click X Y [left|right|middle] [xN]".into(),
+            "click X Y [left|right|middle] [xN] or click #N".into(),
         ));
     }
     let x = parse_i32(&args[0])?;
@@ -696,6 +741,46 @@ mod tests {
             parse_line(r#"type "unterminated"#),
             ParseOutcome::Rejected { .. }
         ));
+    }
+
+    #[test]
+    fn parses_click_element_id_variants() {
+        assert_eq!(
+            cmd("click #12"),
+            Command::ClickElement {
+                id: 12,
+                button: MouseButton::Left,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            cmd("click #12 right"),
+            Command::ClickElement {
+                id: 12,
+                button: MouseButton::Right,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            cmd("double_click #7"),
+            Command::ClickElement {
+                id: 7,
+                button: MouseButton::Left,
+                count: 2,
+            }
+        );
+        assert_eq!(
+            cmd("right_click #9"),
+            Command::ClickElement {
+                id: 9,
+                button: MouseButton::Right,
+                count: 1,
+            }
+        );
+        assert_eq!(
+            cmd("double_click 100 200"),
+            Command::Double { x: 100, y: 200 }
+        );
     }
 
     #[test]

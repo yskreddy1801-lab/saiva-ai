@@ -489,6 +489,63 @@ fn act(
                 backends.input.background_click(*x1, *y1)?;
             }
         }
+        Command::ClickElement { id, button, count } => {
+            let node = backends
+                .accessibility
+                .node(*id)
+                .cloned()
+                .ok_or_else(|| CoreError::Backend(format!("accessibility element #{id} not found")))?;
+            if node.is_password {
+                return Err(CoreError::PasswordExcluded);
+            }
+            let (bx, by, bw, bh) = node.bounds;
+            if bw <= 0 || bh <= 0 {
+                return Err(CoreError::Backend(format!(
+                    "accessibility element #{id} has empty bounds"
+                )));
+            }
+            let cx = bx + bw / 2;
+            let cy = by + bh / 2;
+            backends.hud.show_target_cue(&crate::TargetCue {
+                x: cx,
+                y: cy,
+                label: format!("#{id}"),
+            })?;
+            if visual {
+                let fx = if *count == 2 && *button == MouseButton::Left {
+                    ActionFx::DoubleClick { x: cx, y: cy }
+                } else {
+                    ActionFx::Click {
+                        x: cx,
+                        y: cy,
+                        button: *button,
+                    }
+                };
+                backends.hud.show_action_fx(&fx)?;
+            }
+            if session.mode.uses_pointer() {
+                calm_guard(backends)?;
+                if gestures {
+                    glide_to(session, backends, cx, cy, speed)?;
+                }
+                backends.input.click(cx, cy, *button, *count)?;
+            } else if background {
+                backends.input.background_click(cx, cy)?;
+            }
+            if let Some((rx, ry)) = saved_pointer {
+                if check_mid_gesture_takeover(session, backends).is_ok() {
+                    if gestures {
+                        let _ = glide_to(session, backends, rx, ry, MouseSpeed::Fast);
+                    } else {
+                        let _ = backends.input.move_pointer(rx, ry);
+                    }
+                }
+            }
+            return Ok(ExecReport {
+                outcome: ExecOutcome::Executed,
+                detail: format!("{} @ ({cx},{cy})", cmd.summary()),
+            });
+        }
         Command::PressElement { id } => {
             let _ = backends.accessibility.refresh();
             backends.accessibility.press(*id)?;
@@ -534,6 +591,7 @@ fn is_pointer_action(cmd: &Command) -> bool {
     matches!(
         cmd,
         Command::Click { .. }
+            | Command::ClickElement { .. }
             | Command::Double { .. }
             | Command::Move { .. }
             | Command::Hover { .. }
