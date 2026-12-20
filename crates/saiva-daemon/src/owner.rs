@@ -399,6 +399,32 @@ impl Owner {
         }
     }
 
+    /// Record a rejected live-microphone voice in the local audit log (when
+    /// SAIVA_AUDIT_LOG=1) as a denied policy_block entry. Only the rejection
+    /// reason and duration are logged; never raw audio or a transcript.
+    fn record_rejected_voice(&mut self, decision: &saiva_brain::VoiceAuthDecision) {
+        if !self.session.audit.is_enabled() {
+            return;
+        }
+        let (active_app, active_title) = self.backends.accessibility.foreground_window();
+        let reason = decision.reason_str().unwrap_or("rejected");
+        let detail = format!(
+            "voice authorization rejected live microphone utterance ({reason}, {} ms); skipped STT/LLM",
+            decision.duration_ms()
+        );
+        let _ = self.session.audit.record(AuditEntry::sanitized(
+            AuditEventType::PolicyBlock,
+            active_app,
+            active_title,
+            None,
+            None,
+            None,
+            saiva_core::PolicyDecisionKind::Block,
+            AuditOutcome::Denied,
+            Some(&detail),
+        ));
+    }
+
     fn act(&mut self, id: String, cmd: Command, origin: Origin) -> IpcResponse {
         match execute_command(&mut self.session, &mut self.backends, &cmd, origin) {
             Ok(report) => {
@@ -512,15 +538,33 @@ impl Owner {
         self.sync_hud();
     }
 
-    async fn ingest_captured_pcm(&mut self, samples: &[i16]) {
+    /// Feed PCM captured from the live microphone through VoiceGate (VAD) and,
+    /// once an utterance completes, through Voice Authorization (when enabled)
+    /// before STT.
+    pub async fn ingest_captured_pcm(&mut self, samples: &[i16]) {
         self.session.voice_active = true;
         if let Ok(push) = self
             .voice
             .push_pcm(samples, &mut self.session, &mut self.backends)
         {
             if let Some(pcm) = push.utterance {
-                match self.voice.transcribe_utterance(&pcm).await {
-                    Ok(text) if !text.trim().is_empty() => {
+                // Live microphone utterances go through the exact same
+                // VoiceAuthMiddleware gate (pre-STT) as the IPC Voice path.
+                // When SAIVA_VOICE_AUTH is off this is identical to plain STT.
+                match self.voice.transcribe_authorized_utterance(&pcm).await {
+                    Ok(AuthorizedTranscript::Rejected(decision)) => {
+                        // Unauthorized voice: STT and the LLM were never called.
+                        self.session.active_speaker = None;
+                        self.record_rejected_voice(&decision);
+                        let _ = self
+                            .backends
+                            .hud
+                            .show_status("Voice not recognized; ignoring.");
+                    }
+                    Ok(AuthorizedTranscript::Authorized { text, speaker, .. })
+                        if !text.trim().is_empty() =>
+                    {
+                        self.session.active_speaker = speaker;
                         self.session.last_transcript = Some(text.clone());
                         let _ = self.backends.hud.show_status(&format!("\"{text}\""));
                         if self.session.onboarding {

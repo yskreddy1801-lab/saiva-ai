@@ -12,7 +12,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, DispatchMessageW, GetMessageW, SetWindowsHookExW, TranslateMessage,
-    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, MSG, MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
+    UnhookWindowsHookEx, KBDLLHOOKSTRUCT, LLMHF_INJECTED, LLMHF_LOWER_IL_INJECTED, MSG,
+    MSLLHOOKSTRUCT, WH_KEYBOARD_LL, WH_MOUSE_LL,
     WM_HOTKEY, WM_KEYDOWN, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_SYSKEYDOWN,
 };
 
@@ -115,7 +116,7 @@ unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARA
 unsafe extern "system" fn mouse_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const MSLLHOOKSTRUCT) };
-        if info.dwExtraInfo == SYNTHETIC_INPUT_MARKER {
+        if mouse_event_is_synthetic(info.flags, info.dwExtraInfo) {
             push(TakeoverEvent::SyntheticIgnored);
         } else if wparam.0 as u32 == WM_MOUSEMOVE || wparam.0 as u32 == WM_LBUTTONDOWN {
             push(TakeoverEvent::PhysicalPointer {
@@ -133,4 +134,51 @@ fn push(event: TakeoverEvent) {
             queue.lock().unwrap().push(event);
         }
     });
+}
+
+/// Decide whether a low-level mouse hook event was produced by injected input
+/// (SaiVa's own SendInput, or any other injected source) rather than the
+/// physical mouse.
+///
+/// SendInput events always carry LLMHF_INJECTED (or LLMHF_LOWER_IL_INJECTED)
+/// in MSLLHOOKSTRUCT.flags, but dwExtraInfo is not guaranteed to survive on
+/// every Windows build / driver path. Relying on
+/// dwExtraInfo == SYNTHETIC_INPUT_MARKER alone made SaiVa's own smooth pointer
+/// glides (SAIVA_GESTURES=1) look like a physical human takeover, pausing the
+/// session mid-glide so the click failed with
+/// "session is paused; resume before acting".
+///
+/// Real physical mouse movement sets neither injected flag and carries no
+/// SaiVa marker, so it is still reported as PhysicalPointer.
+pub fn mouse_event_is_synthetic(flags: u32, dw_extra_info: usize) -> bool {
+    dw_extra_info == SYNTHETIC_INPUT_MARKER
+        || (flags & (LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED)) != 0
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn injected_glide_steps_without_extra_info_are_synthetic() {
+        // SendInput move whose dwExtraInfo was dropped by the OS path.
+        assert!(mouse_event_is_synthetic(LLMHF_INJECTED, 0));
+        assert!(mouse_event_is_synthetic(LLMHF_LOWER_IL_INJECTED, 0));
+        assert!(mouse_event_is_synthetic(
+            LLMHF_INJECTED | LLMHF_LOWER_IL_INJECTED,
+            0
+        ));
+    }
+
+    #[test]
+    fn marker_alone_is_synthetic() {
+        assert!(mouse_event_is_synthetic(0, SYNTHETIC_INPUT_MARKER));
+    }
+
+    #[test]
+    fn physical_mouse_movement_is_not_synthetic() {
+        assert!(!mouse_event_is_synthetic(0, 0));
+        // Unrelated extra info from other software is not our marker.
+        assert!(!mouse_event_is_synthetic(0, 0x1234));
+    }
 }

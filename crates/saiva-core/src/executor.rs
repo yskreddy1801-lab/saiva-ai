@@ -919,4 +919,155 @@ mod tests {
         assert!(backends.hud.poll_stop());
         assert!(!backends.hud.poll_stop());
     }
+
+    /// Hook stub that mimics the Windows low-level mouse hook during a smooth
+    /// glide: every poll reports the agent's own glide steps exactly as the
+    /// hook classifies them (synthetic = injected / marked, otherwise a
+    /// physical pointer event).
+    struct GlideEchoHooks {
+        synthetic: bool,
+        polls: usize,
+        physical_on_poll: Option<usize>,
+    }
+
+    impl crate::TakeoverHooks for GlideEchoHooks {
+        fn poll(&mut self) -> Vec<TakeoverEvent> {
+            self.polls += 1;
+            if self.physical_on_poll == Some(self.polls) {
+                return vec![TakeoverEvent::PhysicalPointer { x: 777, y: 333 }];
+            }
+            if self.polls <= 2 {
+                // calm_guard window: nothing moved yet.
+                return Vec::new();
+            }
+            if self.synthetic {
+                vec![TakeoverEvent::SyntheticIgnored]
+            } else {
+                // Pre-fix Windows classification: injected glide step seen as physical.
+                vec![TakeoverEvent::PhysicalPointer { x: 10, y: 10 }]
+            }
+        }
+    }
+
+    fn glide_click_session() -> Session {
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.gesture_config.gestures = true;
+        session.gesture_config.mouse_speed = MouseSpeed::Fast;
+        session.listen();
+        session
+    }
+
+    #[test]
+    fn synthetic_glide_then_click_completes_without_false_takeover_pause() {
+        let fake = FakeDesktop::default();
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        backends.hooks = Box::new(GlideEchoHooks {
+            synthetic: true,
+            polls: 0,
+            physical_on_poll: None,
+        });
+        let mut session = glide_click_session();
+
+        let report = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 47,
+                y: 398,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .expect("synthetic glide steps must never pause the session before the click");
+        assert_eq!(report.outcome, ExecOutcome::Executed);
+        assert_ne!(session.state, SessionState::Paused);
+        let log = input_log.lock().unwrap().clone();
+        assert!(
+            log.iter().filter(|l| l.starts_with("move ")).count() >= 2,
+            "glide should emit intermediate moves: {log:?}"
+        );
+        assert!(
+            log.iter().any(|l| l.starts_with("click 47 398")),
+            "click must actually be delivered: {log:?}"
+        );
+
+        // A second click right after must also run (session not left paused).
+        let report2 = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 47,
+                y: 156,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .expect("second synthetic glide + click must not be paused");
+        assert_eq!(report2.outcome, ExecOutcome::Executed);
+    }
+
+    #[test]
+    fn glide_steps_misclassified_as_physical_reproduce_paused_click_bug() {
+        // Documents the live failure: if injected glide steps are reported as
+        // PhysicalPointer, the click aborts with the paused error.
+        let fake = FakeDesktop::default();
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        backends.hooks = Box::new(GlideEchoHooks {
+            synthetic: false,
+            polls: 0,
+            physical_on_poll: None,
+        });
+        let mut session = glide_click_session();
+        let err = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 47,
+                y: 398,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Paused));
+        let log = input_log.lock().unwrap().clone();
+        assert!(!log.iter().any(|l| l.starts_with("click ")));
+    }
+
+    #[test]
+    fn physical_mouse_movement_mid_glide_still_aborts_click_and_pauses() {
+        let fake = FakeDesktop::default();
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        backends.hooks = Box::new(GlideEchoHooks {
+            synthetic: true,
+            polls: 0,
+            physical_on_poll: Some(6),
+        });
+        let mut session = glide_click_session();
+        let err = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 47,
+                y: 398,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Paused));
+        assert_eq!(session.state, SessionState::Paused);
+        let log = input_log.lock().unwrap().clone();
+        assert!(
+            !log.iter().any(|l| l.starts_with("click ")),
+            "physical takeover mid-glide must abort before the click: {log:?}"
+        );
+    }
 }
