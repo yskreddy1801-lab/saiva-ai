@@ -7,7 +7,12 @@ use saiva_core::{
     UiaPattern,
 };
 use windows::core::BSTR;
-use windows::Win32::Foundation::HWND;
+use windows::core::PWSTR;
+use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Threading::{
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
+    PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -20,7 +25,9 @@ use windows::Win32::UI::Accessibility::{
     UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
     UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
 };
-use windows::Win32::UI::WindowsAndMessaging::GetForegroundWindow;
+use windows::Win32::UI::WindowsAndMessaging::{
+    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+};
 
 /// Bounds for the accessibility walk so heavy WebView2/Electron apps (Teams,
 /// Edge) cannot stall observation before the planner request goes out.
@@ -162,6 +169,66 @@ impl AccessibilityTree for WindowsUia {
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
         }
         Ok(())
+    }
+
+    fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
+        query_foreground_window()
+    }
+}
+
+fn query_foreground_window() -> (Option<String>, Option<String>) {
+    unsafe {
+        let hwnd = GetForegroundWindow();
+        if hwnd.0.is_null() {
+            return (None, None);
+        }
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            let s = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let app = if pid != 0 {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut len = path_buf.len() as u32;
+                let app_name = if QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                    && len > 0
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                    std::path::Path::new(&full)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                let _ = CloseHandle(handle);
+                app_name
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (app, title)
     }
 }
 

@@ -7,8 +7,11 @@ use saiva_brain::{
     RoutePlan, VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
 };
 use saiva_cli::{acp, mcp, tui};
-use saiva_core::{ExecutionMode, SpeakerRole, VoiceGate, VoiceGateEvent};
-use saiva_daemon::{client_call, run_daemon, voiceprint_store_path, Owner};
+use saiva_core::{
+    default_audit_path, AppPolicyEngine, AuditLogger, ExecutionMode, PolicyAction,
+    PolicyMatchTarget, SpeakerRole, VoiceGate, VoiceGateEvent,
+};
+use saiva_daemon::{client_call, run_daemon, runtime_dir, voiceprint_store_path, Owner};
 use saiva_protocol::{IpcMethod, IpcRequest};
 use serde_json::json;
 
@@ -66,6 +69,16 @@ enum Commands {
         #[command(subcommand)]
         action: VoiceCmd,
     },
+    /// Inspect or configure per-app privacy & permission policy rules.
+    Policy {
+        #[command(subcommand)]
+        action: PolicyCmd,
+    },
+    /// Inspect the local structured JSONL audit log.
+    Audit {
+        #[command(subcommand)]
+        action: AuditCmd,
+    },
 }
 
 #[derive(Subcommand)]
@@ -93,6 +106,39 @@ enum VoiceCmd {
     Remove { name: String },
     /// Show voice authorization status.
     Status,
+}
+
+#[derive(Subcommand)]
+enum PolicyCmd {
+    /// Show app policy status and summary.
+    Status,
+    /// List effective built-in and custom policy rules.
+    List,
+    /// Evaluate policy decision for an app name and/or window title.
+    Check {
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        title: Option<String>,
+    },
+    /// Add or update a custom rule (allow | no_cloud_vision | block).
+    Set {
+        pattern: String,
+        action: String,
+        #[arg(long = "match", default_value = "any")]
+        target: String,
+    },
+    /// Remove a custom rule by pattern.
+    Remove { pattern: String },
+}
+
+#[derive(Subcommand)]
+enum AuditCmd {
+    /// Show the most recent JSONL audit log entries.
+    Tail {
+        #[arg(long, default_value_t = 20)]
+        limit: usize,
+    },
 }
 
 // Keep every task on the thread that created the HUD windows. Win32 sends
@@ -249,6 +295,135 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 )
             }
         },
+        Commands::Policy { action } => dispatch_policy(cli.json, action),
+        Commands::Audit { action } => dispatch_audit(cli.json, action),
+    }
+}
+
+fn dispatch_policy(as_json: bool, action: PolicyCmd) -> Result<(), String> {
+    let rt = runtime_dir();
+    let mut engine = AppPolicyEngine::from_env(&rt);
+    match action {
+        PolicyCmd::Status => {
+            let summary = engine.summary();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&summary).unwrap());
+            } else {
+                println!(
+                    "app_policy: {} (builtin: {}, custom: {}, total: {})",
+                    if summary.enabled { "enabled" } else { "disabled" },
+                    summary.builtin_rules,
+                    summary.custom_rules,
+                    summary.total_rules
+                );
+                if let Some(path) = summary.config_path {
+                    println!("config_path: {path}");
+                }
+            }
+            Ok(())
+        }
+        PolicyCmd::List => {
+            let rules = engine.effective_rules();
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rules).unwrap());
+            } else {
+                for rule in rules {
+                    println!(
+                        "{:<16} {:<6} {:<8} {}",
+                        rule.action.as_str(),
+                        rule.target.as_str(),
+                        if rule.builtin { "builtin" } else { "custom" },
+                        rule.pattern
+                    );
+                }
+            }
+            Ok(())
+        }
+        PolicyCmd::Check { app, title } => {
+            let eval = engine.evaluate_preview(app.as_deref(), title.as_deref());
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&eval).unwrap());
+            } else {
+                let matched = eval
+                    .matched_rule
+                    .as_ref()
+                    .map(|r| format!("{} ({})", r.pattern, r.target.as_str()))
+                    .unwrap_or_else(|| "none".into());
+                println!(
+                    "decision={} (engine={}) matched={matched}",
+                    eval.decision.as_str(),
+                    if eval.enabled { "enabled" } else { "disabled" }
+                );
+            }
+            Ok(())
+        }
+        PolicyCmd::Set {
+            pattern,
+            action,
+            target,
+        } => {
+            let parsed_action = PolicyAction::parse(&action)
+                .ok_or_else(|| format!("invalid action {action:?}; expected allow, no_cloud_vision, or block"))?;
+            let parsed_target = PolicyMatchTarget::parse(&target)
+                .ok_or_else(|| format!("invalid --match {target:?}; expected app, title, or any"))?;
+            let rule = engine
+                .set_rule(pattern, parsed_action, parsed_target)
+                .map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&rule).unwrap());
+            } else {
+                println!(
+                    "set rule: {} {} ({})",
+                    rule.action.as_str(),
+                    rule.pattern,
+                    rule.target.as_str()
+                );
+            }
+            Ok(())
+        }
+        PolicyCmd::Remove { pattern } => {
+            let removed = engine.remove_rule(&pattern).map_err(|e| e.to_string())?;
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({"pattern": pattern, "removed": removed}))
+                        .unwrap()
+                );
+            } else if removed {
+                println!("removed custom rule: {pattern}");
+            } else {
+                println!("no custom rule found matching: {pattern}");
+            }
+            Ok(())
+        }
+    }
+}
+
+fn dispatch_audit(as_json: bool, action: AuditCmd) -> Result<(), String> {
+    let rt = runtime_dir();
+    let path = default_audit_path(&rt);
+    match action {
+        AuditCmd::Tail { limit } => {
+            let entries = AuditLogger::tail(&path, limit).map_err(|e| e.to_string())?;
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&entries).unwrap());
+            } else if entries.is_empty() {
+                println!("no audit entries found at {}", path.display());
+            } else {
+                for entry in entries {
+                    println!(
+                        "{}  {:?}  policy={}  outcome={:?}  app={}  detail={}",
+                        entry.ts_utc,
+                        entry.event_type,
+                        entry.policy_decision.as_str(),
+                        entry.outcome,
+                        entry.active_app.as_deref().unwrap_or("-"),
+                        entry.detail.as_deref().unwrap_or("-")
+                    );
+                }
+            }
+            Ok(())
+        }
     }
 }
 

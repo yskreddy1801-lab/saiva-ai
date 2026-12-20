@@ -1,7 +1,8 @@
 use futures_util::StreamExt;
 use saiva_core::{
-    execute_command, instant_command, session_reflex, CoreError, DesktopBackends, ExecOutcome,
-    ExecReport, ExecutionMode, Session, SessionReflex, SessionState, TurnMemory,
+    execute_command, instant_command, is_cloud_provider, session_reflex, AuditEntry,
+    AuditEventType, AuditOutcome, CoreError, DesktopBackends, ExecOutcome, ExecReport,
+    ExecutionMode, PolicyDecisionKind, Session, SessionReflex, SessionState, TurnMemory,
 };
 use saiva_protocol::{Command, Origin, ParseOutcome, StreamingLineParser};
 
@@ -56,7 +57,16 @@ pub async fn run_turn(
     if !local_decide_addressed(user_text) {
         return Ok(log);
     }
-    let active_window = foreground_window_title(backends);
+    let (active_app, fg_title) = backends.accessibility.foreground_window();
+    let active_window = fg_title.or_else(|| foreground_window_title(backends));
+    let policy_eval = session
+        .policy
+        .evaluate(active_app.as_deref(), active_window.as_deref());
+    let safe_active_window = if policy_eval.decision.is_sensitive() {
+        None
+    } else {
+        active_window.clone()
+    };
 
     if let Some(reflex) = session_reflex(user_text) {
         log.skipped_llm = true;
@@ -65,7 +75,45 @@ pub async fn run_turn(
             outcome: ExecOutcome::Spoken,
             detail: note.clone(),
         });
-        record_turn_memory(session, user_text, active_window, &log, Some(note));
+        let _ = session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Turn,
+            active_app,
+            active_window,
+            session.speaker_audit_label(),
+            Some(user_text),
+            None,
+            policy_eval.decision,
+            AuditOutcome::Ok,
+            Some(&note),
+        ));
+        record_turn_memory(session, user_text, safe_active_window, &log, Some(note));
+        return Ok(log);
+    }
+
+    if policy_eval.decision == PolicyDecisionKind::Block {
+        log.skipped_llm = true;
+        let rule_pat = policy_eval
+            .matched_rule
+            .as_ref()
+            .map(|r| r.pattern.as_str())
+            .unwrap_or("policy");
+        let reason = format!("blocked by app policy ({rule_pat})");
+        log.reports.push(ExecReport {
+            outcome: ExecOutcome::Denied,
+            detail: reason.clone(),
+        });
+        let _ = session.audit.record(AuditEntry::sanitized(
+            AuditEventType::PolicyBlock,
+            active_app,
+            active_window,
+            session.speaker_audit_label(),
+            Some(user_text),
+            None,
+            policy_eval.decision,
+            AuditOutcome::Denied,
+            Some(&reason),
+        ));
+        record_turn_memory(session, user_text, None, &log, Some(reason));
         return Ok(log);
     }
 
@@ -73,16 +121,36 @@ pub async fn run_turn(
         log.skipped_llm = true;
         session.think();
         let mut note = None;
+        let mut outcome_kind = AuditOutcome::Ok;
         match execute_command(session, backends, &cmd, Origin::LocalUser) {
-            Ok(report) => log.reports.push(report),
-            Err(CoreError::Stopped | CoreError::Paused) => {}
+            Ok(report) => {
+                if report.outcome == ExecOutcome::Denied {
+                    outcome_kind = AuditOutcome::Denied;
+                }
+                log.reports.push(report);
+            }
+            Err(CoreError::Stopped | CoreError::Paused) => {
+                outcome_kind = AuditOutcome::Cancelled;
+            }
             Err(err) => {
+                outcome_kind = AuditOutcome::Error;
                 note = Some(format!("failed: {err}"));
                 log.failures.push(format!("failed: {err}"));
             }
         }
-        record_turn_memory(session, user_text, active_window.clone(), &log, note.clone());
-        spawn_memlayer_save(plan, session, user_text, active_window, &log, note.as_deref());
+        let _ = session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Turn,
+            active_app,
+            active_window,
+            session.speaker_audit_label(),
+            Some(user_text),
+            None,
+            policy_eval.decision,
+            outcome_kind,
+            note.as_deref(),
+        ));
+        record_turn_memory(session, user_text, safe_active_window.clone(), &log, note.clone());
+        spawn_memlayer_save(plan, session, user_text, safe_active_window, &log, note.as_deref());
         return Ok(log);
     }
 
@@ -102,6 +170,7 @@ pub async fn run_turn(
             .map(|_| ())
     } else {
         run_observed_loop(
+            &plan.brain.spec,
             session,
             backends,
             user_text,
@@ -121,8 +190,29 @@ pub async fn run_turn(
         Ok(()) => None,
         Err(err) => Some(format!("turn error: {err}")),
     };
-    record_turn_memory(session, user_text, active_window.clone(), &log, note.clone());
-    spawn_memlayer_save(plan, session, user_text, active_window, &log, note.as_deref());
+    let turn_outcome = match &outcome {
+        Ok(()) => {
+            if log.reports.iter().any(|r| r.outcome == ExecOutcome::Denied) {
+                AuditOutcome::Denied
+            } else {
+                AuditOutcome::Ok
+            }
+        }
+        Err(_) => AuditOutcome::Error,
+    };
+    let _ = session.audit.record(AuditEntry::sanitized(
+        AuditEventType::Turn,
+        active_app,
+        active_window,
+        session.speaker_audit_label(),
+        Some(user_text),
+        None,
+        policy_eval.decision,
+        turn_outcome,
+        note.as_deref(),
+    ));
+    record_turn_memory(session, user_text, safe_active_window.clone(), &log, note.clone());
+    spawn_memlayer_save(plan, session, user_text, safe_active_window, &log, note.as_deref());
     outcome?;
     Ok(log)
 }
@@ -280,6 +370,7 @@ fn record_turn_memory(
 }
 
 async fn run_observed_loop<F, Fut>(
+    brain_spec: &str,
     session: &mut Session,
     backends: &mut DesktopBackends,
     user_text: &str,
@@ -292,11 +383,70 @@ where
     Fut: std::future::Future<Output = Result<BrainStream, BrainError>>,
 {
     let mut history: Vec<String> = Vec::new();
+    let cloud_brain = is_cloud_provider(brain_spec);
     for step in 1..=MAX_STEPS {
         if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
             break;
         }
-        let observation = observe_screen(backends);
+        let (step_app, step_title) = if session.policy.is_enabled() {
+            backends.accessibility.foreground_window()
+        } else {
+            (None, None)
+        };
+        let step_eval = session
+            .policy
+            .evaluate(step_app.as_deref(), step_title.as_deref());
+        if step_eval.decision == PolicyDecisionKind::Block {
+            let rule_pat = step_eval
+                .matched_rule
+                .as_ref()
+                .map(|r| r.pattern.as_str())
+                .unwrap_or("policy");
+            let reason = format!("blocked by app policy ({rule_pat})");
+            log.reports.push(ExecReport {
+                outcome: ExecOutcome::Denied,
+                detail: reason.clone(),
+            });
+            let _ = session.audit.record(AuditEntry::sanitized(
+                AuditEventType::PolicyBlock,
+                step_app,
+                step_title,
+                session.speaker_audit_label(),
+                Some(user_text),
+                None,
+                step_eval.decision,
+                AuditOutcome::Denied,
+                Some(&reason),
+            ));
+            break;
+        }
+
+        let observation = if step_eval.decision == PolicyDecisionKind::NoCloudVision && cloud_brain
+        {
+            let rule_pat = step_eval
+                .matched_rule
+                .as_ref()
+                .map(|r| r.pattern.as_str())
+                .unwrap_or("policy");
+            let detail = format!("redacted screenshot and UIA for cloud brain ({rule_pat})");
+            let _ = session.audit.record(AuditEntry::sanitized(
+                AuditEventType::PolicyRedact,
+                step_app,
+                step_title,
+                session.speaker_audit_label(),
+                Some(user_text),
+                None,
+                step_eval.decision,
+                AuditOutcome::Ok,
+                Some(&detail),
+            ));
+            Observation {
+                hint: String::new(),
+                jpeg: None,
+            }
+        } else {
+            observe_screen(backends)
+        };
         let prompt = step_prompt(user_text, step, &history, memory_context);
         let before = log.reports.len();
         let stream = planner(prompt, observation.hint, observation.jpeg).await?;
@@ -564,6 +714,7 @@ mod tests {
             "say \"You have 2 meetings today\"\ndone \"checked calendar\"\n",
         ];
         run_observed_loop(
+            "fake:demo",
             &mut session,
             &mut backends,
             "go to calendar and check for the meeting which got scheduled for me today",
@@ -593,6 +744,7 @@ mod tests {
         let mut log = TurnLog::default();
         let mut calls = 0usize;
         run_observed_loop(
+            "fake:demo",
             &mut session,
             &mut backends,
             "keep going",
@@ -621,6 +773,7 @@ mod tests {
             "press ctrl+l\ntype \"outlook.com\"\npress enter\ndone \"opened outlook\"\n",
         ];
         run_observed_loop(
+            "fake:demo",
             &mut session,
             &mut backends,
             "open website outlook.com",
@@ -723,5 +876,124 @@ mod tests {
             .await
             .unwrap();
         assert!(!open.skipped_llm);
+    }
+
+    #[tokio::test]
+    async fn no_cloud_vision_strips_screenshot_and_uia_for_cloud_brain() {
+        let mut fake = saiva_core::FakeDesktop::default();
+        fake.accessibility.foreground_app = Some("chrome.exe".into());
+        fake.accessibility.foreground_title = Some("HDFC NetBanking - Account Summary".into());
+        let mut backends = fake.into_backends();
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let policy = saiva_core::AppPolicyEngine::new(true, None, Vec::new());
+        let audit = saiva_core::AuditLogger::new(true, audit_path.clone());
+        let mut session = saiva_core::Session::with_runtime_controls(
+            ExecutionMode::Drive,
+            policy,
+            audit,
+        );
+        let mut log = TurnLog::default();
+        let mut seen_hint = None;
+        let mut seen_jpeg = None;
+        run_observed_loop(
+            "openai:gpt-4.1",
+            &mut session,
+            &mut backends,
+            "check my balance",
+            "",
+            &mut log,
+            |_prompt, hint, jpeg| {
+                seen_hint = Some(hint);
+                seen_jpeg = Some(jpeg);
+                async move { Ok(stream_of("say \"I cannot see this banking window.\"\ndone \"ok\"\n")) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert_eq!(seen_hint.as_deref(), Some(""), "UIA hint must be stripped for cloud brain");
+        assert_eq!(seen_jpeg, Some(None), "JPEG screenshot must be stripped for cloud brain");
+
+        let entries = saiva_core::AuditLogger::tail(&audit_path, 10).unwrap();
+        assert!(entries.iter().any(|e| {
+            e.event_type == saiva_core::AuditEventType::PolicyRedact
+                && e.policy_decision == saiva_core::PolicyDecisionKind::NoCloudVision
+                && e.window_title.as_deref() == Some("[REDACTED]")
+        }));
+    }
+
+    #[tokio::test]
+    async fn no_cloud_vision_still_allows_local_brain_observation() {
+        let mut fake = saiva_core::FakeDesktop::default();
+        fake.accessibility.foreground_app = Some("chrome.exe".into());
+        fake.accessibility.foreground_title = Some("HDFC NetBanking".into());
+        let mut backends = fake.into_backends();
+
+        let policy = saiva_core::AppPolicyEngine::new(true, None, Vec::new());
+        let mut session = saiva_core::Session::with_runtime_controls(
+            ExecutionMode::Drive,
+            policy,
+            saiva_core::AuditLogger::disabled(),
+        );
+        let mut log = TurnLog::default();
+        let mut seen_jpeg = None;
+        let mut seen_hint = String::new();
+        run_observed_loop(
+            "ollama:llama3.2",
+            &mut session,
+            &mut backends,
+            "summarize page",
+            "",
+            &mut log,
+            |_prompt, hint, jpeg| {
+                seen_hint = hint;
+                seen_jpeg = jpeg;
+                async move { Ok(stream_of("done \"ok\"\n")) }
+            },
+        )
+        .await
+        .unwrap();
+
+        assert!(seen_jpeg.is_some(), "local brain should receive screenshot");
+        assert!(seen_hint.contains("OK"), "local brain should receive UIA labels");
+    }
+
+    #[tokio::test]
+    async fn block_policy_refuses_planner_and_input_driver() {
+        let mut fake = saiva_core::FakeDesktop::default();
+        fake.accessibility.foreground_app = Some("1Password.exe".into());
+        fake.accessibility.foreground_title = Some("1Password - Personal Vault".into());
+        let input_log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let policy = saiva_core::AppPolicyEngine::new(true, None, Vec::new());
+        let audit = saiva_core::AuditLogger::new(true, audit_path.clone());
+        let mut session = saiva_core::Session::with_runtime_controls(
+            ExecutionMode::Drive,
+            policy,
+            audit,
+        );
+        let plan = RoutePlan::from_config(&crate::AppConfig::default()).unwrap();
+        let log = run_turn(&plan, &mut session, &mut backends, "copy", None)
+            .await
+            .unwrap();
+        assert!(log.skipped_llm);
+        assert!(log.reports.iter().any(|r| r.outcome == ExecOutcome::Denied));
+        assert!(
+            input_log.lock().unwrap().is_empty(),
+            "InputDriver must never be called when app policy blocks"
+        );
+
+        let entries = saiva_core::AuditLogger::tail(&audit_path, 10).unwrap();
+        assert!(entries.iter().any(|e| {
+            e.event_type == saiva_core::AuditEventType::PolicyBlock
+                && e.policy_decision == saiva_core::PolicyDecisionKind::Block
+                && e.outcome == saiva_core::AuditOutcome::Denied
+                && e.window_title.as_deref() == Some("[REDACTED]")
+        }));
     }
 }

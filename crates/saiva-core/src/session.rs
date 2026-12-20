@@ -4,7 +4,9 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
+use crate::audit::AuditLogger;
 use crate::mode::ExecutionMode;
+use crate::policy::AppPolicyEngine;
 use crate::safety::SafetyGate;
 use crate::speaker::ActiveSpeaker;
 use crate::takeover::TakeoverMonitor;
@@ -88,6 +90,10 @@ pub struct Session {
     pub gesture_config: crate::GestureConfig,
     /// Verified speaker identity for the active voice turn (when voice auth is enabled).
     pub active_speaker: Option<ActiveSpeaker>,
+    /// Opt-in per-app privacy & permission policy engine (default OFF).
+    pub policy: AppPolicyEngine,
+    /// Opt-in local structured JSONL audit log (default OFF).
+    pub audit: AuditLogger,
 }
 
 impl Session {
@@ -109,7 +115,28 @@ impl Session {
             yield_resume_at: None,
             gesture_config: crate::GestureConfig::default(),
             active_speaker: None,
+            policy: AppPolicyEngine::disabled(),
+            audit: AuditLogger::disabled(),
         }
+    }
+
+    /// Format the verified active speaker (name + role) for audit log attribution.
+    pub fn speaker_audit_label(&self) -> Option<String> {
+        self.active_speaker
+            .as_ref()
+            .map(|s| format!("{} ({})", s.name, s.role))
+    }
+
+    /// Create a session with explicit opt-in policy engine and audit logger.
+    pub fn with_runtime_controls(
+        mode: ExecutionMode,
+        policy: AppPolicyEngine,
+        audit: AuditLogger,
+    ) -> Self {
+        let mut session = Self::new(mode);
+        session.policy = policy;
+        session.audit = audit;
+        session
     }
 
     /// Append a completed turn to rolling short-term session memory (max 12 turns).

@@ -3,10 +3,12 @@ use std::time::Duration;
 
 use saiva_protocol::{Command, GuideShape, MouseButton, Origin, ScrollDir};
 
+use crate::audit::{scrub_command, AuditEntry, AuditEventType, AuditOutcome};
 use crate::error::CoreError;
 use crate::gesture::{interpolate_path, smooth_scroll_steps, MouseSpeed};
 use crate::hud::ActionFx;
 use crate::mode::ExecutionMode;
+use crate::policy::PolicyDecisionKind;
 use crate::safety::{SafetyDecision, CALM_GUARD_MS};
 use crate::session::{Session, SessionState};
 use crate::takeover::{TakeoverAction, TakeoverEvent};
@@ -53,9 +55,44 @@ pub fn execute_command(
         return Err(CoreError::Paused);
     }
 
+    let (active_app, active_title) = if session.policy.is_enabled() || session.audit.is_enabled() {
+        backends.accessibility.foreground_window()
+    } else {
+        (None, None)
+    };
+    let policy_eval = session
+        .policy
+        .evaluate(active_app.as_deref(), active_title.as_deref());
     let focused = session
         .focused_id
         .and_then(|id| backends.accessibility.node(id).cloned());
+    let sensitive_window = policy_eval.decision.is_sensitive()
+        || focused.as_ref().map(|n| n.is_password).unwrap_or(false);
+
+    if policy_eval.decision == PolicyDecisionKind::Block && cmd.acts_on_desktop() {
+        let rule_pat = policy_eval
+            .matched_rule
+            .as_ref()
+            .map(|r| r.pattern.as_str())
+            .unwrap_or("policy");
+        let reason = format!("blocked by app policy ({rule_pat})");
+        let _ = session.audit.record(AuditEntry::sanitized(
+            AuditEventType::PolicyBlock,
+            active_app,
+            active_title,
+            session.speaker_audit_label(),
+            None,
+            Some(scrub_command(cmd, true)),
+            policy_eval.decision,
+            AuditOutcome::Denied,
+            Some(&reason),
+        ));
+        return Ok(ExecReport {
+            outcome: ExecOutcome::Denied,
+            detail: reason,
+        });
+    }
+
     match session
         .gate
         .evaluate_with_speaker(
@@ -141,7 +178,31 @@ pub fn execute_command(
     backends.hud.show_pill(session.hud_pill())?;
     tracing::debug!(command = %cmd.summary(), "dispatch");
 
-    let report = dispatch(session, backends, cmd)?;
+    let report = dispatch(session, backends, cmd);
+    if session.audit.is_enabled() {
+        let (event_type, outcome, detail) = match &report {
+            Ok(rep) => {
+                let oc = match rep.outcome {
+                    ExecOutcome::Denied => AuditOutcome::Denied,
+                    _ => AuditOutcome::Ok,
+                };
+                (AuditEventType::Command, oc, rep.detail.clone())
+            }
+            Err(err) => (AuditEventType::Error, AuditOutcome::Error, err.to_string()),
+        };
+        let _ = session.audit.record(AuditEntry::sanitized(
+            event_type,
+            active_app,
+            active_title,
+            session.speaker_audit_label(),
+            None,
+            Some(scrub_command(cmd, sensitive_window)),
+            policy_eval.decision,
+            outcome,
+            Some(&detail),
+        ));
+    }
+    let report = report?;
     if session.state != SessionState::Stopped && session.state != SessionState::Paused {
         session.state = SessionState::Idle;
         backends.hud.show_pill(session.hud_pill())?;

@@ -3,8 +3,9 @@ use saiva_brain::{
     VoicePipeline, VoiceprintStore,
 };
 use saiva_core::{
-    execute_command, ActionFx, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig,
-    HudPill, Session, SessionState, TakeoverAction, ONBOARDING_PROMPT,
+    execute_command, ActionFx, AppPolicyEngine, AuditEntry, AuditEventType, AuditLogger,
+    AuditOutcome, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig, HudPill, Session,
+    SessionState, TakeoverAction, ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;
@@ -35,7 +36,10 @@ impl Owner {
             VoicePipeline::from_config(&cfg.voice, &default_model_dir())
                 .unwrap_or_else(|_| VoicePipeline::free_default())
         };
-        let mut session = Session::new(mode);
+        let rt_dir = runtime_dir();
+        let policy = AppPolicyEngine::from_env(&rt_dir);
+        let audit = AuditLogger::from_env(&rt_dir);
+        let mut session = Session::with_runtime_controls(mode, policy, audit);
         session.gesture_config = GestureConfig::from_env();
         let store_path = voiceprint_store_path();
         if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &default_model_dir()) {
@@ -110,6 +114,8 @@ impl Owner {
                             .map(|s| s.len())
                             .unwrap_or(0),
                     ),
+                    "app_policy": self.session.policy.summary(),
+                    "audit_log": self.session.audit.status(),
                 }),
             ),
             IpcMethod::Listen => {
@@ -205,12 +211,44 @@ impl Owner {
                 }
             }
             IpcMethod::Confirm => {
+                let (app, title) = if self.session.audit.is_enabled() {
+                    self.backends.accessibility.foreground_window()
+                } else {
+                    (None, None)
+                };
+                let eval = self
+                    .session
+                    .policy
+                    .evaluate(app.as_deref(), title.as_deref());
+                let speaker = self.session.speaker_audit_label();
                 if !origin.can_approve_confirm() {
+                    let _ = self.session.audit.record(AuditEntry::sanitized(
+                        AuditEventType::Confirm,
+                        app,
+                        title,
+                        speaker,
+                        None,
+                        None,
+                        eval.decision,
+                        AuditOutcome::Denied,
+                        Some("non-physical confirm rejected"),
+                    ));
                     return IpcResponse::err(
                         req.id,
                         "Confirm can only be approved by a physical local HUD click",
                     );
                 }
+                let _ = self.session.audit.record(AuditEntry::sanitized(
+                    AuditEventType::Confirm,
+                    app,
+                    title,
+                    speaker,
+                    None,
+                    None,
+                    eval.decision,
+                    AuditOutcome::Ok,
+                    Some("physical confirm approved"),
+                ));
                 IpcResponse::ok(req.id, json!({"confirmed": true}))
             }
             IpcMethod::Run => {
