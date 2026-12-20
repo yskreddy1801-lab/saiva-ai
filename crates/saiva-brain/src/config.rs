@@ -48,6 +48,28 @@ fn default_verify() -> String {
 
 /// Normalize an optional STT language code. Empty strings and "auto" map to
 /// `None` so multilingual STT auto-detects English, Telugu, and mixed Tenglish.
+/// Trim an STT language setting, keeping an explicit "auto" / "none" marker.
+/// Empty values map to None (unset).
+pub fn keep_explicit_stt_language(lang: Option<&str>) -> Option<String> {
+    lang.map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+}
+
+/// Resolve the language field sent to OpenAI transcription.
+///
+/// * unset / empty -> Some("en") so English plus Indian names are not
+///   misdetected as Urdu, Bengali, Russian, Malayalam, etc.
+/// * "auto" / "none" -> None (omit the field; OpenAI auto-detects).
+/// * any other code ("te", "hi", "en", ...) -> that code, lowercased.
+pub fn resolve_openai_stt_language(lang: Option<&str>) -> Option<String> {
+    match lang.map(str::trim).filter(|s| !s.is_empty()) {
+        None => Some("en".to_string()),
+        Some(s) if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("none") => None,
+        Some(s) => Some(s.to_ascii_lowercase()),
+    }
+}
+
 pub fn normalize_stt_language(lang: Option<&str>) -> Option<String> {
     lang.map(str::trim)
         .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("auto"))
@@ -202,7 +224,11 @@ impl AppConfig {
         let stt_override = std::env::var("SAIVA_STT").ok();
         self.apply_stt_selection(stt_override.as_deref());
 
-        let lang_override = std::env::var("SAIVA_STT_LANG").ok();
+        // SAIVA_STT_LANGUAGE is the documented name; SAIVA_STT_LANG stays as an alias.
+        let lang_override = std::env::var("SAIVA_STT_LANGUAGE")
+            .ok()
+            .filter(|s| !s.trim().is_empty())
+            .or_else(|| std::env::var("SAIVA_STT_LANG").ok());
         let prompt_override = std::env::var("SAIVA_STT_PROMPT").ok();
         self.apply_stt_options(lang_override.as_deref(), prompt_override.as_deref());
 
@@ -223,10 +249,13 @@ impl AppConfig {
         lang_override: Option<&str>,
         prompt_override: Option<&str>,
     ) {
+        // Keep an explicit "auto"/"none" so OpenAI STT can tell "user asked for
+        // auto-detect" apart from "unset" (which defaults to English). Local
+        // engines normalize "auto" back to None themselves.
         if let Some(lang) = lang_override {
-            self.voice.stt_language = normalize_stt_language(Some(lang));
+            self.voice.stt_language = keep_explicit_stt_language(Some(lang));
         } else {
-            self.voice.stt_language = normalize_stt_language(self.voice.stt_language.as_deref());
+            self.voice.stt_language = keep_explicit_stt_language(self.voice.stt_language.as_deref());
         }
         if let Some(prompt) = prompt_override {
             let trimmed = prompt.trim();
@@ -438,7 +467,8 @@ api_key = "sk-secret"
     fn stt_language_and_prompt_overrides() {
         let mut cfg = AppConfig::default();
         cfg.apply_stt_options(Some("auto"), Some("Contacts: Vani Korivi, Saikiran"));
-        assert!(cfg.voice.stt_language.is_none());
+        // Explicit "auto" is preserved so OpenAI STT can distinguish it from unset (English).
+        assert_eq!(cfg.voice.stt_language.as_deref(), Some("auto"));
         assert_eq!(
             cfg.voice.stt_prompt.as_deref(),
             Some("Contacts: Vani Korivi, Saikiran")

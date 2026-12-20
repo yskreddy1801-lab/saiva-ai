@@ -296,7 +296,9 @@ pub fn planner_system_prompt() -> &'static str {
      Form and text-field focus: NEVER use move X Y or hover X Y to focus a text box or input field. move and hover only position the pointer and do not change keyboard focus. ALWAYS emit click X Y on the target field before press ctrl+a, press backspace, or type \"...\", and click again every time you switch to another field such as To, Cc, Subject, Body, a search bar, or a chat input.\n\
      Email compose and other multi-field forms (Outlook, Gmail, Teams): fill one field at a time and click each field explicitly. 1) click the To input, type the recipient email address, then press enter to commit the recipient chip. 2) click the Subject input (use the coordinates of the \"Add a subject\" line in the screenshot), then type the subject. 3) click the email body area below the subject line, then type the body. Never chain To, Subject, and Body without clicking each target field, and never type into the next field after only move or hover; prefer completing one field cleanly before moving to the next.\n\
      Verification: when the user asks \"is it correct?\", \"is it right?\", \"check it\", or reports a mistake, verify against the CURRENT screenshot. Read the text actually visible in each field (To, Cc, Subject, Body), including red error chips or text typed into the wrong field, and answer honestly about what the screenshot shows. NEVER assume earlier commands succeeded from conversation history.\n\
-     Use say \"...\" to tell the user what you found or did.\n\
+     Use say \"...\" to tell the user what you found or did. Never put \"; done\" or any other command syntax inside a say \"...\" string; done is always its own separate line.\n\
+     Foreground app ground truth: each turn lists the OS-reported active_app (process name, for example Grok Bot.exe, ms-teams.exe, msedge.exe) and window_title. Treat them as authoritative for which application is currently focused. NEVER claim you are inside an app (such as Microsoft Teams, Outlook, Chrome, or VS Code) when active_app / window_title names a different app (such as Grok Bot.exe), no matter how similar the screenshot looks (a left sidebar and a chat pane do not make a window Microsoft Teams). If the user says you are in a different app, trust active_app / window_title and the user.\n\
+     When the user asks to open, launch, or switch to an app that does not match active_app / window_title, actually launch or focus it with open \"<app name>\" (or the Start menu / taskbar), and then end with done. Do NOT say it is already open, and do NOT send that app's shortcuts (such as Ctrl+E for Microsoft Teams search) to the window that is currently focused. Only use an app's shortcuts when active_app / window_title confirms that app is focused. If active_app is hidden by privacy policy, rely on the screenshot and the user's words.\n\
      User requests come from live speech-to-text, so proper names (including Indian names such as \"Vani Korivi\") may contain minor phonetic spelling errors (for example \"wani koruwu\").\n\
      Always fuzzy-match spoken names against the visible labels and contacts in the accessibility tree and screenshot first, and act on the closest matching visible item.\n\
      If a requested person, chat, or item is not currently visible in an app like Microsoft Teams, use the app's search shortcut (Ctrl+E in Microsoft Teams), type the name, press Enter, and select the matching chat or result.\n\
@@ -377,6 +379,17 @@ mod tests {
         assert!(p.contains("click the email body area below the subject line"));
         assert!(p.contains("verify against the CURRENT screenshot"));
         assert!(p.contains("NEVER assume earlier commands succeeded from conversation history"));
+    }
+
+    #[test]
+    fn planner_prompt_treats_foreground_app_as_ground_truth_and_keeps_say_clean() {
+        let p = planner_system_prompt();
+        assert!(p.contains("Treat them as authoritative for which application is currently focused"));
+        assert!(p.contains("NEVER claim you are inside an app"));
+        assert!(p.contains("Grok Bot.exe"));
+        assert!(p.contains("actually launch or focus it with open"));
+        assert!(p.contains("do NOT send that app's shortcuts"));
+        assert!(p.contains("Never put \"; done\" or any other command syntax inside a say"));
     }
 
     #[test]

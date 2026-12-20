@@ -219,7 +219,7 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
                 return Err(ProtocolError::Malformed("say TEXT".into()));
             }
             Command::Say {
-                text: args.join(" "),
+                text: strip_trailing_done(&args.join(" ")),
             }
         }
         "done" => Command::Done {
@@ -490,6 +490,35 @@ fn expect_len(args: &[String], n: usize, usage: &str) -> Result<(), ProtocolErro
     }
 }
 
+/// Remove command syntax that a planner glued onto the end of a spoken reply,
+/// e.g. say "How can I help? ; done" or say "How can I help?"; done, so the
+/// user never hears "; done". Only a trailing "; done" marker is removed, so a
+/// sentence that genuinely ends with the word "done" is kept.
+fn strip_trailing_done(text: &str) -> String {
+    let mut s = text.trim().to_string();
+    loop {
+        let t = s
+            .trim_end()
+            .trim_end_matches(['.', '!', '"', '\''])
+            .trim_end()
+            .to_string();
+        let lower = t.to_ascii_lowercase();
+        if !lower.ends_with("done") || t.len() < 4 {
+            break;
+        }
+        let before = t[..t.len() - 4].trim_end();
+        let Some(before) = before.strip_suffix(';') else {
+            break;
+        };
+        let before = before.trim_end();
+        if before.is_empty() {
+            break;
+        }
+        s = before.to_string();
+    }
+    s
+}
+
 fn tokenize(s: &str) -> Result<Vec<String>, ProtocolError> {
     let mut tokens = Vec::new();
     let mut cur = String::new();
@@ -543,6 +572,29 @@ mod tests {
             ParseOutcome::Command(c) => c,
             other => panic!("expected command from `{line}`, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn say_strips_trailing_done_command_syntax() {
+        let spoken = |line: &str| match cmd(line) {
+            Command::Say { text } => text,
+            other => panic!("expected say, got {other:?}"),
+        };
+        assert_eq!(
+            spoken(r#"say "I'm just a desktop assistant. How can I assist you today? ; done""#),
+            "I'm just a desktop assistant. How can I assist you today?"
+        );
+        assert_eq!(spoken(r#"say "Please specify."; done"#), "Please specify.");
+        assert_eq!(spoken(r#"say "Please specify." ; done"#), "Please specify.");
+        assert_eq!(spoken("say Let me know your request. ; done"), "Let me know your request.");
+        assert_eq!(
+            spoken("say \"స్పష్టంగా చెప్పండి. ; done\""),
+            "స్పష్టంగా చెప్పండి."
+        );
+        // Genuine sentences ending in "done" are kept.
+        assert_eq!(spoken(r#"say "The download is done""#), "The download is done");
+        assert_eq!(spoken(r#"say "All done.""#), "All done.");
+        assert_eq!(spoken(r#"say "Done; done? No""#), "Done; done? No");
     }
 
     #[test]

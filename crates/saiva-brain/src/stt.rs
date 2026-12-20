@@ -334,7 +334,7 @@ impl OpenAiStt {
                 model
             },
             base_url: base_url.into(),
-            language: crate::config::normalize_stt_language(language),
+            language: crate::config::resolve_openai_stt_language(language),
             prompt: effective_prompt,
         })
     }
@@ -354,7 +354,8 @@ impl OpenAiStt {
     }
 
     /// Return the multipart text fields that will be attached to `/audio/transcriptions`.
-    /// By default `language` is omitted so OpenAI auto-detects English, Telugu, and Tenglish.
+    /// By default `language=en` is sent (unset SAIVA_STT_LANGUAGE); `auto`/`none`
+    /// omits `language` so OpenAI auto-detects English, Telugu, and Tenglish.
     pub fn form_fields(&self) -> Vec<(&'static str, String)> {
         let mut fields = vec![
             ("model", self.model.clone()),
@@ -759,13 +760,27 @@ mod tests {
     }
 
     #[test]
-    fn openai_stt_defaults_to_multilingual_autodetect_without_english_lock() {
+    fn openai_stt_language_resolution_defaults_to_english() {
+        use crate::config::resolve_openai_stt_language as r;
+        assert_eq!(r(None).as_deref(), Some("en"));
+        assert_eq!(r(Some("")).as_deref(), Some("en"));
+        assert_eq!(r(Some("   ")).as_deref(), Some("en"));
+        assert_eq!(r(Some("auto")), None);
+        assert_eq!(r(Some("AUTO")), None);
+        assert_eq!(r(Some("none")), None);
+        assert_eq!(r(Some("te")).as_deref(), Some("te"));
+        assert_eq!(r(Some(" HI ")).as_deref(), Some("hi"));
+        assert_eq!(r(Some("en")).as_deref(), Some("en"));
+    }
+
+    #[test]
+    fn openai_stt_defaults_to_english_language_without_prompt() {
         let client = OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap();
-        assert!(client.language().is_none());
+        assert_eq!(client.language(), Some("en"));
         let fields = client.form_fields();
         assert!(
-            !fields.iter().any(|(k, _)| *k == "language"),
-            "default OpenAI STT must omit language field for Telugu/English auto-detect"
+            fields.iter().any(|(k, v)| *k == "language" && v == "en"),
+            "default OpenAI STT must pin language=en to stop Urdu/Bengali misdetection"
         );
         assert_eq!(client.prompt(), None, "no prompt is sent unless explicitly configured");
         assert!(!client.form_fields().iter().any(|(k, _)| *k == "prompt"));
@@ -782,6 +797,16 @@ mod tests {
         )
         .unwrap();
         assert!(auto_client.language().is_none());
+        let none_client = OpenAiStt::with_options(
+            "sk-test",
+            "whisper-1",
+            "https://api.openai.com/v1",
+            Some("none"),
+            None,
+        )
+        .unwrap();
+        assert!(none_client.language().is_none());
+        assert!(!none_client.form_fields().iter().any(|(k, _)| *k == "language"));
         assert_eq!(
             auto_client.prompt(),
             Some("Contacts: Vani Korivi, Saikiran Reddy, Ravi")

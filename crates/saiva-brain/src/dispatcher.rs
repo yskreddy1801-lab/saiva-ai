@@ -388,11 +388,9 @@ where
         if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
             break;
         }
-        let (step_app, step_title) = if session.policy.is_enabled() {
-            backends.accessibility.foreground_window()
-        } else {
-            (None, None)
-        };
+        // Always read the OS foreground window: it drives policy and is passed
+        // to the planner as ground truth for which app is focused.
+        let (step_app, step_title) = backends.accessibility.foreground_window();
         let step_eval = session
             .policy
             .evaluate(step_app.as_deref(), step_title.as_deref());
@@ -431,8 +429,8 @@ where
             let detail = format!("redacted screenshot and UIA for cloud brain ({rule_pat})");
             let _ = session.audit.record(AuditEntry::sanitized(
                 AuditEventType::PolicyRedact,
-                step_app,
-                step_title,
+                step_app.clone(),
+                step_title.clone(),
                 session.speaker_audit_label(),
                 Some(user_text),
                 None,
@@ -447,7 +445,18 @@ where
         } else {
             observe_screen(backends)
         };
-        let prompt = step_prompt(user_text, step, &history, memory_context);
+        let fg_hint = foreground_app_hint(
+            step_app.as_deref(),
+            step_title.as_deref(),
+            step_eval.decision.is_sensitive(),
+        );
+        let prompt = step_prompt(
+            user_text,
+            step,
+            &history,
+            memory_context,
+            &fg_hint,
+        );
         let before = log.reports.len();
         let stream = planner(prompt, observation.hint, observation.jpeg).await?;
         let result = run_planner_stream(session, backends, stream, log).await?;
@@ -482,11 +491,40 @@ where
     Ok(())
 }
 
-fn step_prompt(user_text: &str, step: usize, history: &[String], memory_context: &str) -> String {
+/// Describe the OS-reported foreground window for the planner. Sensitive
+/// (blocked / no-cloud-vision) windows never expose their app or title.
+pub fn foreground_app_hint(app: Option<&str>, title: Option<&str>, sensitive: bool) -> String {
+    if sensitive {
+        return "Foreground app (OS-reported): [hidden by privacy policy]. Rely on the screenshot and the user's words.".to_string();
+    }
+    let clean = |v: Option<&str>| {
+        v.map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_string)
+            .unwrap_or_else(|| "unknown".to_string())
+    };
+    format!(
+        "Foreground app (OS-reported ground truth for which application is focused): active_app=\"{}\"; window_title=\"{}\".",
+        clean(app),
+        clean(title)
+    )
+}
+
+fn step_prompt(
+    user_text: &str,
+    step: usize,
+    history: &[String],
+    memory_context: &str,
+    foreground_hint: &str,
+) -> String {
     let mut prompt = String::new();
     if !memory_context.trim().is_empty() {
         prompt.push_str(memory_context.trim());
         prompt.push_str("\n\n");
+    }
+    if !foreground_hint.trim().is_empty() {
+        prompt.push_str(foreground_hint.trim());
+        prompt.push('\n');
     }
     prompt.push_str("Current user request: ");
     prompt.push_str(user_text);
@@ -796,19 +834,34 @@ mod tests {
     }
 
     #[test]
+    fn step_prompt_puts_foreground_app_ground_truth_first() {
+        let hint = foreground_app_hint(Some("Grok Bot.exe"), Some("Grok Bot"), false);
+        assert!(hint.contains("active_app=\"Grok Bot.exe\""), "{hint}");
+        assert!(hint.contains("window_title=\"Grok Bot\""), "{hint}");
+        let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint);
+        assert!(p.starts_with("Foreground app (OS-reported ground truth"), "{p}");
+        assert!(p.contains("Current user request: Open Microsoft Teams."), "{p}");
+        let hidden = foreground_app_hint(Some("1Password.exe"), Some("Personal Vault"), true);
+        assert!(!hidden.contains("1Password"), "{hidden}");
+        assert!(!hidden.contains("Vault"), "{hidden}");
+        assert!(foreground_app_hint(None, None, false).contains("active_app=\"unknown\""));
+    }
+
+    #[test]
     fn step_prompt_carries_history_and_session_memory() {
         let p = step_prompt(
             "go to calendar",
             2,
             &["Step 1 executed: press #12".into()],
             "",
+            "",
         );
         assert!(p.contains("observation step 2"));
         assert!(p.contains("Step 1 executed: press #12"));
-        assert_eq!(step_prompt("hello", 1, &[], ""), "Current user request: hello");
+        assert_eq!(step_prompt("hello", 1, &[], "", ""), "Current user request: hello");
 
         let memory = "Recent session history (oldest to newest):\n1. User: \"Open Microsoft Edge\" | Actions: planned open \"Microsoft Edge\"";
-        let p2 = step_prompt("Open website outlook.com", 1, &[], memory);
+        let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "");
         assert!(p2.contains("Open Microsoft Edge"), "{p2}");
         assert!(p2.contains("Current user request: Open website outlook.com"), "{p2}");
     }
