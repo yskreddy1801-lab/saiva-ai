@@ -1,12 +1,23 @@
 //! Pure-Rust Set-of-Mark (SoM) visual grounding overlay rendered onto the
 //! in-memory BGRA screenshot sent to the vision planner (never onto the user's
 //! real screen, and skipped on sensitive windows).
+//!
+//! Uses UFO²-style interactive-first UIA prioritization so text inputs, compose
+//! fields, and action buttons inside the main content area always rank ahead of
+//! browser tab/toolbar chrome, with strict 1:1 parity between drawn [N] boxes
+//! and the #N elements listed in the planner prompt.
+
+use std::collections::HashSet;
 
 use crate::traits::AccessibilityNode;
 
 /// Set SAIVA_SOM_OVERLAY=0 (or false / no / off) to disable SoM boxes
-/// and coordinate ruler ticks. Enabled by default.
+/// and coordinate ruler ticks. Enabled by default for chat-completion planners.
 pub const ENV_SOM_OVERLAY: &str = "SAIVA_SOM_OVERLAY";
+
+/// Approximate vertical boundary (physical pixels) below which browser/app
+/// main content begins (below Edge/Chrome/Teams top tab strip & toolbar).
+pub const MAIN_CONTENT_Y_THRESHOLD: i32 = 120;
 
 /// One numbered bounding box drawn onto the in-memory screenshot.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -31,67 +42,138 @@ pub fn som_enabled_from_value(val: Option<&str>) -> bool {
     !matches!(v.as_str(), "0" | "false" | "no" | "off")
 }
 
-fn is_interactive_som_role(role: &str) -> bool {
-    matches!(
-        role.trim(),
-        "Button"
-            | "Edit"
-            | "TabItem"
-            | "ListItem"
-            | "MenuItem"
-            | "Hyperlink"
-            | "CheckBox"
-            | "RadioButton"
-            | "ComboBox"
-            | "TreeItem"
-            | "SplitButton"
-            | "DataItem"
-            | "Document"
-    )
+/// True if SAIVA_SOM_OVERLAY was explicitly set to an enabled value (1/true/yes/on).
+pub fn som_explicitly_enabled() -> bool {
+    std::env::var(ENV_SOM_OVERLAY)
+        .ok()
+        .map(|v| {
+            matches!(
+                v.trim().to_ascii_lowercase().as_str(),
+                "1" | "true" | "yes" | "on"
+            )
+        })
+        .unwrap_or(false)
 }
 
-/// Select up to max_boxes visible, non-password UIA elements for Set-of-Mark
-/// overlays, prioritizing interactive controls and skipping giant full-screen
-/// container wrappers.
-pub fn select_som_boxes(nodes: &[AccessibilityNode], max_boxes: usize) -> Vec<SomBox> {
-    if max_boxes == 0 {
+pub fn is_text_input_role(role: &str) -> bool {
+    matches!(role.trim(), "Edit" | "ComboBox" | "Document")
+}
+
+pub fn is_interactive_som_role(role: &str) -> bool {
+    is_text_input_role(role)
+        || matches!(
+            role.trim(),
+            "Button"
+                | "TabItem"
+                | "ListItem"
+                | "MenuItem"
+                | "Hyperlink"
+                | "CheckBox"
+                | "RadioButton"
+                | "TreeItem"
+                | "SplitButton"
+                | "DataItem"
+        )
+}
+
+/// UFO²-style priority tier (lower is higher priority):
+/// 0 = Text input / compose fields (Edit, ComboBox, Document) in main content (y >= 120)
+/// 1 = Action / form controls (Button, MenuItem, TabItem, etc.) in main content (y >= 120)
+/// 2 = Text inputs in top chrome (y < 120, e.g. address bar / search bar)
+/// 3 = Other interactive controls in top chrome (y < 120, e.g. browser tabs / toolbar)
+/// 4 = Passive named elements in main content (y >= 120)
+/// 5 = Passive named elements in top chrome (y < 120)
+fn ufo_priority_tier(node: &AccessibilityNode) -> u8 {
+    let (_, y, _, _) = node.bounds;
+    let in_main = y >= MAIN_CONTENT_Y_THRESHOLD;
+    let role = node.role.trim();
+    if is_text_input_role(role) {
+        if in_main { 0 } else { 2 }
+    } else if is_interactive_som_role(role) {
+        if in_main { 1 } else { 3 }
+    } else if in_main {
+        4
+    } else {
+        5
+    }
+}
+
+/// Select up to `max_nodes` visible, non-password, enabled UIA elements in
+/// UFO² interactive-first priority order. This single canonical list feeds BOTH
+/// Set-of-Mark box rendering and the planner prompt label list so every [N] box
+/// on the image has an exact #N entry in text and vice versa.
+pub fn select_prioritized_nodes(
+    nodes: &[AccessibilityNode],
+    max_nodes: usize,
+) -> Vec<AccessibilityNode> {
+    if max_nodes == 0 {
         return Vec::new();
     }
-    let mut interactive = Vec::new();
-    let mut passive = Vec::new();
+    let mut buckets: [Vec<AccessibilityNode>; 6] = Default::default();
+    let mut seen: HashSet<(String, String, (i32, i32, i32, i32))> = HashSet::new();
+
     for node in nodes {
         if node.is_password || !node.enabled {
             continue;
         }
-        if node.name.trim().is_empty() {
+        let role = node.role.trim();
+        let name = node.name.trim();
+        // Keep unnamed Edit / ComboBox / Document fields (e.g. Outlook/Gmail compose body),
+        // but skip unnamed passive or generic controls.
+        if name.is_empty() && !is_text_input_role(role) {
             continue;
         }
-        let (x, y, w, h) = node.bounds;
+        let (_, _, w, h) = node.bounds;
         if w <= 2 || h <= 2 {
             continue;
         }
+        // Skip giant full-screen container wrappers so they don't frame the whole viewport.
         if w >= 1600 && h >= 900 {
             continue;
         }
-        let b = SomBox {
-            id: node.id,
-            x,
-            y,
-            w,
-            h,
-        };
-        if is_interactive_som_role(&node.role) {
-            interactive.push(b);
-        } else {
-            passive.push(b);
+        let key = (role.to_string(), name.to_string(), node.bounds);
+        if !seen.insert(key) {
+            continue;
+        }
+        let tier = ufo_priority_tier(node) as usize;
+        buckets[tier].push(node.clone());
+    }
+
+    let mut out = Vec::with_capacity(max_nodes.min(nodes.len()));
+    for bucket in buckets {
+        for node in bucket {
+            if out.len() >= max_nodes {
+                return out;
+            }
+            out.push(node);
         }
     }
-    let mut out = interactive;
-    if out.len() < max_boxes {
-        out.extend(passive.into_iter().take(max_boxes - out.len()));
-    }
-    out.truncate(max_boxes);
     out
+}
+
+/// Convert a prioritized node list directly into Set-of-Mark bounding boxes
+/// preserving each node's exact `id` for 1:1 parity with the prompt.
+pub fn som_boxes_from_nodes(nodes: &[AccessibilityNode]) -> Vec<SomBox> {
+    nodes
+        .iter()
+        .map(|node| {
+            let (x, y, w, h) = node.bounds;
+            SomBox {
+                id: node.id,
+                x,
+                y,
+                w,
+                h,
+            }
+        })
+        .collect()
+}
+
+/// Select up to max_boxes visible, non-password UIA elements for Set-of-Mark
+/// overlays in UFO² interactive-first priority order.
+pub fn select_som_boxes(nodes: &[AccessibilityNode], max_boxes: usize) -> Vec<SomBox> {
+    let prioritized = select_prioritized_nodes(nodes, max_boxes);
+    som_boxes_from_nodes(&prioritized)
 }
 
 /// Built-in 5x7 bitmap font for ASCII digits '0'..='9'. Each row uses the
@@ -111,12 +193,12 @@ const DIGIT_FONT_5X7: [[u8; 7]; 10] = [
 
 /// High-contrast BGRA palette for numbered bounding boxes.
 const PALETTE_BGRA: [[u8; 4]; 6] = [
-    [40, 40, 235, 255],  // red
-    [235, 110, 20, 255], // blue
-    [60, 175, 20, 255],  // green
-    [15, 130, 240, 255], // orange
-    [200, 45, 185, 255], // magenta
-    [185, 155, 15, 255], // teal
+    [50, 50, 245, 255],  // bright red
+    [245, 130, 30, 255], // bright blue
+    [70, 200, 30, 255],  // bright green
+    [20, 155, 250, 255], // bright orange
+    [220, 60, 205, 255], // bright magenta
+    [205, 180, 20, 255], // bright cyan/teal
 ];
 
 #[inline]
@@ -170,7 +252,8 @@ fn stroke_rect(
     fill_rect(bgra, w, h, rx + rw - t, ry, t, rh, color);
 }
 
-fn draw_digits(
+#[allow(clippy::too_many_arguments)]
+fn draw_digits_scaled(
     bgra: &mut [u8],
     w: i32,
     h: i32,
@@ -178,7 +261,9 @@ fn draw_digits(
     y: i32,
     text: &str,
     fg: [u8; 4],
+    scale: i32,
 ) {
+    let s = scale.max(1);
     for ch in text.bytes() {
         if !ch.is_ascii_digit() {
             continue;
@@ -187,16 +272,38 @@ fn draw_digits(
         for (row_idx, &bits) in glyph.iter().enumerate() {
             for col in 0..5 {
                 if (bits & (1 << (4 - col))) != 0 {
-                    put_pixel(bgra, w, h, x + col, y + row_idx as i32, fg);
+                    fill_rect(
+                        bgra,
+                        w,
+                        h,
+                        x + col * s,
+                        y + (row_idx as i32) * s,
+                        s,
+                        s,
+                        fg,
+                    );
                 }
             }
         }
-        x += 6;
+        x += 6 * s;
     }
 }
 
+/// Compute badge outer dimensions (width, height) for a numeric label at `scale`.
+pub fn badge_dimensions(label: &str, scale: i32) -> (i32, i32) {
+    let s = scale.max(1);
+    let digits = label.bytes().filter(u8::is_ascii_digit).count() as i32;
+    if digits == 0 {
+        return (0, 0);
+    }
+    let text_w = digits * 6 * s - s;
+    let pad_x = 3 * s;
+    let pad_y = 2 * s;
+    (text_w + pad_x * 2, 7 * s + pad_y * 2)
+}
+
 #[allow(clippy::too_many_arguments)]
-fn draw_badge(
+fn draw_badge_scaled(
     bgra: &mut [u8],
     w: i32,
     h: i32,
@@ -204,22 +311,32 @@ fn draw_badge(
     anchor_y: i32,
     label: &str,
     bg: [u8; 4],
+    border: [u8; 4],
     fg: [u8; 4],
+    scale: i32,
 ) {
-    let digits = label.bytes().filter(u8::is_ascii_digit).count() as i32;
-    if digits == 0 {
+    let s = scale.max(1);
+    let (bw, bh) = badge_dimensions(label, s);
+    if bw == 0 || bh == 0 {
         return;
     }
-    let text_w = digits * 6 - 1;
-    let pad_x = 3;
-    let pad_y = 2;
-    let bw = text_w + pad_x * 2;
-    let bh = 7 + pad_y * 2;
-    let bx = anchor_x.clamp(0, (w - bw).max(0));
-    let by = anchor_y.clamp(0, (h - bh).max(0));
-    fill_rect(bgra, w, h, bx - 1, by - 1, bw + 2, bh + 2, [15, 15, 15, 255]);
+    let pad_x = 3 * s;
+    let pad_y = 2 * s;
+    let border_t = s.min(2);
+    let bx = anchor_x.clamp(border_t, (w - bw - border_t).max(0));
+    let by = anchor_y.clamp(border_t, (h - bh - border_t).max(0));
+    fill_rect(
+        bgra,
+        w,
+        h,
+        bx - border_t,
+        by - border_t,
+        bw + border_t * 2,
+        bh + border_t * 2,
+        border,
+    );
     fill_rect(bgra, w, h, bx, by, bw, bh, bg);
-    draw_digits(bgra, w, h, bx + pad_x, by + pad_y, label, fg);
+    draw_digits_scaled(bgra, w, h, bx + pad_x, by + pad_y, label, fg, s);
 }
 
 fn map_coord(val: i32, origin: i32, screen_span: u32, img_span: u32) -> i32 {
@@ -230,8 +347,9 @@ fn map_coord(val: i32, origin: i32, screen_span: u32, img_span: u32) -> i32 {
     ((rel * img_span as i64) / screen_span as i64) as i32
 }
 
-/// Draw Set-of-Mark numbered bounding boxes and an optional 200px coordinate
-/// ruler directly onto an in-memory BGRA image buffer.
+/// Draw Set-of-Mark numbered bounding boxes (crisp 2x bitmap digits in high-contrast
+/// dark pills with colored borders) and an optional 200px coordinate ruler directly
+/// onto an in-memory BGRA image buffer.
 #[allow(clippy::too_many_arguments)]
 pub fn draw_som_overlay(
     bgra: &mut [u8],
@@ -256,6 +374,7 @@ pub fn draw_som_overlay(
     let iw = img_w as i32;
     let ih = img_h as i32;
     let white = [255, 255, 255, 255];
+    let dark_pill = [18, 18, 22, 255];
     let ruler_bg = [25, 25, 25, 255];
     let ruler_tick = [0, 230, 255, 255];
 
@@ -266,7 +385,7 @@ pub fn draw_som_overlay(
             let ix = map_coord(origin_x + sx, origin_x, screen_w, img_w);
             fill_rect(bgra, iw, ih, ix, 0, 2, 12, ruler_tick);
             let label = (origin_x + sx).max(0).to_string();
-            draw_badge(bgra, iw, ih, ix + 3, 1, &label, ruler_bg, white);
+            draw_badge_scaled(bgra, iw, ih, ix + 3, 1, &label, ruler_bg, ruler_tick, white, 1);
             sx += step;
         }
         let mut sy = step;
@@ -274,10 +393,14 @@ pub fn draw_som_overlay(
             let iy = map_coord(origin_y + sy, origin_y, screen_h, img_h);
             fill_rect(bgra, iw, ih, 0, iy, 12, 2, ruler_tick);
             let label = (origin_y + sy).max(0).to_string();
-            draw_badge(bgra, iw, ih, 2, iy + 3, &label, ruler_bg, white);
+            draw_badge_scaled(bgra, iw, ih, 2, iy + 3, &label, ruler_bg, ruler_tick, white, 1);
             sy += step;
         }
     }
+
+    // Use crisp 2x digits (10x14px per digit) on HD/FHD screenshots (>= 1000px wide),
+    // falling back to 1x on small synthetic buffers.
+    let badge_scale = if img_w >= 1000 { 2 } else { 1 };
 
     for (idx, b) in boxes.iter().enumerate() {
         if b.w <= 0 || b.h <= 0 {
@@ -295,13 +418,39 @@ pub fn draw_som_overlay(
         let color = PALETTE_BGRA[idx % PALETTE_BGRA.len()];
         stroke_rect(bgra, iw, ih, x0, y0, bw, bh, 2, color);
         let label = b.id.to_string();
-        draw_badge(bgra, iw, ih, x0, y0, &label, color, white);
+        let (_, pill_h) = badge_dimensions(&label, badge_scale);
+        // Place pill just above the top-left corner when there is headroom so it
+        // does not obscure the element's own text label (e.g. "To", "Add a subject", "Send").
+        let badge_y = if y0 >= pill_h + 2 { y0 - pill_h - 2 } else { y0 };
+        draw_badge_scaled(
+            bgra,
+            iw,
+            ih,
+            x0,
+            badge_y,
+            &label,
+            dark_pill,
+            color,
+            white,
+            badge_scale,
+        );
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn mk(id: u32, name: &str, role: &str, bounds: (i32, i32, i32, i32)) -> AccessibilityNode {
+        AccessibilityNode {
+            id,
+            name: name.into(),
+            role: role.into(),
+            is_password: false,
+            enabled: true,
+            bounds,
+        }
+    }
 
     #[test]
     fn som_overlay_modifies_buffer_and_handles_out_of_bounds_rects() {
@@ -322,40 +471,67 @@ mod tests {
     }
 
     #[test]
+    fn crisp_2x_badge_renders_on_1920x1080_with_1to1_physical_mapping() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut buf = vec![0u8; (w * h * 4) as usize];
+        // Element at physical (959, 307) on 125% DPI 1920x1080 display
+        let boxes = vec![SomBox { id: 162, x: 900, y: 290, w: 118, h: 34 }];
+        draw_som_overlay(&mut buf, w, h, w, h, 0, 0, &boxes, false);
+        // Box top-left border must hit exact physical pixel (900, 290)
+        let border_idx = (290 * w as usize + 900) * 4;
+        assert_eq!(buf[border_idx + 3], 255);
+        // 2x badge for 3 digits ("162"): width = (3*12 - 2) + 12 = 46, height = 14 + 8 = 22
+        let (bw, bh) = badge_dimensions("162", 2);
+        assert_eq!((bw, bh), (46, 22));
+        // Badge is placed above y=290 at y = 290 - 22 - 2 = 266, so pixel (905, 270) is drawn
+        let badge_idx = (270 * w as usize + 905) * 4;
+        assert_eq!(buf[badge_idx + 3], 255);
+    }
+
+    #[test]
+    fn ufo_prioritization_puts_main_content_inputs_and_buttons_ahead_of_browser_chrome() {
+        let mut nodes = Vec::new();
+        // Simulate 80 Edge browser tabs & toolbar buttons in top chrome (y < 120)
+        for i in 1..=80u32 {
+            nodes.push(mk(i, &format!("Edge Tab {i}"), "TabItem", ((i as i32) * 15, 20, 120, 32)));
+        }
+        // Main-content Outlook compose fields (y >= 120) appearing AFTER the 80 chrome nodes
+        nodes.push(mk(160, "To", "Edit", (650, 250, 500, 34)));
+        nodes.push(mk(161, "Add a subject", "Edit", (650, 310, 500, 34)));
+        nodes.push(mk(162, "", "Document", (650, 370, 700, 350)));
+        nodes.push(mk(163, "Send", "Button", (650, 190, 90, 36)));
+
+        let prioritized = select_prioritized_nodes(&nodes, 70);
+        assert_eq!(prioritized.len(), 70);
+        // First 3 MUST be the main-content Edit/Document compose fields!
+        assert_eq!(prioritized[0].id, 160);
+        assert_eq!(prioritized[1].id, 161);
+        assert_eq!(prioritized[2].id, 162);
+        // 4th MUST be the main-content Send button!
+        assert_eq!(prioritized[3].id, 163);
+
+        // And select_som_boxes must have strict 1:1 ID parity with select_prioritized_nodes
+        let boxes = select_som_boxes(&nodes, 70);
+        let box_ids: Vec<u32> = boxes.iter().map(|b| b.id).collect();
+        let node_ids: Vec<u32> = prioritized.iter().map(|n| n.id).collect();
+        assert_eq!(box_ids, node_ids);
+    }
+
+    #[test]
     fn select_som_boxes_filters_passwords_and_giant_wrappers() {
         let nodes = vec![
-            AccessibilityNode {
-                id: 1,
-                name: "Desktop".into(),
-                role: "Window".into(),
-                is_password: false,
-                enabled: true,
-                bounds: (0, 0, 1920, 1080),
-            },
+            mk(1, "Desktop", "Window", (0, 0, 1920, 1080)),
             AccessibilityNode {
                 id: 2,
                 name: "Password".into(),
                 role: "Edit".into(),
                 is_password: true,
                 enabled: true,
-                bounds: (100, 100, 200, 30),
+                bounds: (100, 200, 200, 30),
             },
-            AccessibilityNode {
-                id: 3,
-                name: "Send".into(),
-                role: "Button".into(),
-                is_password: false,
-                enabled: true,
-                bounds: (500, 200, 80, 32),
-            },
-            AccessibilityNode {
-                id: 4,
-                name: "Status".into(),
-                role: "Text".into(),
-                is_password: false,
-                enabled: true,
-                bounds: (10, 900, 100, 20),
-            },
+            mk(3, "Send", "Button", (500, 200, 80, 32)),
+            mk(4, "Status", "Text", (10, 900, 100, 20)),
         ];
         let boxes = select_som_boxes(&nodes, 10);
         assert_eq!(boxes.len(), 2);

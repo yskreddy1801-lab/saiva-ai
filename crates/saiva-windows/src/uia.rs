@@ -41,10 +41,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Bounds for the accessibility walk so heavy WebView2/Electron apps (Teams,
 /// Outlook, Edge) reach deep interactive controls (filter pills, tabs, chat
 /// items) without stalling observation.
-const MAX_UIA_DEPTH: usize = 24;
-const MAX_UIA_NODES: usize = 200;
-const MAX_UIA_VISITED: usize = 2500;
-const UIA_BUDGET: Duration = Duration::from_millis(450);
+const MAX_UIA_DEPTH: usize = 32;
+const MAX_UIA_NODES: usize = 350;
+const MAX_UIA_VISITED: usize = 5000;
+const UIA_BUDGET: Duration = Duration::from_millis(600);
 
 pub struct WindowsUia {
     cache: Vec<AccessibilityNode>,

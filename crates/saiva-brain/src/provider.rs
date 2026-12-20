@@ -36,6 +36,10 @@ pub async fn stream_brain_observed(
 ) -> Result<BrainStream, BrainError> {
     match binding.provider() {
         "fake" => Ok(fake_demo_stream(prompt)),
+        "openai-cua" => openai_cua_stream(binding, prompt, screenshot_hint, jpeg).await,
+        "openai" if use_cua_from_env() => {
+            openai_cua_stream(binding, prompt, screenshot_hint, jpeg).await
+        }
         "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
             openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
         }
@@ -328,6 +332,308 @@ pub fn planner_system_prompt() -> &'static str {
      Multilingual support: user requests may be in English, Telugu (తెలుగు), or mixed Tenglish (Telugu-English). Understand the user's intent regardless of language, use any provided long-term user memory alongside recent session history, and always output standard structured desktop commands (click, press, type, open, scroll, say, done)."
 }
 
+
+/// Set SAIVA_USE_CUA=1 (or true/yes/on) to route `openai:<model>` through
+/// OpenAI's native Responses API `computer` tool (`/v1/responses`).
+/// You can also select it directly via `SAIVA_BRAIN=openai-cua:gpt-5.4`.
+pub const ENV_USE_CUA: &str = "SAIVA_USE_CUA";
+
+pub fn use_cua_from_value(val: Option<&str>) -> bool {
+    val.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+pub fn use_cua_from_env() -> bool {
+    use_cua_from_value(std::env::var(ENV_USE_CUA).ok().as_deref())
+}
+
+/// Returns true when the brain spec targets OpenAI's native Computer Use API.
+pub fn is_cua_brain_spec(spec: &str) -> bool {
+    let provider = spec
+        .split(':')
+        .next()
+        .unwrap_or("")
+        .trim()
+        .to_ascii_lowercase();
+    provider == "openai-cua" || (provider == "openai" && use_cua_from_env())
+}
+
+fn cua_system_instructions() -> &'static str {
+    "You are SaiVa, a precise Windows 11 desktop automation agent operating through the computer tool. The screenshot is captured at full native physical desktop resolution (1:1 screen pixels). Ground-truth foreground app rule: the user prompt includes OS-reported Active foreground app and Active window title. Treat them as authoritative. NEVER confuse Grok Bot.exe with Microsoft Teams or Outlook, and never claim you are inside an app that does not match active_app. Email compose accuracy (Outlook / Gmail / Teams): always click directly inside the target text field BEFORE typing. Fill one field at a time in order: click the To input -> type the email address -> press Enter -> click the Subject input -> type the subject -> click the email body area below Subject -> type the body -> click Send only when asked to send. NEVER click inside the body to type a recipient address. Use the computer tool for all UI actions. When the user's request is completely finished, or when answering a question about what is on screen without needing any UI action, respond with a brief plain-text spoken answer (no markdown, no code) and do NOT call the computer tool."
+}
+
+/// Build the OpenAI Responses API (`/v1/responses`) request body for native
+/// Computer Use (`tools: [{ "type": "computer" }]`) with `detail: "original"`.
+pub fn build_openai_cua_body(
+    model: &str,
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+) -> serde_json::Value {
+    let text = if screenshot_hint.trim().is_empty() {
+        prompt.to_string()
+    } else {
+        format!("{prompt}\n{screenshot_hint}")
+    };
+    let mut content = vec![json!({
+        "type": "input_text",
+        "text": text
+    })];
+    if let Some(bytes) = jpeg.filter(|b| !b.is_empty()) {
+        use base64::Engine as _;
+        let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+        content.push(json!({
+            "type": "input_image",
+            "image_url": format!("data:image/jpeg;base64,{b64}"),
+            "detail": "original"
+        }));
+    }
+    let mut body = json!({
+        "model": model,
+        "tools": [{"type": "computer"}],
+        "instructions": cua_system_instructions(),
+        "input": [
+            {
+                "role": "user",
+                "content": content
+            }
+        ],
+        "max_output_tokens": 1024
+    });
+    if let Some(effort) = reasoning_effort_for_request() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("reasoning".into(), json!({ "effort": effort }));
+        }
+    }
+    body
+}
+
+fn escape_dsl_quoted(s: &str) -> String {
+    s.replace('\\', "\\\\")
+        .replace('"', "\\\"")
+        .replace(['\r', '\n'], " ")
+}
+
+fn normalize_cua_key(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "control_l" | "control_r" => "ctrl".into(),
+        "alt" | "alt_l" | "alt_r" | "option" => "alt".into(),
+        "shift" | "shift_l" | "shift_r" => "shift".into(),
+        "cmd" | "command" | "meta" | "super" | "super_l" | "win" | "windows" => "win".into(),
+        "return" | "enter" | "kp_enter" => "enter".into(),
+        "esc" | "escape" => "escape".into(),
+        "backspace" | "back" => "backspace".into(),
+        "del" | "delete" => "delete".into(),
+        "tab" => "tab".into(),
+        "space" | " " => "space".into(),
+        "arrowup" | "up" => "up".into(),
+        "arrowdown" | "down" => "down".into(),
+        "arrowleft" | "left" => "left".into(),
+        "arrowright" | "right" => "right".into(),
+        "pageup" | "page_up" | "prior" => "pageup".into(),
+        "pagedown" | "page_down" | "next" => "pagedown".into(),
+        "home" => "home".into(),
+        "end" => "end".into(),
+        other => other.to_string(),
+    }
+}
+
+fn cua_scroll_pixels_to_notches(px: i64) -> i32 {
+    if px == 0 {
+        return 0;
+    }
+    let mag = ((px.abs() + 99) / 100).clamp(1, 10) as i32;
+    if px > 0 { mag } else { -mag }
+}
+
+fn translate_cua_action(action: &serde_json::Value) -> Option<String> {
+    let kind = action.get("type")?.as_str()?.trim();
+    match kind {
+        "click" => {
+            let x = action.get("x")?.as_i64()? as i32;
+            let y = action.get("y")?.as_i64()? as i32;
+            let btn = action
+                .get("button")
+                .and_then(|v| v.as_str())
+                .unwrap_or("left")
+                .trim()
+                .to_ascii_lowercase();
+            match btn.as_str() {
+                "right" => Some(format!("right_click {x} {y}")),
+                "middle" | "wheel" => Some(format!("click {x} {y} middle")),
+                _ => Some(format!("click {x} {y}")),
+            }
+        }
+        "double_click" => {
+            let x = action.get("x")?.as_i64()? as i32;
+            let y = action.get("y")?.as_i64()? as i32;
+            Some(format!("double_click {x} {y}"))
+        }
+        "move" => {
+            let x = action.get("x")?.as_i64()? as i32;
+            let y = action.get("y")?.as_i64()? as i32;
+            Some(format!("move {x} {y}"))
+        }
+        "scroll" => {
+            let x = action.get("x").and_then(|v| v.as_i64()).unwrap_or(960) as i32;
+            let y = action.get("y").and_then(|v| v.as_i64()).unwrap_or(540) as i32;
+            let sx = action.get("scroll_x").and_then(|v| v.as_i64()).unwrap_or(0);
+            let sy = action.get("scroll_y").and_then(|v| v.as_i64()).unwrap_or(0);
+            let dx = cua_scroll_pixels_to_notches(sx);
+            // OpenAI CUA uses positive scroll_y = scroll down; SaiVa uses negative dy = scroll down.
+            let dy = -cua_scroll_pixels_to_notches(sy);
+            Some(format!("scroll {x} {y} {dx} {dy}"))
+        }
+        "type" => {
+            let text = action.get("text")?.as_str()?;
+            Some(format!("type \"{}\"", escape_dsl_quoted(text)))
+        }
+        "keypress" => {
+            let keys: Vec<String> = action
+                .get("keys")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|k| k.as_str())
+                        .map(normalize_cua_key)
+                        .filter(|k| !k.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
+            if keys.is_empty() {
+                None
+            } else {
+                Some(format!("press {}", keys.join("+")))
+            }
+        }
+        "drag" => {
+            let path = action.get("path")?.as_array()?;
+            let first = path.first()?;
+            let last = path.last()?;
+            let x1 = first.get("x")?.as_i64()? as i32;
+            let y1 = first.get("y")?.as_i64()? as i32;
+            let x2 = last.get("x")?.as_i64()? as i32;
+            let y2 = last.get("y")?.as_i64()? as i32;
+            Some(format!("drag {x1} {y1} {x2} {y2}"))
+        }
+        "wait" => {
+            let ms = action
+                .get("ms")
+                .and_then(|v| v.as_u64())
+                .unwrap_or(500)
+                .clamp(50, 5000);
+            Some(format!("wait {ms}"))
+        }
+        "screenshot" => Some("wait 150".into()),
+        _ => None,
+    }
+}
+
+/// Translate an OpenAI Responses API JSON payload (`/v1/responses`) containing
+/// `computer_call` and/or `message` items into SaiVa DSL lines so every action
+/// passes through SaiVa's policy engine, voice auth, audit log, calm guard,
+/// smooth gestures, and visual HUD.
+pub fn translate_cua_response_to_dsl(resp: &serde_json::Value) -> Vec<String> {
+    let mut lines: Vec<String> = Vec::new();
+    let mut messages: Vec<String> = Vec::new();
+    let mut had_actions = false;
+
+    if let Some(outputs) = resp.get("output").and_then(|v| v.as_array()) {
+        for item in outputs {
+            let kind = item.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            match kind {
+                "computer_call" => {
+                    if let Some(actions) = item.get("actions").and_then(|v| v.as_array()) {
+                        for act in actions {
+                            if let Some(line) = translate_cua_action(act) {
+                                lines.push(format!("{line}\n"));
+                                had_actions = true;
+                            }
+                        }
+                    } else if let Some(act) = item.get("action") {
+                        if let Some(line) = translate_cua_action(act) {
+                            lines.push(format!("{line}\n"));
+                            had_actions = true;
+                        }
+                    }
+                }
+                "message" => {
+                    if let Some(parts) = item.get("content").and_then(|v| v.as_array()) {
+                        for part in parts {
+                            if let Some(text) = part.get("text").and_then(|v| v.as_str()) {
+                                let trimmed = text.trim();
+                                if !trimmed.is_empty() {
+                                    messages.push(trimmed.to_string());
+                                }
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    if !messages.is_empty() {
+        let joined = messages.join(" ");
+        lines.push(format!("say \"{}\"\n", escape_dsl_quoted(&joined)));
+    }
+    if !had_actions {
+        lines.push("done \"completed\"\n".into());
+    }
+    lines
+}
+
+async fn openai_cua_stream(
+    binding: &RoleBinding,
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<Vec<u8>>,
+) -> Result<BrainStream, BrainError> {
+    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+    if api_key.trim().is_empty() {
+        return Err(BrainError::Provider(
+            "OPENAI_API_KEY is not set; set it in your environment or run Launch-SaiVa.ps1".into(),
+        ));
+    }
+    let model = if binding.model().is_empty() {
+        "gpt-5.4"
+    } else {
+        binding.model()
+    };
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(90))
+        .build()
+        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let body = build_openai_cua_body(model, prompt, screenshot_hint, jpeg.as_deref());
+    let resp = client
+        .post("https://api.openai.com/v1/responses")
+        .bearer_auth(api_key.trim())
+        .json(&body)
+        .send()
+        .await
+        .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = extract_error_message(&body_text);
+        return Err(BrainError::Provider(format!(
+            "openai-cua API error (HTTP {status}): {detail}"
+        )));
+    }
+    let parsed: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
+        BrainError::Provider(format!("openai-cua invalid JSON response: {e}"))
+    })?;
+    let lines = translate_cua_response_to_dsl(&parsed);
+    Ok(Box::pin(stream::iter(lines.into_iter().map(Ok))))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -477,4 +783,82 @@ mod tests {
         assert!(p.contains("200px pixel ruler"));
         assert!(p.contains("NEVER click inside the email body area to type a recipient email address"));
     }
+
+    #[test]
+    fn openai_cua_request_uses_computer_tool_and_original_detail() {
+        let body = build_openai_cua_body(
+            "gpt-5.4",
+            "Current user request: compose email",
+            "Screen size: 1920x1080 pixels.",
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        );
+        assert_eq!(body["model"], "gpt-5.4");
+        assert_eq!(body["tools"][0]["type"], "computer");
+        assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
+        assert_eq!(body["input"][0]["content"][1]["detail"], "original");
+        assert!(body["instructions"].as_str().unwrap().contains("Grok Bot.exe"));
+        assert!(is_cua_brain_spec("openai-cua:gpt-5.4"));
+        assert!(use_cua_from_value(Some("1")));
+        assert!(!use_cua_from_value(Some("0")));
+        assert!(!use_cua_from_value(None));
+    }
+
+    #[test]
+    fn translates_openai_cua_computer_call_actions_to_saiva_dsl() {
+        let resp = serde_json::json!({
+            "output": [
+                {
+                    "type": "computer_call",
+                    "call_id": "call_1",
+                    "actions": [
+                        {"type": "click", "x": 959, "y": 307, "button": "left"},
+                        {"type": "type", "text": "vani.k@snapwork.com"},
+                        {"type": "keypress", "keys": ["Return"]},
+                        {"type": "double_click", "x": 400, "y": 200},
+                        {"type": "click", "x": 500, "y": 300, "button": "right"},
+                        {"type": "scroll", "x": 600, "y": 400, "scroll_x": 0, "scroll_y": 300},
+                        {"type": "keypress", "keys": ["CTRL", "A"]},
+                        {"type": "drag", "path": [{"x": 10, "y": 20}, {"x": 110, "y": 120}]},
+                        {"type": "wait"},
+                        {"type": "screenshot"}
+                    ]
+                }
+            ]
+        });
+        let lines = translate_cua_response_to_dsl(&resp);
+        assert_eq!(lines[0], "click 959 307\n");
+        assert_eq!(lines[1], "type \"vani.k@snapwork.com\"\n");
+        assert_eq!(lines[2], "press enter\n");
+        assert_eq!(lines[3], "double_click 400 200\n");
+        assert_eq!(lines[4], "right_click 500 300\n");
+        assert_eq!(lines[5], "scroll 600 400 0 -3\n");
+        assert_eq!(lines[6], "press ctrl+a\n");
+        assert_eq!(lines[7], "drag 10 20 110 120\n");
+        assert_eq!(lines[8], "wait 500\n");
+        assert_eq!(lines[9], "wait 150\n");
+        assert!(!lines.iter().any(|l| l.starts_with("done ")));
+
+        // Every generated line must parse cleanly through saiva-protocol!
+        for line in &lines {
+            let parsed = saiva_protocol::parse_line(line);
+            assert!(
+                matches!(parsed, saiva_protocol::ParseOutcome::Command(_)),
+                "CUA line failed to parse: {line} -> {parsed:?}"
+            );
+        }
+
+        // Message-only response emits say + done
+        let done_resp = serde_json::json!({
+            "output": [
+                {
+                    "type": "message",
+                    "content": [{"type": "output_text", "text": "Sent the email to Vani."}]
+                }
+            ]
+        });
+        let done_lines = translate_cua_response_to_dsl(&done_resp);
+        assert_eq!(done_lines[0], "say \"Sent the email to Vani.\"\n");
+        assert!(done_lines[1].starts_with("done "));
+    }
+
 }

@@ -56,7 +56,7 @@ pub use policy::{
     PolicyStatusSummary, ENV_APP_POLICY, ENV_APP_POLICY_FILE,
 };
 pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
-pub use som::{draw_som_overlay, select_som_boxes, som_enabled, som_enabled_from_value, SomBox, ENV_SOM_OVERLAY};
+pub use som::{badge_dimensions, draw_som_overlay, is_interactive_som_role, is_text_input_role, select_prioritized_nodes, select_som_boxes, som_boxes_from_nodes, som_enabled, som_enabled_from_value, som_explicitly_enabled, SomBox, ENV_SOM_OVERLAY, MAIN_CONTENT_Y_THRESHOLD};
 pub use speaker::{ActiveSpeaker, SpeakerRole};
 pub use session::{Session, SessionState, SessionStatus, TurnMemory, MAX_SESSION_MEMORY_TURNS, ONBOARDING_PROMPT};
 pub use takeover::{TakeoverAction, TakeoverEvent, TakeoverMonitor, ESC_DOUBLE_WINDOW_MS};

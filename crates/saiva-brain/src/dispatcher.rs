@@ -447,7 +447,7 @@ where
                 jpeg: None,
             }
         } else {
-            observe_screen(backends, step_eval.decision.is_sensitive())
+            observe_screen(backends, step_eval.decision.is_sensitive(), crate::provider::is_cua_brain_spec(brain_spec) && !saiva_core::som_explicitly_enabled())
         };
         let current_fp = observation_fingerprint(
             &observation,
@@ -614,13 +614,55 @@ struct Observation {
     jpeg: Option<Vec<u8>>,
 }
 
-fn observe_screen(backends: &mut DesktopBackends, sensitive: bool) -> Observation {
+/// Set SAIVA_DEBUG_FRAMES=1 (or true/yes/on) to dump the exact JPEG and UIA
+/// label list sent to the VLM into `<runtime_dir>/debug/` on non-sensitive
+/// windows. Disabled by default.
+pub const ENV_DEBUG_FRAMES: &str = "SAIVA_DEBUG_FRAMES";
+
+/// Maximum prioritized UIA elements included in both the Set-of-Mark overlay
+/// and the planner prompt (strict 1:1 parity).
+pub const MAX_PRIORITIZED_ELEMENTS: usize = 100;
+
+pub fn debug_frames_enabled_from_value(val: Option<&str>) -> bool {
+    val.map(|v| {
+        matches!(
+            v.trim().to_ascii_lowercase().as_str(),
+            "1" | "true" | "yes" | "on"
+        )
+    })
+    .unwrap_or(false)
+}
+
+fn debug_frames_enabled() -> bool {
+    debug_frames_enabled_from_value(std::env::var(ENV_DEBUG_FRAMES).ok().as_deref())
+}
+
+fn dump_debug_frame(jpeg: &[u8], uia_hint: &str) {
+    let base = std::env::var("SAIVA_RUNTIME_DIR")
+        .ok()
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saiva-debug"));
+    let dir = base.join("debug");
+    if std::fs::create_dir_all(&dir).is_ok() {
+        let _ = std::fs::write(dir.join("last_vlm_frame.jpg"), jpeg);
+        let _ = std::fs::write(dir.join("last_uia.txt"), uia_hint.as_bytes());
+    }
+}
+
+fn observe_screen(
+    backends: &mut DesktopBackends,
+    sensitive: bool,
+    prefer_clean_for_cua: bool,
+) -> Observation {
     let nodes = backends.accessibility.refresh().unwrap_or_default();
-    let mut hint = format_labels(&nodes);
+    let prioritized = saiva_core::select_prioritized_nodes(&nodes, MAX_PRIORITIZED_ELEMENTS);
+    let mut hint = format_selected_labels(&prioritized);
     let mut jpeg = None;
-    let use_som = !sensitive && saiva_core::som_enabled();
+    let use_som = !sensitive && !prefer_clean_for_cua && saiva_core::som_enabled();
     let som_boxes = if use_som {
-        saiva_core::select_som_boxes(&nodes, 70)
+        saiva_core::som_boxes_from_nodes(&prioritized)
     } else {
         Vec::new()
     };
@@ -632,12 +674,12 @@ fn observe_screen(backends: &mut DesktopBackends, sensitive: bool) -> Observatio
     if let Ok(frame) = frame_res {
         let dims = if use_som && !frame.private_mode {
             format!(
-                "Screen size: {}x{} pixels. Screenshot has numbered Set-of-Mark boxes [N] matching #N below plus 200px ruler ticks on top/left edges; prefer click #N when a numbered box matches your target.",
+                "Screen size: {}x{} pixels. Screenshot has numbered Set-of-Mark boxes [N] matching #N below (1:1 parity) plus 200px ruler ticks on top/left edges; prefer click #N when a numbered box matches your target.",
                 frame.width, frame.height
             )
         } else {
             format!(
-                "Screen size: {}x{} pixels. Coordinates below and in click/move commands are screen pixels.",
+                "Screen size: {}x{} pixels. Coordinates below and in click/move commands are native physical screen pixels.",
                 frame.width, frame.height
             )
         };
@@ -647,12 +689,53 @@ fn observe_screen(backends: &mut DesktopBackends, sensitive: bool) -> Observatio
             format!("{dims}\n{hint}")
         };
         if !frame.private_mode && !frame.jpeg.is_empty() {
+            if !sensitive && debug_frames_enabled() {
+                dump_debug_frame(&frame.jpeg, &hint);
+            }
             jpeg = Some(frame.jpeg);
         }
     }
     Observation { hint, jpeg }
 }
 
+/// Format an already-prioritized node list (1:1 parity with Set-of-Mark boxes).
+/// Unnamed text inputs (`Edit` / `ComboBox` / `Document`) are formatted as
+/// `#id (Role) @ (cx,cy)` so compose fields without accessible names remain targetable.
+pub fn format_selected_labels(nodes: &[saiva_core::AccessibilityNode]) -> String {
+    let mut lines: Vec<String> = Vec::with_capacity(nodes.len());
+    for node in nodes {
+        let (bx, by, bw, bh) = node.bounds;
+        if bw <= 0 || bh <= 0 {
+            continue;
+        }
+        let (cx, cy) = (bx + bw / 2, by + bh / 2);
+        let role = node.role.trim();
+        let raw_name = node.name.trim();
+        let entry = if raw_name.is_empty() {
+            if role.is_empty() {
+                format!("#{} @ ({cx},{cy})", node.id)
+            } else {
+                format!("#{} ({}) @ ({cx},{cy})", node.id, role)
+            }
+        } else {
+            let name = clip(raw_name, 80);
+            if role.is_empty() {
+                format!("#{} {} @ ({cx},{cy})", node.id, name)
+            } else {
+                format!("#{} {} ({}) @ ({cx},{cy})", node.id, name, role)
+            }
+        };
+        lines.push(entry);
+    }
+    if lines.is_empty() {
+        String::new()
+    } else {
+        format!(
+            "Visible accessibility elements on screen (#id name (role) @ (x,y) center):\n{}",
+            lines.join("\n")
+        )
+    }
+}
 
 fn observation_fingerprint(obs: &Observation, app: Option<&str>, title: Option<&str>) -> u64 {
     let mut h: u64 = 0xcbf29ce484222325;
@@ -684,26 +767,8 @@ fn observation_fingerprint(obs: &Observation, app: Option<&str>, title: Option<&
     h
 }
 
-fn is_interactive_role(role: &str) -> bool {
-    matches!(
-        role.trim(),
-        "Button"
-            | "Edit"
-            | "TabItem"
-            | "ListItem"
-            | "MenuItem"
-            | "Hyperlink"
-            | "CheckBox"
-            | "RadioButton"
-            | "ComboBox"
-            | "TreeItem"
-            | "SplitButton"
-            | "DataItem"
-            | "Document"
-    )
-}
-
-pub fn format_labels(nodes: &[saiva_core::AccessibilityNode]) -> String {
+#[cfg(test)]
+fn format_labels(nodes: &[saiva_core::AccessibilityNode]) -> String {
     let mut interactive: Vec<String> = Vec::new();
     let mut passive: Vec<String> = Vec::new();
     for node in nodes {
@@ -726,7 +791,7 @@ pub fn format_labels(nodes: &[saiva_core::AccessibilityNode]) -> String {
         } else {
             format!("#{} {} ({}) @ ({cx},{cy})", node.id, name, role)
         };
-        let bucket = if is_interactive_role(role) {
+        let bucket = if saiva_core::is_interactive_som_role(role) {
             &mut interactive
         } else {
             &mut passive
@@ -1276,4 +1341,74 @@ mod tests {
         .unwrap();
         assert_eq!(calls, 1, "should not loop 6x when planner emitted done alongside a rejected line");
     }
+
+    #[test]
+    fn som_boxes_and_prompt_labels_have_strict_1to1_parity_with_unnamed_compose_fields() {
+        let mut nodes = Vec::new();
+        for i in 1..=85u32 {
+            nodes.push(saiva_core::AccessibilityNode {
+                id: i,
+                name: format!("Browser Tab {i}"),
+                role: "TabItem".into(),
+                is_password: false,
+                enabled: true,
+                bounds: ((i as i32) * 14, 18, 120, 32),
+            });
+        }
+        nodes.push(saiva_core::AccessibilityNode {
+            id: 160,
+            name: "To".into(),
+            role: "Edit".into(),
+            is_password: false,
+            enabled: true,
+            bounds: (650, 250, 500, 34),
+        });
+        nodes.push(saiva_core::AccessibilityNode {
+            id: 161,
+            name: "Add a subject".into(),
+            role: "Edit".into(),
+            is_password: false,
+            enabled: true,
+            bounds: (650, 310, 500, 34),
+        });
+        nodes.push(saiva_core::AccessibilityNode {
+            id: 162,
+            name: "".into(),
+            role: "Document".into(),
+            is_password: false,
+            enabled: true,
+            bounds: (650, 370, 700, 350),
+        });
+        nodes.push(saiva_core::AccessibilityNode {
+            id: 163,
+            name: "Send".into(),
+            role: "Button".into(),
+            is_password: false,
+            enabled: true,
+            bounds: (650, 190, 90, 36),
+        });
+
+        let prioritized = saiva_core::select_prioritized_nodes(&nodes, MAX_PRIORITIZED_ELEMENTS);
+        let boxes = saiva_core::som_boxes_from_nodes(&prioritized);
+        let hint = format_selected_labels(&prioritized);
+
+        assert_eq!(boxes.len(), prioritized.len());
+        for b in &boxes {
+            let needle = format!("#{} ", b.id);
+            assert!(
+                hint.contains(&needle),
+                "SoM box [{}] must exist in prompt labels: {hint}",
+                b.id
+            );
+        }
+        assert!(hint.contains("#160 To (Edit)"));
+        assert!(hint.contains("#161 Add a subject (Edit)"));
+        assert!(hint.contains("#162 (Document) @ (1000,545)"));
+        assert!(hint.contains("#163 Send (Button)"));
+        assert!(debug_frames_enabled_from_value(Some("1")));
+        assert!(debug_frames_enabled_from_value(Some("true")));
+        assert!(!debug_frames_enabled_from_value(Some("0")));
+        assert!(!debug_frames_enabled_from_value(None));
+    }
+
 }
