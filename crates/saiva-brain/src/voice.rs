@@ -1,8 +1,11 @@
-use saiva_core::{DesktopBackends, Session, VoiceGate, VoiceGateEvent, VoicePolicy};
+use std::time::Instant;
+
+use saiva_core::{ActiveSpeaker, DesktopBackends, Session, VoiceGate, VoiceGateEvent, VoicePolicy};
 
 use crate::config::VoiceConfig;
 use crate::error::BrainError;
 use crate::stt::{stt_from_config, FixtureAsr, SttBackend};
+use crate::voice_auth::{VerifiedVia, VoiceAuthDecision, VoiceAuthMiddleware, VoiceAuthStatus};
 
 /// Result of pushing PCM through VoiceGate. Utterance PCM is transcribed by
 /// the caller so loopback / optional cloud STT can stay async.
@@ -13,13 +16,28 @@ pub struct VoicePush {
     pub speculative: Option<String>,
 }
 
+/// Result of authorizing an utterance through VoiceAuthMiddleware (when enabled)
+/// before invoking STT.
+#[derive(Debug, Clone)]
+pub enum AuthorizedTranscript {
+    Authorized {
+        text: String,
+        speaker: Option<ActiveSpeaker>,
+        similarity: Option<f32>,
+        via: Option<VerifiedVia>,
+    },
+    Rejected(VoiceAuthDecision),
+}
+
 /// Voice-first turn helper: VoiceGate events drive Listening / barge-in,
-/// speculative STT, retraction, and interruption-aware TTS.
+/// optional local Voice Authorization, speculative STT, retraction, and
+/// interruption-aware TTS.
 pub struct VoicePipeline {
     pub gate: VoiceGate,
     pub policy: VoicePolicy,
     pub stt: SttBackend,
     pub speculative: Option<String>,
+    pub voice_auth: Option<VoiceAuthMiddleware>,
 }
 
 impl VoicePipeline {
@@ -31,6 +49,7 @@ impl VoicePipeline {
                 transcript: String::new(),
             })),
             speculative: None,
+            voice_auth: None,
         }
     }
 
@@ -43,7 +62,19 @@ impl VoicePipeline {
             policy: VoicePolicy::new(voice.wake_word, voice.local_only),
             stt: stt_from_config(voice, model_dir)?,
             speculative: None,
+            voice_auth: None,
         })
+    }
+
+    pub fn set_voice_auth(&mut self, auth: Option<VoiceAuthMiddleware>) {
+        self.voice_auth = auth;
+    }
+
+    pub fn voice_auth_status(&self, fallback_enrolled: usize) -> VoiceAuthStatus {
+        match &self.voice_auth {
+            Some(auth) => auth.status(),
+            None => VoiceAuthStatus::disabled(fallback_enrolled),
+        }
     }
 
     pub fn push_pcm(
@@ -63,6 +94,11 @@ impl VoicePipeline {
                     backends.speech.interrupt()?;
                 }
                 VoiceGateEvent::Speculative { pcm } => {
+                    // When voice authorization is enabled, never send unverified
+                    // speculative speech to STT.
+                    if self.voice_auth.is_some() {
+                        continue;
+                    }
                     self.stt.ensure_allowed(self.policy)?;
                     match &mut self.stt {
                         SttBackend::Local(asr) => {
@@ -98,6 +134,52 @@ impl VoicePipeline {
 
     pub async fn transcribe_utterance(&mut self, pcm: &[i16]) -> Result<String, BrainError> {
         self.stt.transcribe_pcm(pcm, self.policy).await
+    }
+
+    /// Gate `pcm` through `VoiceAuthMiddleware` (if enabled) BEFORE calling STT.
+    /// Rejected audio never reaches `self.stt`.
+    pub async fn transcribe_authorized_utterance(
+        &mut self,
+        pcm: &[i16],
+    ) -> Result<AuthorizedTranscript, BrainError> {
+        self.transcribe_authorized_utterance_at(pcm, Instant::now())
+            .await
+    }
+
+    pub async fn transcribe_authorized_utterance_at(
+        &mut self,
+        pcm: &[i16],
+        now: Instant,
+    ) -> Result<AuthorizedTranscript, BrainError> {
+        if let Some(auth) = self.voice_auth.as_mut() {
+            match auth.verify(pcm, now) {
+                VoiceAuthDecision::Accepted {
+                    speaker,
+                    similarity,
+                    via,
+                    ..
+                } => {
+                    let text = self.stt.transcribe_pcm(pcm, self.policy).await?;
+                    Ok(AuthorizedTranscript::Authorized {
+                        text,
+                        speaker: Some(speaker),
+                        similarity: Some(similarity),
+                        via: Some(via),
+                    })
+                }
+                rejected @ VoiceAuthDecision::Rejected { .. } => {
+                    Ok(AuthorizedTranscript::Rejected(rejected))
+                }
+            }
+        } else {
+            let text = self.stt.transcribe_pcm(pcm, self.policy).await?;
+            Ok(AuthorizedTranscript::Authorized {
+                text,
+                speaker: None,
+                similarity: None,
+                via: None,
+            })
+        }
     }
 }
 

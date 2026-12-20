@@ -1,6 +1,7 @@
 use saiva_protocol::{Command, Origin};
 
 use crate::mode::ExecutionMode;
+use crate::speaker::{ActiveSpeaker, SpeakerRole};
 use crate::traits::AccessibilityNode;
 
 pub const CALM_GUARD_MS: u64 = 300;
@@ -61,6 +62,59 @@ impl SafetyGate {
         }
         let _ = origin;
         SafetyDecision::Allow
+    }
+
+    /// Evaluate a command taking an optional verified speaker's role into account.
+    ///
+    /// - `None` or `SpeakerRole::Owner`: standard safety rules (zero behavior change).
+    /// - `SpeakerRole::ReadOnly`: observe/query only; any desktop input command is denied.
+    /// - `SpeakerRole::Guest`: observe/query and safe non-destructive actions allowed;
+    ///   risky/sensitive actions and launching applications require Owner.
+    pub fn evaluate_with_speaker(
+        &self,
+        cmd: &Command,
+        mode: ExecutionMode,
+        origin: Origin,
+        focused: Option<&AccessibilityNode>,
+        speaker: Option<&ActiveSpeaker>,
+    ) -> SafetyDecision {
+        let base = self.evaluate(cmd, mode, origin, focused);
+        if matches!(base, SafetyDecision::Deny { .. }) {
+            return base;
+        }
+        let Some(speaker) = speaker else {
+            return base;
+        };
+        match speaker.role {
+            SpeakerRole::Owner => base,
+            SpeakerRole::ReadOnly => {
+                if cmd.acts_on_desktop() {
+                    SafetyDecision::Deny {
+                        reason: format!(
+                            "speaker '{}' (read_only) is not permitted to perform desktop input",
+                            speaker.name
+                        ),
+                    }
+                } else {
+                    base
+                }
+            }
+            SpeakerRole::Guest => {
+                if !cmd.acts_on_desktop() {
+                    return base;
+                }
+                if is_risky(cmd, focused) || matches!(cmd, Command::Open { .. }) {
+                    SafetyDecision::Deny {
+                        reason: format!(
+                            "speaker '{}' (guest) requires Owner role for sensitive actions",
+                            speaker.name
+                        ),
+                    }
+                } else {
+                    base
+                }
+            }
+        }
     }
 
     pub fn approve(&mut self, origin: Origin) -> Result<(), String> {

@@ -6,6 +6,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::mode::ExecutionMode;
 use crate::safety::SafetyGate;
+use crate::speaker::ActiveSpeaker;
 use crate::takeover::TakeoverMonitor;
 
 /// Maximum number of recent turns retained in rolling short-term session memory.
@@ -58,6 +59,8 @@ pub struct SessionStatus {
     pub last_transcript: Option<String>,
     pub pill: String,
     pub voice_active: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_speaker: Option<ActiveSpeaker>,
 }
 
 pub const ONBOARDING_PROMPT: &str =
@@ -83,6 +86,8 @@ pub struct Session {
     pub yield_resume_at: Option<Instant>,
     /// Opt-in Skydive visual controls & smooth gesture flags (default all OFF).
     pub gesture_config: crate::GestureConfig,
+    /// Verified speaker identity for the active voice turn (when voice auth is enabled).
+    pub active_speaker: Option<ActiveSpeaker>,
 }
 
 impl Session {
@@ -103,6 +108,7 @@ impl Session {
             voice_active: false,
             yield_resume_at: None,
             gesture_config: crate::GestureConfig::default(),
+            active_speaker: None,
         }
     }
 
@@ -183,6 +189,7 @@ impl Session {
             last_transcript: self.last_transcript.clone(),
             pill: self.hud_pill().label().to_string(),
             voice_active: self.voice_active,
+            active_speaker: self.active_speaker.clone(),
         }
     }
 

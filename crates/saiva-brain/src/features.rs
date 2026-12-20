@@ -220,6 +220,57 @@ fn mel_to_hz(mel: f32, slaney: bool) -> f32 {
     }
 }
 
+
+/// 80-bin log-mel filterbank in `[frames, 80]` row-major layout for speaker
+/// embedding ONNX models (WeSpeaker, 3D-Speaker, CampPlus) with per-utterance
+/// cepstral mean normalization (CMN).
+pub fn fbank_80(pcm16: &[i16]) -> (Vec<f32>, usize) {
+    let (mut out, frames) = fbank_80_raw(pcm16);
+    if frames == 0 {
+        return (out, 0);
+    }
+    const N_MELS: usize = 80;
+    for mel in 0..N_MELS {
+        let mut sum = 0.0f32;
+        for t in 0..frames {
+            sum += out[t * N_MELS + mel];
+        }
+        let mean = sum / frames as f32;
+        for t in 0..frames {
+            out[t * N_MELS + mel] -= mean;
+        }
+    }
+    (out, frames)
+}
+
+/// Raw (un-normalized) 80-bin log-mel filterbank in `[frames, 80]` layout.
+pub fn fbank_80_raw(pcm16: &[i16]) -> (Vec<f32>, usize) {
+    const N_MELS: usize = 80;
+    if pcm16.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let audio: Vec<f32> = pcm16.iter().map(|s| *s as f32 / 32768.0).collect();
+    let spec = log_mel(
+        &audio,
+        MelConfig {
+            n_fft: 512,
+            hop: 160,
+            win: 400,
+            n_mels: N_MELS,
+            preemphasis: Some(0.97),
+            slaney: false,
+        },
+    );
+    let frames = spec.first().map(|r| r.len()).unwrap_or(0);
+    let mut out = vec![0.0f32; frames * N_MELS];
+    for (mel, row) in spec.iter().take(N_MELS).enumerate() {
+        for (t, &v) in row.iter().take(frames).enumerate() {
+            out[t * N_MELS + mel] = v;
+        }
+    }
+    (out, frames)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
