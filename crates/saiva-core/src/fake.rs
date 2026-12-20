@@ -206,6 +206,28 @@ impl InputDriver for FakeInput {
         self.pointer
     }
 
+    fn mouse_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<(), CoreError> {
+        self.pointer = (x, y);
+        self.push(format!("mouse_down {x} {y} {button:?}"));
+        Ok(())
+    }
+
+    fn mouse_up(
+        &mut self,
+        x: i32,
+        y: i32,
+        button: MouseButton,
+    ) -> Result<(), CoreError> {
+        self.pointer = (x, y);
+        self.push(format!("mouse_up {x} {y} {button:?}"));
+        Ok(())
+    }
+
     fn open_target(&mut self, target: &str) -> Result<(), CoreError> {
         self.push(format!("open {target}"));
         Ok(())
@@ -220,11 +242,16 @@ impl InputDriver for FakeInput {
 #[derive(Debug, Default)]
 pub struct FakeTakeover {
     pub queue: Vec<TakeoverEvent>,
+    pub hotkey_triggered: bool,
 }
 
 impl TakeoverHooks for FakeTakeover {
     fn poll(&mut self) -> Vec<TakeoverEvent> {
         std::mem::take(&mut self.queue)
+    }
+
+    fn poll_hotkey(&mut self) -> bool {
+        std::mem::take(&mut self.hotkey_triggered)
     }
 }
 
@@ -241,6 +268,8 @@ pub struct FakeHudInner {
     pub drawings: Vec<GuideShape>,
     pub pill: String,
     pub cue: Option<(i32, i32, String)>,
+    pub fx: Vec<crate::ActionFx>,
+    pub stop_requested: bool,
 }
 
 impl FakeHud {
@@ -294,6 +323,15 @@ impl OverlayHud for FakeHud {
     fn clear_guide(&mut self) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.clear();
         Ok(())
+    }
+
+    fn show_action_fx(&mut self, fx: &crate::ActionFx) -> Result<(), CoreError> {
+        self.inner.lock().unwrap().fx.push(fx.clone());
+        Ok(())
+    }
+
+    fn poll_stop(&mut self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().stop_requested)
     }
 
     fn exclude_from_capture(&self) -> bool {

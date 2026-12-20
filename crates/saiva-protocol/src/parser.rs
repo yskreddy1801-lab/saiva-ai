@@ -111,6 +111,10 @@ fn looks_like_command(s: &str) -> bool {
         "click"
             | "double"
             | "move"
+            | "hover"
+            | "right_click"
+            | "rightclick"
+            | "swipe"
             | "type"
             | "press"
             | "hold"
@@ -155,6 +159,23 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
                 y: parse_i32(&args[1])?,
             }
         }
+        "hover" => {
+            expect_len(args, 2, "hover X Y")?;
+            Command::Hover {
+                x: parse_i32(&args[0])?,
+                y: parse_i32(&args[1])?,
+            }
+        }
+        "right_click" | "rightclick" => {
+            expect_len(args, 2, "right_click X Y")?;
+            Command::Click {
+                x: parse_i32(&args[0])?,
+                y: parse_i32(&args[1])?,
+                button: MouseButton::Right,
+                count: 1,
+            }
+        }
+        "swipe" => parse_swipe(args)?,
         "type" => parse_type(args)?,
         "press" => parse_press(args)?,
         "hold" => {
@@ -344,6 +365,29 @@ fn parse_scroll(args: &[String]) -> Result<Command, ProtocolError> {
         });
     }
     Err(ProtocolError::Malformed("scroll arguments".into()))
+}
+
+fn parse_swipe(args: &[String]) -> Result<Command, ProtocolError> {
+    if args.is_empty() || args.len() > 2 {
+        return Err(ProtocolError::Malformed(
+            "swipe up|down|left|right [N]".into(),
+        ));
+    }
+    let dir = parse_dir(&args[0]).ok_or_else(|| {
+        ProtocolError::Malformed(format!("unknown swipe direction `{}`", args[0]))
+    })?;
+    let amount = if args.len() == 2 {
+        let n = parse_i32(&args[1])?;
+        if !(1..=30).contains(&n) {
+            return Err(ProtocolError::Malformed(
+                "swipe amount must be 1..=30".into(),
+            ));
+        }
+        n
+    } else {
+        5
+    };
+    Ok(Command::Swipe { dir, amount })
 }
 
 fn parse_dir(s: &str) -> Option<ScrollDir> {
@@ -616,5 +660,49 @@ mod tests {
                 keys: vec!["alt".into(), "s".into()]
             }
         );
+    }
+}
+
+#[cfg(test)]
+mod gesture_parser_tests {
+    use super::*;
+
+    #[test]
+    fn parses_hover_right_click_and_swipe() {
+        assert_eq!(
+            parse_line("hover 400 300"),
+            ParseOutcome::Command(Command::Hover { x: 400, y: 300 })
+        );
+        assert_eq!(
+            parse_line("right_click 520 180"),
+            ParseOutcome::Command(Command::Click {
+                x: 520,
+                y: 180,
+                button: MouseButton::Right,
+                count: 1,
+            })
+        );
+        assert_eq!(
+            parse_line("swipe down"),
+            ParseOutcome::Command(Command::Swipe {
+                dir: ScrollDir::Down,
+                amount: 5,
+            })
+        );
+        assert_eq!(
+            parse_line("swipe left 8"),
+            ParseOutcome::Command(Command::Swipe {
+                dir: ScrollDir::Left,
+                amount: 8,
+            })
+        );
+        assert!(matches!(
+            parse_line("swipe diagonal 3"),
+            ParseOutcome::Rejected { .. }
+        ));
+        assert!(matches!(
+            parse_line("hover 10"),
+            ParseOutcome::Rejected { .. }
+        ));
     }
 }

@@ -50,6 +50,10 @@ pub enum Command {
         x: i32,
         y: i32,
     },
+    Hover {
+        x: i32,
+        y: i32,
+    },
     Type {
         text: String,
     },
@@ -73,6 +77,10 @@ pub enum Command {
         y1: i32,
         x2: i32,
         y2: i32,
+    },
+    Swipe {
+        dir: ScrollDir,
+        amount: i32,
     },
     PressElement {
         id: u32,
@@ -122,6 +130,23 @@ impl Command {
         )
     }
 
+    /// Target screen coordinates if this command addresses a specific point.
+    pub fn target_coords(&self) -> Option<(i32, i32)> {
+        match self {
+            Command::Click { x, y, .. }
+            | Command::Double { x, y }
+            | Command::Move { x, y }
+            | Command::Hover { x, y } => Some((*x, *y)),
+            Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
+            Command::Scroll {
+                x: Some(x),
+                y: Some(y),
+                ..
+            } => Some((*x, *y)),
+            _ => None,
+        }
+    }
+
     pub fn summary(&self) -> String {
         match self {
             Command::Click {
@@ -134,12 +159,22 @@ impl Command {
             }
             Command::Double { x, y } => format!("double {x} {y}"),
             Command::Move { x, y } => format!("move {x} {y}"),
+            Command::Hover { x, y } => format!("hover {x} {y}"),
             Command::Type { text } => format!("type {text:?}"),
             Command::Press { keys } => format!("press {}", keys.join("+")),
             Command::Hold { key } => format!("hold {key}"),
             Command::Release { key } => format!("release {key}"),
             Command::Scroll { dx, dy, .. } => format!("scroll {dx} {dy}"),
             Command::Drag { x1, y1, x2, y2 } => format!("drag {x1} {y1} {x2} {y2}"),
+            Command::Swipe { dir, amount } => {
+                let d = match dir {
+                    ScrollDir::Up => "up",
+                    ScrollDir::Down => "down",
+                    ScrollDir::Left => "left",
+                    ScrollDir::Right => "right",
+                };
+                format!("swipe {d} {amount}")
+            }
             Command::PressElement { id } => format!("press #{id}"),
             Command::TypeElement { id, text } => format!("type #{id} {text:?}"),
             Command::FocusElement { id } => format!("focus #{id}"),

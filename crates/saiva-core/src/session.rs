@@ -81,6 +81,8 @@ pub struct Session {
     /// When paused due to physical takeover during Acting in hands-free mode,
     /// auto-resume Listening once this quiet-period deadline is reached.
     pub yield_resume_at: Option<Instant>,
+    /// Opt-in Skydive visual controls & smooth gesture flags (default all OFF).
+    pub gesture_config: crate::GestureConfig,
 }
 
 impl Session {
@@ -100,6 +102,7 @@ impl Session {
             memory: VecDeque::new(),
             voice_active: false,
             yield_resume_at: None,
+            gesture_config: crate::GestureConfig::default(),
         }
     }
 

@@ -58,12 +58,38 @@ pub trait InputDriver: Send {
     fn release_held(&mut self) -> Result<(), CoreError>;
     fn held_keys(&self) -> Vec<String>;
     fn pointer(&self) -> (i32, i32);
+    /// Live OS cursor position if available (defaults to last tracked pointer).
+    fn actual_pointer(&self) -> (i32, i32) {
+        self.pointer()
+    }
+    /// Press and hold a mouse button at `(x, y)` (used for stepped animated drags).
+    fn mouse_down(
+        &mut self,
+        x: i32,
+        y: i32,
+        _button: saiva_protocol::MouseButton,
+    ) -> Result<(), CoreError> {
+        self.move_pointer(x, y)
+    }
+    /// Release a held mouse button at `(x, y)` (used for stepped animated drags).
+    fn mouse_up(
+        &mut self,
+        x: i32,
+        y: i32,
+        _button: saiva_protocol::MouseButton,
+    ) -> Result<(), CoreError> {
+        self.move_pointer(x, y)
+    }
     fn open_target(&mut self, target: &str) -> Result<(), CoreError>;
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError>;
 }
 
 pub trait TakeoverHooks: Send {
     fn poll(&mut self) -> Vec<crate::TakeoverEvent>;
+    /// Returns `true` once when the global Listen/Stop hotkey has been pressed.
+    fn poll_hotkey(&mut self) -> bool {
+        false
+    }
 }
 
 pub trait OverlayHud: Send {
@@ -81,6 +107,14 @@ pub trait OverlayHud: Send {
     fn request_confirm(&mut self, summary: &str) -> Result<(), CoreError>;
     fn poll_confirm(&mut self) -> Option<(ConfirmDecision, saiva_protocol::Origin)>;
     fn poll_toggle(&mut self) -> bool {
+        false
+    }
+    /// Emit a Skydive-style action visual effect on the capture-excluded overlay.
+    fn show_action_fx(&mut self, _fx: &crate::ActionFx) -> Result<(), CoreError> {
+        Ok(())
+    }
+    /// Returns `true` once when the user physically clicks the pill's Stop chip.
+    fn poll_stop(&mut self) -> bool {
         false
     }
     fn draw_guide(&mut self, shape: &saiva_protocol::GuideShape) -> Result<(), CoreError>;

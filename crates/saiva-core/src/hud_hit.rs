@@ -7,6 +7,27 @@ use crate::traits::ConfirmDecision;
 pub const PILL_W: i32 = 340;
 pub const PILL_H: i32 = 56;
 pub const CONFIRM_H: i32 = 120;
+pub const STOP_CHIP_W: i32 = 52;
+pub const STOP_CHIP_X: i32 = PILL_W - STOP_CHIP_W - 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PillHit {
+    Toggle,
+    Stop,
+    Miss,
+}
+
+/// Hit-test the top floating pill bar. When `visual_controls` is enabled, the
+/// dedicated Stop chip on the far right triggers a clean hard-stop.
+pub fn pill_bar_hit(x: i32, y: i32, visual_controls: bool) -> PillHit {
+    if !(0..PILL_W).contains(&x) || !(0..PILL_H).contains(&y) {
+        return PillHit::Miss;
+    }
+    if visual_controls && (STOP_CHIP_X..(STOP_CHIP_X + STOP_CHIP_W)).contains(&x) && (12..44).contains(&y) {
+        return PillHit::Stop;
+    }
+    PillHit::Toggle
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ConfirmHit {
@@ -58,5 +79,14 @@ mod tests {
             physical_confirm_decision(200, 80, true, 0).unwrap().0,
             ConfirmDecision::Denied
         );
+    }
+
+    #[test]
+    fn pill_bar_stop_chip_requires_visual_controls() {
+        let sx = STOP_CHIP_X + 10;
+        assert_eq!(pill_bar_hit(sx, 28, false), PillHit::Toggle);
+        assert_eq!(pill_bar_hit(sx, 28, true), PillHit::Stop);
+        assert_eq!(pill_bar_hit(40, 28, true), PillHit::Toggle);
+        assert_eq!(pill_bar_hit(40, 80, true), PillHit::Miss);
     }
 }
