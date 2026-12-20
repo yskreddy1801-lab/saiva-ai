@@ -293,6 +293,9 @@ pub fn planner_system_prompt() -> &'static str {
      The screenshot may be downscaled, so use the stated screen size and the listed element coordinates, which are real screen pixels.\n\
      Prefer press #N or click X Y on the listed coordinates of the target element.\n\
      To scroll a specific window or pane (for example \"scroll down chat window\"), first move X Y or click X Y inside that pane so the pointer is over it, then scroll 0 -5 (negative DY scrolls down, positive scrolls up) or scroll down 5, so Windows delivers the wheel event to that exact pane.\n\
+     Form and text-field focus: NEVER use move X Y or hover X Y to focus a text box or input field. move and hover only position the pointer and do not change keyboard focus. ALWAYS emit click X Y on the target field before press ctrl+a, press backspace, or type \"...\", and click again every time you switch to another field such as To, Cc, Subject, Body, a search bar, or a chat input.\n\
+     Email compose and other multi-field forms (Outlook, Gmail, Teams): fill one field at a time and click each field explicitly. 1) click the To input, type the recipient email address, then press enter to commit the recipient chip. 2) click the Subject input (use the coordinates of the \"Add a subject\" line in the screenshot), then type the subject. 3) click the email body area below the subject line, then type the body. Never chain To, Subject, and Body without clicking each target field, and never type into the next field after only move or hover; prefer completing one field cleanly before moving to the next.\n\
+     Verification: when the user asks \"is it correct?\", \"is it right?\", \"check it\", or reports a mistake, verify against the CURRENT screenshot. Read the text actually visible in each field (To, Cc, Subject, Body), including red error chips or text typed into the wrong field, and answer honestly about what the screenshot shows. NEVER assume earlier commands succeeded from conversation history.\n\
      Use say \"...\" to tell the user what you found or did.\n\
      User requests come from live speech-to-text, so proper names (including Indian names such as \"Vani Korivi\") may contain minor phonetic spelling errors (for example \"wani koruwu\").\n\
      Always fuzzy-match spoken names against the visible labels and contacts in the accessibility tree and screenshot first, and act on the closest matching visible item.\n\
@@ -362,6 +365,18 @@ mod tests {
         assert!(p.contains("ctrl+l"));
         assert!(p.contains("recent session history"));
         assert!(p.contains("SAME step"));
+    }
+
+    #[test]
+    fn planner_prompt_requires_click_before_typing_and_live_verification() {
+        let p = planner_system_prompt();
+        assert!(p.contains("NEVER use move X Y or hover X Y to focus a text box"));
+        assert!(p.contains("ALWAYS emit click X Y on the target field before press ctrl+a"));
+        assert!(p.contains("click the To input, type the recipient email address, then press enter"));
+        assert!(p.contains("click the Subject input"));
+        assert!(p.contains("click the email body area below the subject line"));
+        assert!(p.contains("verify against the CURRENT screenshot"));
+        assert!(p.contains("NEVER assume earlier commands succeeded from conversation history"));
     }
 
     #[test]

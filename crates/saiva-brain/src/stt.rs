@@ -246,6 +246,10 @@ struct TranscribeResponse {
 
 /// Multilingual prompt hint for OpenAI transcription (English, Telugu, and
 /// mixed Tenglish) plus Indian names and desktop app names without forcing English.
+/// Only sent when the user explicitly sets SAIVA_STT_PROMPT (or stt_prompt in
+/// config.toml); never sent by default, because transcription models can echo a
+/// long prompt back as the transcript on silent or noisy clips.
+#[allow(dead_code)]
 pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English, Telugu, or mixed Tenglish (such as open Microsoft Teams, open notepad, scroll down, open Vani Korivi chat, or Telugu commands). Transcribe Indian names, contact names, and app names accurately.";
 
 /// Default OpenAI transcription model.
@@ -279,7 +283,7 @@ pub struct OpenAiStt {
     model: String,
     base_url: String,
     language: Option<String>,
-    prompt: String,
+    prompt: Option<String>,
 }
 
 impl OpenAiStt {
@@ -315,11 +319,12 @@ impl OpenAiStt {
             .build()
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let model = model.into();
+        // Only send a prompt when one was explicitly configured. A long default
+        // prompt can be echoed back verbatim by the model on noisy/silent clips.
         let effective_prompt = prompt
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(OPENAI_STT_PROMPT)
-            .to_string();
+            .map(str::to_string);
         Ok(Self {
             client,
             api_key: api_key.trim().to_string(),
@@ -342,8 +347,10 @@ impl OpenAiStt {
         self.language.as_deref()
     }
 
-    pub fn prompt(&self) -> &str {
-        &self.prompt
+    /// The explicitly configured transcription prompt, if any. None means no
+    /// prompt field is sent to OpenAI.
+    pub fn prompt(&self) -> Option<&str> {
+        self.prompt.as_deref()
     }
 
     /// Return the multipart text fields that will be attached to `/audio/transcriptions`.
@@ -352,8 +359,10 @@ impl OpenAiStt {
         let mut fields = vec![
             ("model", self.model.clone()),
             ("response_format", "json".to_string()),
-            ("prompt", self.prompt.clone()),
         ];
+        if let Some(prompt) = &self.prompt {
+            fields.push(("prompt", prompt.clone()));
+        }
         if let Some(ref lang) = self.language {
             fields.push(("language", lang.clone()));
         }
@@ -402,8 +411,60 @@ impl OpenAiStt {
             .json()
             .await
             .map_err(|e| BrainError::Provider(e.to_string()))?;
-        Ok(body.text.trim().to_string())
+        let text = body.text.trim().to_string();
+        // Drop transcripts that are just the prompt echoed back (phantom turn).
+        if let Some(prompt) = &self.prompt {
+            if is_prompt_echo(&text, prompt) {
+                return Ok(String::new());
+            }
+        }
+        Ok(text)
     }
+}
+
+fn normalize_words(s: &str) -> Vec<String> {
+    s.to_lowercase()
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+/// Returns true when an STT transcript is (likely) the transcription prompt
+/// echoed back instead of real speech: the transcript equals the prompt, the
+/// transcript contains a long contiguous slice of the prompt (or is a long
+/// contiguous slice of it), or at least 70% of a multi-word transcript's words
+/// come from the prompt while covering at least half of the prompt's words.
+pub fn is_prompt_echo(transcript: &str, prompt: &str) -> bool {
+    let t = normalize_words(transcript);
+    let p = normalize_words(prompt);
+    if t.is_empty() || p.is_empty() {
+        return false;
+    }
+    if t == p {
+        return true;
+    }
+    let contains_run = |hay: &[String], needle: &[String]| -> bool {
+        needle.len() <= hay.len() && hay.windows(needle.len()).any(|w| w == needle)
+    };
+    // A long slice: a contiguous run of at least 6 words shared with the prompt.
+    let long_enough = |n: usize| n >= 6;
+    if long_enough(p.len()) && contains_run(&t, &p) {
+        return true;
+    }
+    if long_enough(t.len()) && contains_run(&p, &t) {
+        return true;
+    }
+    if p.len() >= 4 && t.len() >= 4 {
+        let pset: std::collections::HashSet<&String> = p.iter().collect();
+        let tset: std::collections::HashSet<&String> = t.iter().collect();
+        let from_prompt = t.iter().filter(|w| pset.contains(*w)).count();
+        let covered = pset.iter().filter(|w| tset.contains(**w)).count();
+        if from_prompt * 10 >= t.len() * 7 && covered * 2 >= pset.len() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Utterances shorter than this (16 kHz samples, ~0.3 s) are treated as noise.
@@ -706,8 +767,8 @@ mod tests {
             !fields.iter().any(|(k, _)| *k == "language"),
             "default OpenAI STT must omit language field for Telugu/English auto-detect"
         );
-        assert!(client.prompt().contains("Telugu"));
-        assert!(!client.prompt().contains("in English, such as"));
+        assert_eq!(client.prompt(), None, "no prompt is sent unless explicitly configured");
+        assert!(!client.form_fields().iter().any(|(k, _)| *k == "prompt"));
     }
 
     #[test]
@@ -723,8 +784,12 @@ mod tests {
         assert!(auto_client.language().is_none());
         assert_eq!(
             auto_client.prompt(),
-            "Contacts: Vani Korivi, Saikiran Reddy, Ravi"
+            Some("Contacts: Vani Korivi, Saikiran Reddy, Ravi")
         );
+        assert!(auto_client
+            .form_fields()
+            .iter()
+            .any(|(k, v)| *k == "prompt" && v == "Contacts: Vani Korivi, Saikiran Reddy, Ravi"));
         assert!(!auto_client.form_fields().iter().any(|(k, _)| *k == "language"));
 
         let te_client = OpenAiStt::with_options(
@@ -738,5 +803,54 @@ mod tests {
         assert_eq!(te_client.language(), Some("te"));
         let fields = te_client.form_fields();
         assert!(fields.iter().any(|(k, v)| *k == "language" && v == "te"));
+    }
+
+    #[test]
+    fn openai_stt_sends_no_prompt_by_default() {
+        let client = OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap();
+        assert_eq!(client.prompt(), None);
+        let fields = client.form_fields();
+        assert!(!fields.iter().any(|(k, _)| *k == "prompt"));
+        let blank = OpenAiStt::with_options(
+            "sk-test",
+            "gpt-4o-mini-transcribe",
+            "https://api.openai.com/v1",
+            None,
+            Some("   "),
+        )
+        .unwrap();
+        assert_eq!(blank.prompt(), None);
+    }
+
+    #[test]
+    fn prompt_echo_detects_verbatim_and_partial_echoes() {
+        assert!(is_prompt_echo(OPENAI_STT_PROMPT, OPENAI_STT_PROMPT));
+        assert!(is_prompt_echo(
+            "Desktop voice assistant commands in English, Telugu, or mixed Tenglish.",
+            OPENAI_STT_PROMPT
+        ));
+        assert!(is_prompt_echo(
+            "desktop voice assistant commands in english telugu or mixed tenglish such as open microsoft teams open notepad scroll down open vani korivi chat or telugu commands transcribe indian names contact names and app names accurately",
+            OPENAI_STT_PROMPT
+        ));
+        let wrapped = format!("You said: {OPENAI_STT_PROMPT}");
+        assert!(is_prompt_echo(&wrapped, OPENAI_STT_PROMPT));
+    }
+
+    #[test]
+    fn prompt_echo_ignores_real_commands_and_short_prompts() {
+        for real in [
+            "open Microsoft Teams",
+            "scroll down",
+            "Hi Vani, this is a test email",
+            "open notepad",
+            "open Vani Korivi chat",
+            "is it correct?",
+            "",
+        ] {
+            assert!(!is_prompt_echo(real, OPENAI_STT_PROMPT), "false positive: {real}");
+        }
+        assert!(!is_prompt_echo("open Microsoft Teams", "open Microsoft Teams please"));
+        assert!(!is_prompt_echo("anything", ""));
     }
 }
