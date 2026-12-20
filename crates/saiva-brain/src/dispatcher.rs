@@ -30,6 +30,7 @@ pub struct TurnLog {
 #[derive(Debug, Default)]
 struct StepResult {
     acted: bool,
+    waited: bool,
     done: bool,
     interrupted: bool,
     failed: bool,
@@ -170,6 +171,9 @@ pub async fn run_turn(
             .await
             .map(|_| ())
     } else {
+        let cua_state = std::sync::Arc::new(tokio::sync::Mutex::new(
+            crate::provider::CuaTurnState::default(),
+        ));
         run_observed_loop(
             &plan.brain.spec,
             session,
@@ -177,10 +181,19 @@ pub async fn run_turn(
             user_text,
             &memory_context,
             &mut log,
-            |prompt, hint, jpeg| {
+            move |prompt, hint, jpeg| {
                 let binding = plan.brain.clone();
+                let cua_state = std::sync::Arc::clone(&cua_state);
                 async move {
-                    crate::provider::stream_brain_observed(&binding, &prompt, &hint, jpeg).await
+                    let mut guard = cua_state.lock().await;
+                    crate::provider::stream_brain_observed_with_cua_state(
+                        &binding,
+                        &prompt,
+                        &hint,
+                        jpeg,
+                        &mut guard,
+                    )
+                    .await
                 }
             },
         )
@@ -510,7 +523,7 @@ where
         // if it also emitted done. Rejected prose lines only trigger another
         // step when the planner has not already finished with done.
         let recoverable = result.failed || (!result.rejected.is_empty() && !result.done);
-        if !recoverable && (result.done || !result.acted) {
+        if !recoverable && (result.done || (!result.acted && !result.waited)) {
             break;
         }
         // Dry-run never changes the screen, so further observation adds nothing.
@@ -845,6 +858,7 @@ fn apply_outcome(
         }
         ParseOutcome::Command(cmd) => {
             let action = is_ui_action(&cmd);
+            let is_wait = matches!(cmd, Command::Wait { .. });
             let is_done = matches!(cmd, Command::Done { .. });
             match execute_command(session, backends, &cmd, Origin::Model) {
                 Ok(report) => {
@@ -853,6 +867,8 @@ fn apply_outcome(
                     }
                     if action {
                         result.acted = true;
+                    } else if is_wait {
+                        result.waited = true;
                     }
                     match cmd {
                         Command::Click { x, y, .. } | Command::Double { x, y } => {
@@ -1409,6 +1425,35 @@ mod tests {
         assert!(debug_frames_enabled_from_value(Some("true")));
         assert!(!debug_frames_enabled_from_value(Some("0")));
         assert!(!debug_frames_enabled_from_value(None));
+    }
+
+
+    #[tokio::test]
+    async fn wait_without_done_continues_observe_loop_to_next_step() {
+        let mut session = Session::new(ExecutionMode::Drive);
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        let mut log = TurnLog::default();
+        let mut calls = 0usize;
+        run_observed_loop(
+            "openai-cua:gpt-5.4",
+            &mut session,
+            &mut backends,
+            "Open Microsoft Edge",
+            "",
+            &mut log,
+            |_prompt, _hint, _jpeg| {
+                calls += 1;
+                let resp = if calls == 1 {
+                    "wait 50\n"
+                } else {
+                    "press win\ndone \"opened\"\n"
+                };
+                async move { Ok(stream_of(resp)) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 2, "wait without done must continue to next observation step");
     }
 
 }

@@ -34,17 +34,8 @@ pub async fn stream_brain_observed(
     screenshot_hint: &str,
     jpeg: Option<Vec<u8>>,
 ) -> Result<BrainStream, BrainError> {
-    match binding.provider() {
-        "fake" => Ok(fake_demo_stream(prompt)),
-        "openai-cua" => openai_cua_stream(binding, prompt, screenshot_hint, jpeg).await,
-        "openai" if use_cua_from_env() => {
-            openai_cua_stream(binding, prompt, screenshot_hint, jpeg).await
-        }
-        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
-            openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
-        }
-        other => Err(BrainError::UnknownBinding(other.into())),
-    }
+    let mut state = CuaTurnState::default();
+    stream_brain_observed_with_cua_state(binding, prompt, screenshot_hint, jpeg, &mut state).await
 }
 
 fn fake_demo_stream(prompt: &str) -> BrainStream {
@@ -589,11 +580,169 @@ pub fn translate_cua_response_to_dsl(resp: &serde_json::Value) -> Vec<String> {
     lines
 }
 
-async fn openai_cua_stream(
+
+/// Stateful per-turn tracking for OpenAI Responses API Computer Use
+/// (`/v1/responses`), preserving `previous_response_id` and the pending
+/// `computer_call` `call_id` across steps of a single user turn.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CuaTurnState {
+    pub previous_response_id: Option<String>,
+    pub pending_call_id: Option<String>,
+}
+
+/// Metadata extracted from one OpenAI `/v1/responses` payload.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CuaResponseInspection {
+    pub response_id: Option<String>,
+    pub call_id: Option<String>,
+    pub has_computer_call: bool,
+    pub is_screenshot_only: bool,
+}
+
+/// Inspect an OpenAI `/v1/responses` payload for `response_id`, `call_id`,
+/// and whether its `computer_call` only requests a `screenshot`.
+pub fn inspect_cua_response(resp: &serde_json::Value) -> CuaResponseInspection {
+    let response_id = resp
+        .get("id")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string);
+
+    let mut call_id: Option<String> = None;
+    let mut has_computer_call = false;
+    let mut action_types: Vec<String> = Vec::new();
+
+    if let Some(outputs) = resp.get("output").and_then(|v| v.as_array()) {
+        for item in outputs {
+            if item.get("type").and_then(|v| v.as_str()) == Some("computer_call") {
+                has_computer_call = true;
+                if let Some(cid) = item
+                    .get("call_id")
+                    .and_then(|v| v.as_str())
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                {
+                    call_id = Some(cid.to_string());
+                }
+                if let Some(actions) = item.get("actions").and_then(|v| v.as_array()) {
+                    for act in actions {
+                        if let Some(t) = act.get("type").and_then(|v| v.as_str()) {
+                            action_types.push(t.trim().to_ascii_lowercase());
+                        }
+                    }
+                } else if let Some(act) = item.get("action") {
+                    if let Some(t) = act.get("type").and_then(|v| v.as_str()) {
+                        action_types.push(t.trim().to_ascii_lowercase());
+                    }
+                }
+            }
+        }
+    }
+
+    let is_screenshot_only = has_computer_call
+        && !action_types.is_empty()
+        && action_types.iter().all(|t| t == "screenshot");
+
+    CuaResponseInspection {
+        response_id,
+        call_id,
+        has_computer_call,
+        is_screenshot_only,
+    }
+}
+
+/// Build the follow-up `/v1/responses` request body carrying a
+/// `computer_call_output` (`computer_screenshot`, `detail: "original"`) linked
+/// to `previous_response_id` and `call_id`.
+pub fn build_openai_cua_output_body(
+    model: &str,
+    previous_response_id: &str,
+    call_id: &str,
+    jpeg: &[u8],
+) -> serde_json::Value {
+    use base64::Engine as _;
+    let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut body = json!({
+        "model": model,
+        "previous_response_id": previous_response_id,
+        "tools": [{"type": "computer"}],
+        "instructions": cua_system_instructions(),
+        "input": [
+            {
+                "type": "computer_call_output",
+                "call_id": call_id,
+                "output": {
+                    "type": "computer_screenshot",
+                    "image_url": format!("data:image/jpeg;base64,{b64}"),
+                    "detail": "original"
+                }
+            }
+        ],
+        "max_output_tokens": 1024
+    });
+    if let Some(effort) = reasoning_effort_for_request() {
+        if let Some(obj) = body.as_object_mut() {
+            obj.insert("reasoning".into(), json!({ "effort": effort }));
+        }
+    }
+    body
+}
+
+/// Like `stream_brain_observed`, but preserves `CuaTurnState` across steps of
+/// a multi-step turn for OpenAI native Computer Use.
+pub async fn stream_brain_observed_with_cua_state(
     binding: &RoleBinding,
     prompt: &str,
     screenshot_hint: &str,
     jpeg: Option<Vec<u8>>,
+    cua_state: &mut CuaTurnState,
+) -> Result<BrainStream, BrainError> {
+    match binding.provider() {
+        "fake" => Ok(fake_demo_stream(prompt)),
+        "openai-cua" => {
+            openai_cua_stream_with_state(binding, prompt, screenshot_hint, jpeg, cua_state).await
+        }
+        "openai" if use_cua_from_env() => {
+            openai_cua_stream_with_state(binding, prompt, screenshot_hint, jpeg, cua_state).await
+        }
+        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
+            openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
+        }
+        other => Err(BrainError::UnknownBinding(other.into())),
+    }
+}
+
+async fn post_openai_responses(
+    client: &reqwest::Client,
+    api_key: &str,
+    body: &serde_json::Value,
+) -> Result<serde_json::Value, BrainError> {
+    let resp = client
+        .post("https://api.openai.com/v1/responses")
+        .bearer_auth(api_key.trim())
+        .json(body)
+        .send()
+        .await
+        .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
+    let status = resp.status();
+    let body_text = resp.text().await.unwrap_or_default();
+    if !status.is_success() {
+        let detail = extract_error_message(&body_text);
+        return Err(BrainError::Provider(format!(
+            "openai-cua API error (HTTP {status}): {detail}"
+        )));
+    }
+    serde_json::from_str(&body_text)
+        .map_err(|e| BrainError::Provider(format!("openai-cua invalid JSON response: {e}")))
+}
+
+async fn openai_cua_stream_with_state(
+    binding: &RoleBinding,
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<Vec<u8>>,
+    cua_state: &mut CuaTurnState,
 ) -> Result<BrainStream, BrainError> {
     let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
     if api_key.trim().is_empty() {
@@ -611,25 +760,56 @@ async fn openai_cua_stream(
         .timeout(Duration::from_secs(90))
         .build()
         .map_err(|e| BrainError::Provider(e.to_string()))?;
-    let body = build_openai_cua_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let resp = client
-        .post("https://api.openai.com/v1/responses")
-        .bearer_auth(api_key.trim())
-        .json(&body)
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
-    let status = resp.status();
-    let body_text = resp.text().await.unwrap_or_default();
-    if !status.is_success() {
-        let detail = extract_error_message(&body_text);
-        return Err(BrainError::Provider(format!(
-            "openai-cua API error (HTTP {status}): {detail}"
-        )));
+
+    let jpeg_bytes = jpeg.as_deref().filter(|b| !b.is_empty());
+
+    // On step 2+, fulfill the previous step's computer_call with the fresh post-action
+    // screenshot via computer_call_output + previous_response_id. If the continuation
+    // fails (e.g. expired response ID), fall back cleanly to a fresh turn request.
+    let mut parsed = if let (Some(prev_id), Some(call_id), Some(img)) = (
+        cua_state.previous_response_id.as_deref(),
+        cua_state.pending_call_id.as_deref(),
+        jpeg_bytes,
+    ) {
+        let follow_body = build_openai_cua_output_body(model, prev_id, call_id, img);
+        match post_openai_responses(&client, &api_key, &follow_body).await {
+            Ok(val) => val,
+            Err(_) => {
+                *cua_state = CuaTurnState::default();
+                let fresh = build_openai_cua_body(model, prompt, screenshot_hint, jpeg_bytes);
+                post_openai_responses(&client, &api_key, &fresh).await?
+            }
+        }
+    } else {
+        let fresh = build_openai_cua_body(model, prompt, screenshot_hint, jpeg_bytes);
+        post_openai_responses(&client, &api_key, &fresh).await?
+    };
+
+    // Auto-fulfill screenshot-only computer_calls immediately using the current
+    // screenshot so turn 1 returns real desktop actions instead of ending after wait 150.
+    let mut insp = inspect_cua_response(&parsed);
+    let mut auto_rounds = 0usize;
+    while insp.is_screenshot_only && auto_rounds < 2 {
+        let (Some(resp_id), Some(call_id), Some(img)) = (
+            insp.response_id.as_deref(),
+            insp.call_id.as_deref(),
+            jpeg_bytes,
+        ) else {
+            break;
+        };
+        let follow_body = build_openai_cua_output_body(model, resp_id, call_id, img);
+        parsed = post_openai_responses(&client, &api_key, &follow_body).await?;
+        insp = inspect_cua_response(&parsed);
+        auto_rounds += 1;
     }
-    let parsed: serde_json::Value = serde_json::from_str(&body_text).map_err(|e| {
-        BrainError::Provider(format!("openai-cua invalid JSON response: {e}"))
-    })?;
+
+    if insp.has_computer_call {
+        cua_state.previous_response_id = insp.response_id;
+        cua_state.pending_call_id = insp.call_id;
+    } else {
+        *cua_state = CuaTurnState::default();
+    }
+
     let lines = translate_cua_response_to_dsl(&parsed);
     Ok(Box::pin(stream::iter(lines.into_iter().map(Ok))))
 }
@@ -859,6 +1039,59 @@ mod tests {
         let done_lines = translate_cua_response_to_dsl(&done_resp);
         assert_eq!(done_lines[0], "say \"Sent the email to Vani.\"\n");
         assert!(done_lines[1].starts_with("done "));
+    }
+
+
+    #[test]
+    fn inspects_screenshot_only_computer_call_and_builds_computer_call_output() {
+        let shot_resp = serde_json::json!({
+            "id": "resp_turn1",
+            "output": [
+                {
+                    "type": "computer_call",
+                    "call_id": "call_shot_1",
+                    "actions": [{"type": "screenshot"}]
+                }
+            ]
+        });
+        let insp = inspect_cua_response(&shot_resp);
+        assert_eq!(insp.response_id.as_deref(), Some("resp_turn1"));
+        assert_eq!(insp.call_id.as_deref(), Some("call_shot_1"));
+        assert!(insp.has_computer_call);
+        assert!(insp.is_screenshot_only);
+
+        let out_body = build_openai_cua_output_body(
+            "gpt-5.4",
+            "resp_turn1",
+            "call_shot_1",
+            &[0xFF, 0xD8, 0xFF, 0xD9],
+        );
+        assert_eq!(out_body["model"], "gpt-5.4");
+        assert_eq!(out_body["previous_response_id"], "resp_turn1");
+        assert_eq!(out_body["input"][0]["type"], "computer_call_output");
+        assert_eq!(out_body["input"][0]["call_id"], "call_shot_1");
+        assert_eq!(out_body["input"][0]["output"]["type"], "computer_screenshot");
+        assert_eq!(out_body["input"][0]["output"]["detail"], "original");
+
+        let action_resp = serde_json::json!({
+            "id": "resp_turn2",
+            "output": [
+                {
+                    "type": "computer_call",
+                    "call_id": "call_act_2",
+                    "actions": [
+                        {"type": "keypress", "keys": ["WIN"]},
+                        {"type": "type", "text": "Microsoft Edge"},
+                        {"type": "keypress", "keys": ["ENTER"]}
+                    ]
+                }
+            ]
+        });
+        let insp2 = inspect_cua_response(&action_resp);
+        assert!(insp2.has_computer_call);
+        assert!(!insp2.is_screenshot_only);
+        let dsl = translate_cua_response_to_dsl(&action_resp);
+        assert_eq!(dsl, vec!["press win\n", "type \"Microsoft Edge\"\n", "press enter\n"]);
     }
 
 }
