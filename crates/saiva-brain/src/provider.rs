@@ -65,42 +65,20 @@ fn command_to_line(cmd: &saiva_protocol::Command) -> String {
     cmd.summary()
 }
 
-/// Build the user message content: plain text when there is no screenshot,
-/// or a multimodal array with the text plus a base64 JPEG image_url.
-/// Choose the OpenAI vision detail level. "low" keeps planning fast (~1s);
-    /// "high" is used only when the current request asks to read dense
-    /// on-screen text such as a calendar, meetings, schedule, or email.
-    pub fn vision_detail_for_request(prompt: &str) -> &'static str {
-        // Only the current request decides; earlier session turns must not
-        // force high detail on a later simple request.
-        let current = prompt
-            .rsplit("Current user request:")
-            .next()
-            .unwrap_or(prompt)
-            .to_ascii_lowercase();
-        let words: Vec<&str> = current
-            .split(|c: char| !c.is_alphanumeric())
-            .filter(|w| !w.is_empty())
-            .collect();
-        const DENSE_TEXT_WORDS: &[&str] = &[
-            "calendar", "meeting", "meetings", "schedule", "scheduled", "email", "emails", "mail",
-            "read", "check", "agenda", "appointment", "appointments", "inbox",
-            "chaduvu", "chudu", "message", "messages",
-        ];
-        const TELUGU_DENSE_HINTS: &[&str] = &[
-            "చదువు", "చూడు", "మెసేజ్", "మెయిల్", "మీటింగ్", "క్యాలెండర్",
-        ];
-        let dense = words.iter().any(|w| DENSE_TEXT_WORDS.contains(w))
-            || TELUGU_DENSE_HINTS.iter().any(|h| current.contains(h))
-            || current.contains("what does it say")
-            || current.contains("what's on")
-            || current.contains("whats on");
-        if dense {
-            "high"
-        } else {
-            "low"
-        }
+/// Choose the OpenAI vision detail level. Defaults to "high" so small UI
+/// labels, filter pills (e.g. Unread/Channels), chat names, and email fields
+/// are always crisp and readable. Set `SAIVA_VISION_DETAIL=low` to opt into
+/// low-detail thumbnails.
+pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
+    if std::env::var("SAIVA_VISION_DETAIL")
+        .map(|v| v.trim().eq_ignore_ascii_case("low"))
+        .unwrap_or(false)
+    {
+        "low"
+    } else {
+        "high"
     }
+}
 
     /// Build the user message content: plain text when there is no screenshot,
     /// or a multimodal array with the text plus a base64 JPEG image_url.
@@ -292,6 +270,8 @@ pub fn planner_system_prompt() -> &'static str {
      If an earlier step failed (see \"Step N failed\" in the actions already taken), recover with a different approach instead of repeating it: use ctrl+l in a browser to type a URL, Ctrl+E in Microsoft Teams to search, or click the matching visible element.\n\
      The screenshot may be downscaled, so use the stated screen size and the listed element coordinates, which are real screen pixels.\n\
      Prefer press #N or click X Y on the listed coordinates of the target element.\n\
+     Screenshot reading & UIA element grounding: carefully read ALL visible text, tabs, filter pills (such as Unread, Channels, Chats), buttons, and list items in BOTH the high-detail screenshot and the Visible accessibility elements list before clicking or answering. Whenever the target control appears in the Visible accessibility elements list, use its exact listed (x, y) center coordinates or press #N instead of guessing pixels. Never substitute a different control (for example clicking Activity or Channels when the user asked for Unread) when the requested control is visible in the current pane. After clicking a filter, tab, or button whose result you need to inspect or read, omit done on that step so you verify the updated screen before speaking.\n\
+     Stuck-click recovery: if the action history warns that a previous click at (X, Y) was already tried or caused no visible screen change, NEVER click the same (X, Y) again — pick the matching element from the accessibility list, adjust coordinates to the exact visible control, or use a keyboard shortcut. Never output plain prose explanations outside say \"...\"; every line must be a valid command.\n\
      To scroll a specific window or pane (for example \"scroll down chat window\"), first move X Y or click X Y inside that pane so the pointer is over it, then scroll 0 -5 (negative DY scrolls down, positive scrolls up) or scroll down 5, so Windows delivers the wheel event to that exact pane.\n\
      Form and text-field focus: NEVER use move X Y or hover X Y to focus a text box or input field. move and hover only position the pointer and do not change keyboard focus. ALWAYS emit click X Y on the target field before press ctrl+a, press backspace, or type \"...\", and click again every time you switch to another field such as To, Cc, Subject, Body, a search bar, or a chat input.\n\
      Email compose and other multi-field forms (Outlook, Gmail, Teams): fill one field at a time and click each field explicitly. 1) click the To input, type the recipient email address, then press enter to commit the recipient chip. 2) click the Subject input (use the coordinates of the \"Add a subject\" line in the screenshot), then type the subject. 3) click the email body area below the subject line, then type the body. Never chain To, Subject, and Body without clicking each target field, and never type into the next field after only move or hover; prefer completing one field cleanly before moving to the next.\n\
@@ -320,36 +300,40 @@ mod tests {
     }
 
     #[test]
-    fn multimodal_payload_includes_base64_jpeg() {
-        let content = user_message_content("scroll down chat window", "Screen size: 1920x1080 pixels.", Some(&[0xFF, 0xD8, 0xFF, 0xD9]));
+    fn multimodal_payload_includes_base64_jpeg_at_high_detail() {
+        let content = user_message_content("Select unread.", "Screen size: 1920x1080 pixels.", Some(&[0xFF, 0xD8, 0xFF, 0xD9]));
         let parts = content.as_array().expect("multimodal array");
         assert_eq!(parts[0]["type"], "text");
         assert!(parts[0]["text"].as_str().unwrap().contains("1920x1080"));
         assert_eq!(parts[1]["type"], "image_url");
         assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
-        assert_eq!(parts[1]["image_url"]["detail"], "low");
+        assert_eq!(parts[1]["image_url"]["detail"], "high");
     }
 
     #[test]
-    fn vision_detail_is_low_by_default_and_high_for_dense_reading() {
-        assert_eq!(vision_detail_for_request("Current user request: Open Microsoft Edge"), "low");
-        assert_eq!(vision_detail_for_request("Current user request: Open website outlook.com"), "low");
-        assert_eq!(vision_detail_for_request("scroll down chat window"), "low");
+    fn vision_detail_defaults_to_high_for_all_requests() {
+        assert_eq!(vision_detail_for_request("Current user request: Select unread."), "high");
+        assert_eq!(vision_detail_for_request("Current user request: Open Microsoft Edge"), "high");
+        assert_eq!(vision_detail_for_request("scroll down chat window"), "high");
         assert_eq!(
             vision_detail_for_request("go to calendar and check for the meeting scheduled for me today"),
             "high"
         );
-        assert_eq!(vision_detail_for_request("read the latest email"), "high");
-        assert_eq!(vision_detail_for_request("what does it say on screen"), "high");
-        // Earlier turns mentioning a calendar do not force high detail.
-        let follow_up = "Recent session history (oldest to newest):\n1. User: \"check my calendar\"\n\nCurrent user request: scroll down";
-        assert_eq!(vision_detail_for_request(follow_up), "low");
         let content = user_message_content(
-            "Current user request: check today's meetings",
+            "Current user request: click Unread filter",
             "Screen size: 1920x1080 pixels.",
             Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
         );
         assert_eq!(content.as_array().unwrap()[1]["image_url"]["detail"], "high");
+    }
+
+    #[test]
+    fn planner_prompt_includes_uia_grounding_and_stuck_click_recovery() {
+        let p = planner_system_prompt();
+        assert!(p.contains("Screenshot reading & UIA element grounding"));
+        assert!(p.contains("exact listed (x, y) center coordinates"));
+        assert!(p.contains("Stuck-click recovery"));
+        assert!(p.contains("NEVER click the same (X, Y) again"));
     }
 
     #[test]

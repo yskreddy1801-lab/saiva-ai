@@ -9,11 +9,11 @@ use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
     KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
+    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
     VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
     WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
@@ -127,6 +127,7 @@ impl InputDriver for WindowsInput {
     }
 
     fn actual_pointer(&self) -> (i32, i32) {
+        crate::dpi::enable_thread_dpi();
         let mut pt = POINT::default();
         if unsafe { GetCursorPos(&mut pt) }.is_ok() {
             (pt.x, pt.y)
@@ -234,11 +235,18 @@ fn send_mouse(
     flags: windows::Win32::UI::Input::KeyboardAndMouse::MOUSE_EVENT_FLAGS,
     data: i32,
 ) -> Result<(), CoreError> {
+    crate::dpi::enable_thread_dpi();
     unsafe {
+        let ox = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let oy = GetSystemMetrics(SM_YVIRTUALSCREEN);
         let vx = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1);
         let vy = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1);
-        let abs_x = (x * 65535) / vx;
-        let abs_y = (y * 65535) / vy;
+        let (abs_x, abs_y) = saiva_core::virtual_screen_to_abs(x, y, ox, oy, vx, vy);
+        let effective_flags = if (flags.0 & MOUSEEVENTF_ABSOLUTE.0) != 0 {
+            flags | MOUSEEVENTF_VIRTUALDESK
+        } else {
+            flags
+        };
         let input = INPUT {
             r#type: INPUT_MOUSE,
             Anonymous: INPUT_0 {
@@ -246,7 +254,7 @@ fn send_mouse(
                     dx: abs_x,
                     dy: abs_y,
                     mouseData: data as u32,
-                    dwFlags: flags,
+                    dwFlags: effective_flags,
                     time: 0,
                     dwExtraInfo: SYNTHETIC_INPUT_MARKER,
                 },

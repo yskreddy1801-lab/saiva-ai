@@ -9,31 +9,42 @@ use saiva_core::{
 use windows::core::BSTR;
 use windows::core::PWSTR;
 use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::Win32::System::Com::{
+    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
+};
 use windows::Win32::System::Threading::{
     OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
     PROCESS_QUERY_LIMITED_INFORMATION,
 };
-use windows::Win32::System::Com::{
-    CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
-};
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
-    IUIAutomationTreeWalker,
     IUIAutomationExpandCollapsePattern, IUIAutomationInvokePattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationValuePattern,
-    TreeScope_Element, UIA_BoundingRectanglePropertyId, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsPasswordPropertyId, UIA_NamePropertyId,
-    UIA_SelectionItemPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationSelectionItemPattern, IUIAutomationTogglePattern, IUIAutomationTreeWalker,
+    IUIAutomationValuePattern, TreeScope_Element, UIA_BoundingRectanglePropertyId,
+    UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
+    UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
+    UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
+    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
+    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
+    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
+    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
+    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
+    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
+    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
 };
 
 /// Bounds for the accessibility walk so heavy WebView2/Electron apps (Teams,
-/// Edge) cannot stall observation before the planner request goes out.
-const MAX_UIA_DEPTH: usize = 12;
-const MAX_UIA_NODES: usize = 100;
-const UIA_BUDGET: Duration = Duration::from_millis(250);
+/// Outlook, Edge) reach deep interactive controls (filter pills, tabs, chat
+/// items) without stalling observation.
+const MAX_UIA_DEPTH: usize = 24;
+const MAX_UIA_NODES: usize = 200;
+const MAX_UIA_VISITED: usize = 2500;
+const UIA_BUDGET: Duration = Duration::from_millis(450);
 
 pub struct WindowsUia {
     cache: Vec<AccessibilityNode>,
@@ -62,8 +73,10 @@ impl WindowsUia {
                 .CreateCacheRequest()
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
             let _ = req.AddProperty(UIA_NamePropertyId);
+            let _ = req.AddProperty(UIA_ControlTypePropertyId);
             let _ = req.AddProperty(UIA_IsPasswordPropertyId);
             let _ = req.AddProperty(UIA_IsEnabledPropertyId);
+            let _ = req.AddProperty(UIA_IsOffscreenPropertyId);
             let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
             let _ = req.AddPattern(UIA_InvokePatternId);
             let _ = req.AddPattern(UIA_TogglePatternId);
@@ -78,6 +91,7 @@ impl WindowsUia {
 
 impl AccessibilityTree for WindowsUia {
     fn refresh(&mut self) -> Result<Vec<AccessibilityNode>, CoreError> {
+        crate::dpi::enable_thread_dpi();
         let Some(automation) = self.automation.clone() else {
             return Ok(self.cache.clone());
         };
@@ -96,6 +110,7 @@ impl AccessibilityTree for WindowsUia {
                 .ControlViewWalker()
                 .map_err(|e| CoreError::Backend(e.to_string()))?;
             let deadline = Instant::now() + UIA_BUDGET;
+            let mut visited = 0usize;
             let mut aligned = Vec::new();
             let mut nodes = Vec::new();
             collect_non_password(
@@ -104,6 +119,7 @@ impl AccessibilityTree for WindowsUia {
                 &root,
                 0,
                 deadline,
+                &mut visited,
                 &mut nodes,
                 &mut aligned,
             )?;
@@ -232,18 +248,54 @@ fn query_foreground_window() -> (Option<String>, Option<String>) {
     }
 }
 
+#[allow(non_upper_case_globals)]
+fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
+    match ct {
+        UIA_ButtonControlTypeId => "Button",
+        UIA_CheckBoxControlTypeId => "CheckBox",
+        UIA_ComboBoxControlTypeId => "ComboBox",
+        UIA_EditControlTypeId => "Edit",
+        UIA_HyperlinkControlTypeId => "Hyperlink",
+        UIA_ImageControlTypeId => "Image",
+        UIA_ListItemControlTypeId => "ListItem",
+        UIA_ListControlTypeId => "List",
+        UIA_MenuControlTypeId => "Menu",
+        UIA_MenuBarControlTypeId => "MenuBar",
+        UIA_MenuItemControlTypeId => "MenuItem",
+        UIA_RadioButtonControlTypeId => "RadioButton",
+        UIA_TabControlTypeId => "Tab",
+        UIA_TabItemControlTypeId => "TabItem",
+        UIA_TextControlTypeId => "Text",
+        UIA_ToolBarControlTypeId => "ToolBar",
+        UIA_TreeControlTypeId => "Tree",
+        UIA_TreeItemControlTypeId => "TreeItem",
+        UIA_CustomControlTypeId => "Custom",
+        UIA_GroupControlTypeId => "Group",
+        UIA_DocumentControlTypeId => "Document",
+        UIA_SplitButtonControlTypeId => "SplitButton",
+        UIA_WindowControlTypeId => "Window",
+        UIA_PaneControlTypeId => "Pane",
+        UIA_DataItemControlTypeId => "DataItem",
+        _ => "element",
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 unsafe fn collect_non_password(
     walker: &IUIAutomationTreeWalker,
     cache: &IUIAutomationCacheRequest,
     element: &IUIAutomationElement,
     depth: usize,
     deadline: Instant,
+    visited: &mut usize,
     nodes: &mut Vec<AccessibilityNode>,
     elements: &mut Vec<IUIAutomationElement>,
 ) -> Result<(), CoreError> {
-    if nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
+    if *visited >= MAX_UIA_VISITED || nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
         return Ok(());
     }
+    *visited += 1;
+
     let is_password = unsafe { element.CachedIsPassword() }
         .or_else(|_| unsafe { element.CurrentIsPassword() })
         .unwrap_or(windows::Win32::Foundation::FALSE)
@@ -251,6 +303,15 @@ unsafe fn collect_non_password(
     if is_password {
         return Ok(());
     }
+
+    let is_offscreen = unsafe { element.CachedIsOffscreen() }
+        .or_else(|_| unsafe { element.CurrentIsOffscreen() })
+        .unwrap_or(windows::Win32::Foundation::FALSE)
+        .as_bool();
+    let role = unsafe { element.CachedControlType() }
+        .or_else(|_| unsafe { element.CurrentControlType() })
+        .map(control_type_name)
+        .unwrap_or("element");
     let name = unsafe { element.CachedName() }
         .or_else(|_| unsafe { element.CurrentName() })
         .map(|s| s.to_string())
@@ -258,38 +319,71 @@ unsafe fn collect_non_password(
     let rect = unsafe { element.CachedBoundingRectangle() }
         .or_else(|_| unsafe { element.CurrentBoundingRectangle() })
         .unwrap_or_default();
-    nodes.push(AccessibilityNode {
-        id: 0,
-        name,
-        role: "element".into(),
-        is_password: false,
-        enabled: unsafe { element.CachedIsEnabled() }
+    let bw = rect.right - rect.left;
+    let bh = rect.bottom - rect.top;
+
+    // Keep visible named elements (and visible input fields) without burning
+    // MAX_UIA_NODES on unnamed WebView2/Electron layout wrappers.
+    let keep = !is_offscreen
+        && bw > 0
+        && bh > 0
+        && (!name.trim().is_empty() || matches!(role, "Edit" | "ComboBox" | "Document"));
+    if keep {
+        let enabled = unsafe { element.CachedIsEnabled() }
             .or_else(|_| unsafe { element.CurrentIsEnabled() })
             .unwrap_or(windows::Win32::Foundation::TRUE)
-            .as_bool(),
-        bounds: (
-            rect.left,
-            rect.top,
-            rect.right - rect.left,
-            rect.bottom - rect.top,
-        ),
-    });
-    elements.push(element.clone());
-    if depth >= MAX_UIA_DEPTH || nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
+            .as_bool();
+        nodes.push(AccessibilityNode {
+            id: 0,
+            name,
+            role: role.into(),
+            is_password: false,
+            enabled,
+            bounds: (rect.left, rect.top, bw, bh),
+        });
+        elements.push(element.clone());
+    }
+
+    if depth >= MAX_UIA_DEPTH
+        || *visited >= MAX_UIA_VISITED
+        || nodes.len() >= MAX_UIA_NODES
+        || Instant::now() >= deadline
+    {
         return Ok(());
     }
     if let Ok(child) = unsafe { walker.GetFirstChildElementBuildCache(element, cache) } {
         unsafe {
-            collect_non_password(walker, cache, &child, depth + 1, deadline, nodes, elements)?
+            collect_non_password(
+                walker,
+                cache,
+                &child,
+                depth + 1,
+                deadline,
+                visited,
+                nodes,
+                elements,
+            )?
         };
         let mut sibling = child;
-        while nodes.len() < MAX_UIA_NODES && Instant::now() < deadline {
+        while *visited < MAX_UIA_VISITED
+            && nodes.len() < MAX_UIA_NODES
+            && Instant::now() < deadline
+        {
             let Ok(next) = (unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) })
             else {
                 break;
             };
             unsafe {
-                collect_non_password(walker, cache, &next, depth + 1, deadline, nodes, elements)?
+                collect_non_password(
+                    walker,
+                    cache,
+                    &next,
+                    depth + 1,
+                    deadline,
+                    visited,
+                    nodes,
+                    elements,
+                )?
             };
             sibling = next;
         }

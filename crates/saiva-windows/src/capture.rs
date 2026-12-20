@@ -37,7 +37,7 @@ use crate::jpeg::encode_jpeg_wic;
 use crate::private::{matching_hwnds, PrivateTarget};
 
 /// Longest edge of the JPEG sent to the vision planner (downscaled for speed).
-const MAX_EDGE: u32 = 1024;
+const MAX_EDGE: u32 = 1920;
 
 pub struct WindowsCapture {
     private: Option<PrivateTarget>,

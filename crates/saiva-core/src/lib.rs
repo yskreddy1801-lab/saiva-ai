@@ -23,7 +23,7 @@ mod uia_index;
 mod voice_gate;
 
 pub use audio::{downmix_to_mono, resample_mono_i16, to_voice_gate_pcm};
-pub use capture_util::{composite_private, scale_to_max_edge, Rect as CaptureRect};
+pub use capture_util::{composite_private, scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect};
 pub use gesture::{
     ease_out_cubic, interpolate_path, parse_hotkey_spec, smooth_scroll_steps, GestureConfig,
     MouseSpeed, MOD_ALT, MOD_CONTROL, MOD_NOREPEAT, MOD_SHIFT, MOD_WIN,

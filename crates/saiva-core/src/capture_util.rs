@@ -1,4 +1,5 @@
-//! OS-neutral capture helpers: Private compositing and 1920 px scaling.
+//! OS-neutral capture helpers: Private compositing, bilinear scaling, and
+//! virtual-screen absolute mouse coordinate conversion.
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Rect {
@@ -6,6 +7,25 @@ pub struct Rect {
     pub top: i32,
     pub right: i32,
     pub bottom: i32,
+}
+
+/// Convert a virtual-desktop pixel coordinate `(x, y)` into Windows
+/// `SendInput` absolute virtual-desktop coordinates in `0..=65535`.
+pub fn virtual_screen_to_abs(
+    x: i32,
+    y: i32,
+    origin_x: i32,
+    origin_y: i32,
+    width: i32,
+    height: i32,
+) -> (i32, i32) {
+    let w = (width - 1).max(1) as i64;
+    let h = (height - 1).max(1) as i64;
+    let rx = (x as i64 - origin_x as i64).clamp(0, w);
+    let ry = (y as i64 - origin_y as i64).clamp(0, h);
+    let abs_x = ((rx * 65535 + w / 2) / w) as i32;
+    let abs_y = ((ry * 65535 + h / 2) / h) as i32;
+    (abs_x, abs_y)
 }
 
 /// Keep only pixels that fall inside `windows`; paint everything else black.
@@ -41,7 +61,9 @@ pub fn composite_private(
     }
 }
 
-/// Aspect-preserving scale so the long edge is at most `max_edge`.
+/// Aspect-preserving bilinear scale so the long edge is at most `max_edge`.
+/// Keeps small UI text readable instead of dropping rows/columns like
+/// nearest-neighbor sampling.
 pub fn scale_to_max_edge(
     pixels: &[u8],
     width: u32,
@@ -59,13 +81,40 @@ pub fn scale_to_max_edge(
     let nw = ((width as f32) * scale).round().max(1.0) as u32;
     let nh = ((height as f32) * scale).round().max(1.0) as u32;
     let mut out = vec![0u8; (nw * nh * 4) as usize];
+    let x_ratio = width as f32 / nw as f32;
+    let y_ratio = height as f32 / nh as f32;
+    let max_x = width - 1;
+    let max_y = height - 1;
     for y in 0..nh {
-        let sy = (y * height / nh).min(height - 1);
+        let src_y = ((y as f32 + 0.5) * y_ratio - 0.5).clamp(0.0, max_y as f32);
+        let y0 = src_y.floor() as u32;
+        let y1 = (y0 + 1).min(max_y);
+        let wy = src_y - y0 as f32;
+        let wy0 = 1.0 - wy;
         for x in 0..nw {
-            let sx = (x * width / nw).min(width - 1);
-            let src = ((sy * width + sx) * 4) as usize;
+            let src_x = ((x as f32 + 0.5) * x_ratio - 0.5).clamp(0.0, max_x as f32);
+            let x0 = src_x.floor() as u32;
+            let x1 = (x0 + 1).min(max_x);
+            let wx = src_x - x0 as f32;
+            let wx0 = 1.0 - wx;
+
+            let i00 = ((y0 * width + x0) * 4) as usize;
+            let i10 = ((y0 * width + x1) * 4) as usize;
+            let i01 = ((y1 * width + x0) * 4) as usize;
+            let i11 = ((y1 * width + x1) * 4) as usize;
             let dst = ((y * nw + x) * 4) as usize;
-            out[dst..dst + 4].copy_from_slice(&pixels[src..src + 4]);
+
+            let w00 = wx0 * wy0;
+            let w10 = wx * wy0;
+            let w01 = wx0 * wy;
+            let w11 = wx * wy;
+            for c in 0..4 {
+                let v = pixels[i00 + c] as f32 * w00
+                    + pixels[i10 + c] as f32 * w10
+                    + pixels[i01 + c] as f32 * w01
+                    + pixels[i11 + c] as f32 * w11;
+                out[dst + c] = v.round().clamp(0.0, 255.0) as u8;
+            }
         }
     }
     (nw, nh, out)
@@ -103,5 +152,39 @@ mod tests {
         assert_eq!(w, 1920);
         assert_eq!(h, 960);
         assert_eq!(out.len(), 1920 * 960 * 4);
+    }
+
+    #[test]
+    fn scale_uses_bilinear_averaging_for_sharp_downscales() {
+        // 4x2 checkerboard of black (0) and white (200) scaled to 2x1 should average to ~100.
+        let mut pixels = vec![0u8; 4 * 2 * 4];
+        for y in 0..2 {
+            for x in 0..4 {
+                let v = if (x + y) % 2 == 0 { 200 } else { 0 };
+                let idx = (y * 4 + x) * 4;
+                pixels[idx..idx + 4].copy_from_slice(&[v, v, v, 255]);
+            }
+        }
+        let (w, h, out) = scale_to_max_edge(&pixels, 4, 2, 2);
+        assert_eq!((w, h), (2, 1));
+        assert_eq!(out[0], 100);
+        assert_eq!(out[4], 100);
+    }
+
+    #[test]
+    fn virtual_screen_abs_maps_corners_and_negative_origins() {
+        assert_eq!(virtual_screen_to_abs(0, 0, 0, 0, 1920, 1080), (0, 0));
+        assert_eq!(
+            virtual_screen_to_abs(1919, 1079, 0, 0, 1920, 1080),
+            (65535, 65535)
+        );
+        // Multi-monitor with left monitor at x = -1920..0 and primary at 0..1920
+        assert_eq!(virtual_screen_to_abs(-1920, 0, -1920, 0, 3840, 1080), (0, 0));
+        assert_eq!(
+            virtual_screen_to_abs(1919, 1079, -1920, 0, 3840, 1080),
+            (65535, 65535)
+        );
+        let (mid_x, _) = virtual_screen_to_abs(0, 540, -1920, 0, 3840, 1080);
+        assert!((mid_x - 32776).abs() <= 20, "unexpected mid_x={mid_x}");
     }
 }

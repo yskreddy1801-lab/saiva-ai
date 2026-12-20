@@ -36,6 +36,7 @@ struct StepResult {
     commands: usize,
     failures: Vec<String>,
     rejected: Vec<String>,
+    clicks: Vec<(i32, i32)>,
 }
 
 /// Unambiguous local reflexes (`stop`, `pause`, `resume`, `confirm`,
@@ -383,6 +384,9 @@ where
     Fut: std::future::Future<Output = Result<BrainStream, BrainError>>,
 {
     let mut history: Vec<String> = Vec::new();
+    let mut tried_clicks: Vec<(i32, i32)> = Vec::new();
+    let mut last_step_clicks: Vec<(i32, i32)> = Vec::new();
+    let mut last_fingerprint: Option<u64> = None;
     let cloud_brain = is_cloud_provider(brain_spec);
     for step in 1..=MAX_STEPS {
         if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
@@ -445,6 +449,20 @@ where
         } else {
             observe_screen(backends)
         };
+        let current_fp = observation_fingerprint(
+            &observation,
+            step_app.as_deref(),
+            step_title.as_deref(),
+        );
+        if step > 1 && !last_step_clicks.is_empty() && last_fingerprint == Some(current_fp) {
+            if let Some(&(cx, cy)) = last_step_clicks.last() {
+                history.push(format!(
+                    "Warning: Step {} click at ({cx},{cy}) did not change the screen — do NOT click ({cx},{cy}) again; pick the matching element from the accessibility list, adjust coordinates to the exact visible control, or use a keyboard shortcut.",
+                    step - 1
+                ));
+            }
+        }
+        last_fingerprint = Some(current_fp);
         let fg_hint = foreground_app_hint(
             step_app.as_deref(),
             step_title.as_deref(),
@@ -463,6 +481,18 @@ where
         for report in &log.reports[before..] {
             history.push(format!("Step {step} executed: {}", report.detail));
         }
+        for &(cx, cy) in &result.clicks {
+            if tried_clicks
+                .iter()
+                .any(|&(px, py)| (px - cx).abs() <= 6 && (py - cy).abs() <= 6)
+            {
+                history.push(format!(
+                    "Warning: click at ({cx},{cy}) repeats an earlier coordinate in this turn — do NOT click ({cx},{cy}) again; choose a different accessibility element or keyboard shortcut."
+                ));
+            }
+            tried_clicks.push((cx, cy));
+        }
+        last_step_clicks = result.clicks.clone();
         for failure in &result.failures {
             let entry = format!("Step {step} failed: {failure}");
             history.push(entry.clone());
@@ -476,9 +506,10 @@ where
         if result.interrupted {
             break;
         }
-        // A failed action is fed back to the planner so it can recover on the
-        // next observation, even if the planner also emitted done.
-        let recoverable = result.failed || !result.rejected.is_empty();
+        // A failed command is fed back to the planner so it can recover even
+        // if it also emitted done. Rejected prose lines only trigger another
+        // step when the planner has not already finished with done.
+        let recoverable = result.failed || (!result.rejected.is_empty() && !result.done);
         if !recoverable && (result.done || !result.acted) {
             break;
         }
@@ -614,30 +645,97 @@ pub fn screen_labels_hint(backends: &mut DesktopBackends) -> String {
     format_labels(&nodes)
 }
 
+fn observation_fingerprint(obs: &Observation, app: Option<&str>, title: Option<&str>) -> u64 {
+    let mut h: u64 = 0xcbf29ce484222325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= b as u64;
+            *h = h.wrapping_mul(0x100000001b3);
+        }
+    };
+    if let Some(a) = app {
+        mix(&mut h, a.as_bytes());
+    }
+    mix(&mut h, b"|");
+    if let Some(t) = title {
+        mix(&mut h, t.as_bytes());
+    }
+    mix(&mut h, b"|");
+    mix(&mut h, obs.hint.as_bytes());
+    mix(&mut h, b"|");
+    if let Some(jpeg) = &obs.jpeg {
+        mix(&mut h, &(jpeg.len() as u64).to_le_bytes());
+        // Sample evenly across the JPEG so even large frames hash in microseconds.
+        let step = (jpeg.len() / 256).max(1);
+        for &b in jpeg.iter().step_by(step) {
+            h ^= b as u64;
+            h = h.wrapping_mul(0x100000001b3);
+        }
+    }
+    h
+}
+
+fn is_interactive_role(role: &str) -> bool {
+    matches!(
+        role.trim(),
+        "Button"
+            | "Edit"
+            | "TabItem"
+            | "ListItem"
+            | "MenuItem"
+            | "Hyperlink"
+            | "CheckBox"
+            | "RadioButton"
+            | "ComboBox"
+            | "TreeItem"
+            | "SplitButton"
+            | "DataItem"
+            | "Document"
+    )
+}
+
 pub fn format_labels(nodes: &[saiva_core::AccessibilityNode]) -> String {
-    let mut labels: Vec<String> = Vec::new();
+    let mut interactive: Vec<String> = Vec::new();
+    let mut passive: Vec<String> = Vec::new();
     for node in nodes {
         if node.is_password {
             continue;
         }
-        let name = node.name.trim();
-        if name.is_empty() || name.chars().count() > 80 {
+        let raw_name = node.name.trim();
+        if raw_name.is_empty() {
             continue;
         }
         let (bx, by, bw, bh) = node.bounds;
+        if bw <= 0 || bh <= 0 {
+            continue;
+        }
+        let name = clip(raw_name, 80);
         let (cx, cy) = (bx + bw / 2, by + bh / 2);
-        let entry = if node.role.trim().is_empty() {
+        let role = node.role.trim();
+        let entry = if role.is_empty() {
             format!("#{} {} @ ({cx},{cy})", node.id, name)
         } else {
-            format!("#{} {} ({}) @ ({cx},{cy})", node.id, name, node.role.trim())
+            format!("#{} {} ({}) @ ({cx},{cy})", node.id, name, role)
         };
-        if !labels.iter().any(|l| l == &entry) {
-            labels.push(entry);
+        let bucket = if is_interactive_role(role) {
+            &mut interactive
+        } else {
+            &mut passive
+        };
+        if !bucket.iter().any(|l| l == &entry) {
+            bucket.push(entry);
         }
+    }
+    let mut labels = interactive;
+    for item in passive {
         if labels.len() >= 120 {
             break;
         }
+        if !labels.iter().any(|l| l == &item) {
+            labels.push(item);
+        }
     }
+    labels.truncate(120);
     if labels.is_empty() {
         String::new()
     } else {
@@ -681,6 +779,9 @@ fn apply_outcome(
                     }
                     if action {
                         result.acted = true;
+                    }
+                    if let Command::Click { x, y, .. } = cmd {
+                        result.clicks.push((x, y));
                     }
                     if report.outcome == ExecOutcome::WaitingConfirm {
                         result.interrupted = true;
@@ -1048,5 +1149,111 @@ mod tests {
                 && e.outcome == saiva_core::AuditOutcome::Denied
                 && e.window_title.as_deref() == Some("[REDACTED]")
         }));
+    }
+
+    #[test]
+    fn format_labels_prioritizes_interactive_controls_skips_zero_bounds_and_clips_long_names() {
+        let long_chat = "Vani Korivi, 2 unread messages, Yesterday 5:30 PM, Hey please check the deployment status for today";
+        let nodes = vec![
+            saiva_core::AccessibilityNode {
+                id: 1,
+                name: "Microsoft Teams".into(),
+                role: "Window".into(),
+                is_password: false,
+                enabled: true,
+                bounds: (0, 0, 1920, 1080),
+            },
+            saiva_core::AccessibilityNode {
+                id: 2,
+                name: "Hidden".into(),
+                role: "Button".into(),
+                is_password: false,
+                enabled: true,
+                bounds: (10, 10, 0, 0),
+            },
+            saiva_core::AccessibilityNode {
+                id: 3,
+                name: "Unread".into(),
+                role: "CheckBox".into(),
+                is_password: false,
+                enabled: true,
+                bounds: (120, 160, 60, 28),
+            },
+            saiva_core::AccessibilityNode {
+                id: 4,
+                name: long_chat.into(),
+                role: "ListItem".into(),
+                is_password: false,
+                enabled: true,
+                bounds: (100, 220, 260, 56),
+            },
+        ];
+        let hint = format_labels(&nodes);
+        assert!(!hint.contains("Hidden"), "zero-size node should be omitted");
+        assert!(hint.contains("#3 Unread (CheckBox) @ (150,174)"));
+        assert!(hint.contains("#4 Vani Korivi"), "long chat item should be clipped, not dropped");
+        assert!(hint.contains("..."));
+        let idx_unread = hint.find("#3 Unread").unwrap();
+        let idx_window = hint.find("#1 Microsoft Teams").unwrap();
+        assert!(idx_unread < idx_window, "interactive controls must appear before passive Window/Text nodes");
+    }
+
+    #[tokio::test]
+    async fn unchanged_screen_after_click_warns_planner_not_to_repeat_coordinate() {
+        let mut session = Session::new(ExecutionMode::Drive);
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        let mut log = TurnLog::default();
+        let mut prompts: Vec<String> = Vec::new();
+        let mut call = 0usize;
+        run_observed_loop(
+            "openai:gpt-4.1",
+            &mut session,
+            &mut backends,
+            "Select unread.",
+            "",
+            &mut log,
+            |prompt, _hint, _jpeg| {
+                prompts.push(prompt);
+                call += 1;
+                async move {
+                    if call == 1 {
+                        Ok(stream_of("click 263 177\n"))
+                    } else {
+                        Ok(stream_of("click 150 174\ndone\n"))
+                    }
+                }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(call, 2);
+        assert!(
+            prompts[1].contains("did not change the screen") && prompts[1].contains("do NOT click (263,177) again"),
+            "step 2 prompt should warn about unchanged screen after click: {}",
+            prompts[1]
+        );
+    }
+
+    #[tokio::test]
+    async fn rejected_prose_with_done_stops_instead_of_looping_six_times() {
+        let mut session = Session::new(ExecutionMode::Drive);
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        let mut log = TurnLog::default();
+        let mut calls = 0usize;
+        run_observed_loop(
+            "openai:gpt-4.1",
+            &mut session,
+            &mut backends,
+            "Select unread.",
+            "",
+            &mut log,
+            |_prompt, _hint, _jpeg| {
+                calls += 1;
+                async move { Ok(stream_of("I see no unread messages.\ndone\n")) }
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(calls, 1, "should not loop 6x when planner emitted done alongside a rejected line");
     }
 }
