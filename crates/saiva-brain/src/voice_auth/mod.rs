@@ -20,9 +20,12 @@ pub use audio_prep::{
 pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintMatch, VoiceprintStore};
 
 /// Default ONNX cosine threshold. Calibrated on real microphone audio from the
-/// enrolled owner (near-miss attempts scored 0.55-0.64) against Windows TTS
-/// David/Zira impostors (at most 0.31).
-pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.50;
+/// enrolled owner: short (~1 s) quiet-mic attempts on 21 Dec scored 0.29-0.48
+/// and were wrongly rejected at 0.50, while the accepted "Open Microsoft Edge"
+/// turn scored about 0.56. Windows TTS David/Zira impostors score at most 0.18
+/// on full clips and 0.22 on short cuts once the noise enrollment sample is
+/// ignored. 0.27 accepts the owner's attempts and keeps TTS rejected.
+pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.27;
 pub const DEFAULT_SPECTRAL_VOICE_AUTH_THRESHOLD: f32 = 0.86;
 pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 700;
 pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;

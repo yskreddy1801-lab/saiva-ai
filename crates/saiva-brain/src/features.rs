@@ -341,4 +341,56 @@ mod tests {
         assert_eq!(feat.len(), 128 * frames);
         assert!(frames > 50);
     }
+
+
+    #[test]
+    fn speaker_fbank_is_gain_invariant_for_quiet_mic_audio() {
+        // Voiced harmonic signal with a little aspiration noise, at a normal
+        // level and scaled down to a quiet microphone (~-35 dBFS). CMN removes
+        // the log-energy offset, so the speaker features stay the same apart
+        // from a few spectral-valley bins affected by int16 quantization.
+        let n = 16_000 * 3 / 2;
+        let mut seed = 7u32;
+        let mut noise: Vec<f32> = (0..n)
+            .map(|_| {
+                seed = seed.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (seed >> 8) as f32 / (1u32 << 24) as f32 - 0.5
+            })
+            .collect();
+        for i in (1..n - 1).rev() {
+            noise[i] = (noise[i - 1] + noise[i] + noise[i + 1]) / 3.0;
+        }
+        let base: Vec<f32> = (0..n)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
+                let harm: f32 = (1..=30)
+                    .map(|h| {
+                        (2.0 * std::f32::consts::PI * 120.0 * h as f32 * t).sin() / h as f32
+                    })
+                    .sum();
+                env * (harm + 0.15 * noise[i])
+            })
+            .collect();
+        let peak = base.iter().fold(0.0f32, |m, v| m.max(v.abs()));
+        let normal: Vec<i16> = base.iter().map(|v| (v / peak * 18_000.0) as i16).collect();
+        let rms = |x: &[i16]| {
+            (x.iter().map(|&v| (v as f64) * (v as f64)).sum::<f64>() / x.len() as f64).sqrt()
+        };
+        let target_rms = 32768.0 * 10f64.powf(-35.0 / 20.0);
+        let g = target_rms / rms(&normal);
+        let quiet: Vec<i16> = normal.iter().map(|&v| (v as f64 * g).round() as i16).collect();
+        let quiet_db = 20.0 * (rms(&quiet) / 32768.0).log10();
+        assert!((quiet_db + 35.0).abs() < 0.5, "quiet rms {quiet_db} dBFS");
+        let (a, fa) = fbank_80(&normal);
+        let (b, fb) = fbank_80(&quiet);
+        assert_eq!(fa, fb);
+        let mut diffs: Vec<f32> = a.iter().zip(b.iter()).map(|(x, y)| (x - y).abs()).collect();
+        diffs.sort_by(|x, y| x.partial_cmp(y).unwrap());
+        let median = diffs[diffs.len() / 2];
+        let p99 = diffs[diffs.len() * 99 / 100];
+        assert!(median < 0.02, "quiet-mic fbank median diff {median}");
+        assert!(p99 < 0.25, "quiet-mic fbank p99 diff {p99}");
+    }
+
 }

@@ -143,7 +143,11 @@ pub fn trim_silence(pcm: &[i16]) -> Vec<i16> {
 
 /// Minimum cosine similarity between an enrollment sample and at least one
 /// other enrollment sample of the same speaker.
-pub const ENROLL_CONSISTENCY_MIN: f32 = 0.40;
+/// Only true outliers (noise bursts, non-speech, another voice) fall below
+/// this. The same speaker recorded in another language (for example English
+/// and Telugu enrollment phrases) can have pairwise cosine around 0.35-0.55,
+/// so those samples must be kept.
+pub const ENROLL_CONSISTENCY_MIN: f32 = 0.25;
 
 /// Indices of enrollment samples that are consistent with the others.
 ///
@@ -226,5 +230,36 @@ mod tests {
         assert_eq!(keep, vec![1, 2]);
         let keep_all = consistent_enrollment_indices(&[vec![1.0, 0.0], vec![0.9, 0.1]]);
         assert_eq!(keep_all, vec![0, 1]);
+    }
+
+    /// Unit vector whose cosine with [1, 0, 0] is c.
+    fn at_cos(c: f32) -> Vec<f32> {
+        vec![c, (1.0 - c * c).sqrt(), 0.0]
+    }
+
+    #[test]
+    fn mixed_language_same_speaker_samples_are_kept() {
+        // English enrollment phrases agree strongly; a Telugu phrase from the
+        // same speaker may only reach ~0.35-0.55 against the English ones.
+        let en_a = vec![1.0f32, 0.0, 0.0];
+        let en_b = at_cos(0.63);
+        let te_a = at_cos(0.36);
+        let te_b = at_cos(0.45);
+        let keep = consistent_enrollment_indices(&[en_a.clone(), en_b, te_a, te_b]);
+        assert_eq!(keep, vec![0, 1, 2, 3]);
+        // Two samples, one English and one Telugu, at 0.35: neither is dropped.
+        let keep_two = consistent_enrollment_indices(&[en_a, at_cos(0.35)]);
+        assert_eq!(keep_two, vec![0, 1]);
+    }
+
+    #[test]
+    fn noise_sample_below_quarter_similarity_is_still_dropped() {
+        let a = vec![1.0f32, 0.0, 0.0];
+        let b = at_cos(0.63);
+        // Orthogonal to both speech samples (cosine 0), like enrollment sample 0 (~0.05).
+        let noise = vec![0.0f32, 0.0, 1.0];
+        let keep = consistent_enrollment_indices(&[noise, a, b]);
+        assert_eq!(keep, vec![1, 2]);
+        assert!(ENROLL_CONSISTENCY_MIN <= 0.25);
     }
 }

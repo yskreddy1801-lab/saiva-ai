@@ -448,15 +448,16 @@ fn spectral_v2_is_68_dim_and_not_c0_dominated() {
 #[test]
 fn onnx_default_threshold_is_calibrated_and_env_override_wins() {
     assert!(
-        (DEFAULT_VOICE_AUTH_THRESHOLD - 0.50).abs() < 1e-6,
-        "ONNX default threshold should be 0.50, got {DEFAULT_VOICE_AUTH_THRESHOLD}"
+        (DEFAULT_VOICE_AUTH_THRESHOLD - 0.27).abs() < 1e-6,
+        "ONNX default threshold should be 0.27, got {DEFAULT_VOICE_AUTH_THRESHOLD}"
     );
-    // Real owner audio scored >= 0.55 before the fix; TTS impostors <= 0.31.
-    let owner_near_miss = 0.551f32;
-    let impostor_max = 0.311f32;
+    // Short quiet owner attempts scored 0.292-0.483; TTS impostors <= 0.222
+    // (short cuts) after the noise enrollment sample is ignored.
+    let owner_near_miss = 0.292f32;
+    let impostor_max = 0.222f32;
     assert!(owner_near_miss > DEFAULT_VOICE_AUTH_THRESHOLD);
     assert!(impostor_max < DEFAULT_VOICE_AUTH_THRESHOLD);
-    assert!(DEFAULT_VOICE_AUTH_THRESHOLD - impostor_max >= 0.15);
+    assert!(DEFAULT_VOICE_AUTH_THRESHOLD - impostor_max >= 0.04);
 }
 
 #[test]
@@ -568,4 +569,51 @@ fn rejected_dump_child_body() {
     let impostor = vec![15_000i16; (SAMPLE_RATE_HZ as usize * 3) / 2];
     let decision = auth.verify(&impostor, Instant::now());
     assert!(!decision.is_accepted());
+}
+
+#[test]
+fn mixed_language_enrollment_samples_still_match_owner() {
+    // English (e0, e1) and Telugu (t) phrases of the same speaker. Cross-lingual
+    // same-speaker cosine can be ~0.35-0.55, which the old 0.40 cutoff could drop.
+    let e0 = vec![1.0f32, 0.0, 0.0, 0.0];
+    let e1 = vec![0.63f32, 0.7765, 0.0, 0.0];
+    let t = vec![0.38f32, 0.10, 0.9196, 0.0];
+    let mut store = VoiceprintStore::new();
+    store
+        .enroll_with_meta(
+            "Sai",
+            SpeakerRole::Owner,
+            vec![e0, e1, t.clone()],
+            Some("onnx"),
+            Some(1),
+        )
+        .unwrap();
+    // A Telugu probe close to the Telugu enrollment sample must match through it.
+    let probe_te = vec![0.40f32, 0.08, 0.91, 0.05];
+    let (_, score_te) = store.match_embedding(&probe_te).unwrap();
+    assert!(
+        score_te >= DEFAULT_VOICE_AUTH_THRESHOLD,
+        "Telugu owner probe should match the Telugu enrollment sample, got {score_te}"
+    );
+    let impostor = vec![0.0f32, 0.0, 0.1, 0.995];
+    let (_, score_imp) = store.match_embedding(&impostor).unwrap();
+    assert!(
+        score_imp < DEFAULT_VOICE_AUTH_THRESHOLD,
+        "impostor {score_imp}"
+    );
+}
+
+#[test]
+fn short_quiet_owner_scores_pass_default_threshold_and_tts_does_not() {
+    // Scores measured on 21 Dec against the enrolled profile (noise sample ignored).
+    let owner_rejected = [0.472f32, 0.360, 0.453, 0.410, 0.292, 0.483, 0.324, 0.435];
+    for s in owner_rejected {
+        assert!(s >= DEFAULT_VOICE_AUTH_THRESHOLD, "owner attempt {s} rejected");
+    }
+    let tts = [0.180f32, 0.055, 0.115, -0.019, -0.056, -0.071, 0.222];
+    for s in tts {
+        assert!(s < DEFAULT_VOICE_AUTH_THRESHOLD, "TTS impostor {s} accepted");
+    }
+    // The 0.069 rejection had almost no similarity and stays rejected.
+    assert!(0.069f32 < DEFAULT_VOICE_AUTH_THRESHOLD);
 }
