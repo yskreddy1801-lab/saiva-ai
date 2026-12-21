@@ -7,10 +7,11 @@ use saiva_core::{CoreError, InputDriver};
 use saiva_protocol::{MouseButton, SYNTHETIC_INPUT_MARKER};
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, WPARAM};
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_KEYUP,
-    KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP,
-    MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP, MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK, MOUSEEVENTF_WHEEL, MOUSEEVENTF_HWHEEL, MOUSEINPUT,
-    VIRTUAL_KEY,
+    SendInput, INPUT, INPUT_0, INPUT_KEYBOARD, INPUT_MOUSE, KEYBDINPUT, KEYEVENTF_EXTENDEDKEY,
+    KEYEVENTF_KEYUP, KEYEVENTF_UNICODE, MOUSEEVENTF_ABSOLUTE, MOUSEEVENTF_HWHEEL,
+    MOUSEEVENTF_LEFTDOWN, MOUSEEVENTF_LEFTUP, MOUSEEVENTF_MIDDLEDOWN, MOUSEEVENTF_MIDDLEUP,
+    MOUSEEVENTF_MOVE, MOUSEEVENTF_RIGHTDOWN, MOUSEEVENTF_RIGHTUP, MOUSEEVENTF_VIRTUALDESK,
+    MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
@@ -87,17 +88,39 @@ impl InputDriver for WindowsInput {
     }
 
     fn press_keys(&mut self, keys: &[String]) -> Result<(), CoreError> {
+        let mut vks = Vec::with_capacity(keys.len());
         for key in keys {
-            send_vk(vk_from_name(key), false)?;
+            let vk = vk_from_name(key);
+            if vk == 0 {
+                return Err(CoreError::Backend(format!("unknown key name: {key}")));
+            }
+            vks.push(vk);
         }
-        for key in keys.iter().rev() {
-            send_vk(vk_from_name(key), true)?;
+        for (idx, &vk) in vks.iter().enumerate() {
+            send_vk(vk, false)?;
+            // Brief pacing between modifiers and the target key so Windows shell
+            // shortcuts (Win+Up, Win+E, Alt+Left, Ctrl+L) register reliably.
+            if idx + 1 < vks.len() {
+                thread::sleep(Duration::from_millis(15));
+            }
+        }
+        thread::sleep(Duration::from_millis(15));
+        for &vk in vks.iter().rev() {
+            send_vk(vk, true)?;
+        }
+        let settle_ms = post_key_settle_ms(keys);
+        if settle_ms > 0 {
+            thread::sleep(Duration::from_millis(settle_ms));
         }
         Ok(())
     }
 
     fn hold_key(&mut self, key: &str) -> Result<(), CoreError> {
-        send_vk(vk_from_name(key), false)?;
+        let vk = vk_from_name(key);
+        if vk == 0 {
+            return Err(CoreError::Backend(format!("unknown key name: {key}")));
+        }
+        send_vk(vk, false)?;
         if !self.held.iter().any(|k| k == key) {
             self.held.push(key.to_string());
         }
@@ -105,7 +128,11 @@ impl InputDriver for WindowsInput {
     }
 
     fn release_key(&mut self, key: &str) -> Result<(), CoreError> {
-        send_vk(vk_from_name(key), true)?;
+        let vk = vk_from_name(key);
+        if vk == 0 {
+            return Err(CoreError::Backend(format!("unknown key name: {key}")));
+        }
+        send_vk(vk, true)?;
         self.held.retain(|k| k != key);
         Ok(())
     }
@@ -293,19 +320,34 @@ fn send_unicode(unit: u16, up: bool) -> Result<(), CoreError> {
     Ok(())
 }
 
+fn is_extended_vk(vk: u16) -> bool {
+    matches!(
+        vk,
+        0x5B // VK_LWIN
+            | 0x5C // VK_RWIN
+            | 0x21..=0x28 // PRIOR, NEXT, END, HOME, LEFT, UP, RIGHT, DOWN
+            | 0x2D // VK_INSERT
+            | 0x2E // VK_DELETE
+    )
+}
+
 fn send_vk(vk: u16, up: bool) -> Result<(), CoreError> {
     unsafe {
+        let mut flags = if is_extended_vk(vk) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            Default::default()
+        };
+        if up {
+            flags |= KEYEVENTF_KEYUP;
+        }
         let input = INPUT {
             r#type: INPUT_KEYBOARD,
             Anonymous: INPUT_0 {
                 ki: KEYBDINPUT {
                     wVk: VIRTUAL_KEY(vk),
                     wScan: 0,
-                    dwFlags: if up {
-                        KEYEVENTF_KEYUP
-                    } else {
-                        Default::default()
-                    },
+                    dwFlags: flags,
                     time: 0,
                     dwExtraInfo: SYNTHETIC_INPUT_MARKER,
                 },
@@ -318,22 +360,134 @@ fn send_vk(vk: u16, up: bool) -> Result<(), CoreError> {
     Ok(())
 }
 
-fn vk_from_name(name: &str) -> u16 {
-    match name.to_ascii_lowercase().as_str() {
-        "ctrl" => 0x11,
-        "alt" => 0x12,
-        "shift" => 0x10,
-        "win" => 0x5B,
-        "enter" => 0x0D,
-        "esc" => 0x1B,
+/// Smart inter-action settle delay after key presses so shell surfaces (Start
+/// Menu, Run dialog, Explorer, browser address bar) finish opening before the
+/// next action in a CUA batch fires.
+pub fn post_key_settle_ms(keys: &[String]) -> u64 {
+    let norm: Vec<String> = keys
+        .iter()
+        .map(|k| k.trim().to_ascii_lowercase())
+        .collect();
+    if norm.len() == 1 {
+        return match norm[0].as_str() {
+            "win" | "lwin" | "super" | "meta" | "cmd" | "command" => 350,
+            "enter" | "return" => 100,
+            "tab" | "up" | "down" | "left" | "right" | "arrowup" | "arrowdown" | "arrowleft"
+            | "arrowright" | "esc" | "escape" => 40,
+            _ => 25,
+        };
+    }
+    let has = |k: &str| norm.iter().any(|x| x == k);
+    let has_win = has("win") || has("lwin") || has("super") || has("meta") || has("cmd");
+    let has_alt = has("alt") || has("menu") || has("option");
+    let has_ctrl = has("ctrl") || has("control");
+    if has_win && (has("r") || has("e")) {
+        return 400;
+    }
+    if (has_alt || has_win) && has("tab") {
+        return 250;
+    }
+    if (has_ctrl && (has("l") || has("t") || has("n")))
+        || (has_alt && (has("d") || has("space")))
+    {
+        return 150;
+    }
+    40
+}
+
+pub fn vk_from_name(name: &str) -> u16 {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "ctrl" | "control" | "lctrl" | "rctrl" => 0x11,
+        "alt" | "menu" | "option" | "lalt" | "ralt" => 0x12,
+        "shift" | "lshift" | "rshift" => 0x10,
+        "win" | "lwin" | "windows" | "super" | "meta" | "cmd" | "command" => 0x5B,
+        "rwin" => 0x5C,
+        "enter" | "return" | "kp_enter" => 0x0D,
+        "esc" | "escape" => 0x1B,
         "tab" => 0x09,
-        "space" => 0x20,
-        "backspace" => 0x08,
-        "delete" => 0x2E,
-        other if other.len() == 1 => other.chars().next().unwrap().to_ascii_uppercase() as u16,
+        "space" | " " => 0x20,
+        "backspace" | "back" => 0x08,
+        "delete" | "del" => 0x2E,
+        "insert" | "ins" => 0x2D,
+        "left" | "arrowleft" => 0x25,
+        "up" | "arrowup" => 0x26,
+        "right" | "arrowright" => 0x27,
+        "down" | "arrowdown" => 0x28,
+        "home" => 0x24,
+        "end" => 0x23,
+        "pageup" | "page_up" | "pgup" | "prior" => 0x21,
+        "pagedown" | "page_down" | "pgdn" | "next" => 0x22,
+        "capslock" | "caps_lock" => 0x14,
+        "printscreen" | "prtsc" | "snapshot" => 0x2C,
+        "f1" => 0x70,
+        "f2" => 0x71,
+        "f3" => 0x72,
+        "f4" => 0x73,
+        "f5" => 0x74,
+        "f6" => 0x75,
+        "f7" => 0x76,
+        "f8" => 0x77,
+        "f9" => 0x78,
+        "f10" => 0x79,
+        "f11" => 0x7A,
+        "f12" => 0x7B,
+        "minus" | "-" => 0xBD,
+        "equal" | "equals" | "plus" | "=" => 0xBB,
+        "comma" | "," => 0xBC,
+        "period" | "dot" | "." => 0xBE,
+        "slash" | "/" => 0xBF,
+        "backslash" | "\\" => 0xDC,
+        "semicolon" | ";" => 0xBA,
+        "quote" | "apostrophe" | "'" => 0xDE,
+        "bracketleft" | "[" => 0xDB,
+        "bracketright" | "]" => 0xDD,
+        "grave" | "backquote" => 0xC0,
+        other if other.len() == 1 => {
+            let ch = other.chars().next().unwrap();
+            if ch.is_ascii_alphanumeric() {
+                ch.to_ascii_uppercase() as u16
+            } else {
+                0
+            }
+        }
         _ => 0,
     }
 }
 
 #[allow(dead_code)]
 fn _hwnd(_: HWND) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn vk_from_name_maps_arrows_escape_navigation_and_function_keys() {
+        assert_eq!(vk_from_name("up"), 0x26);
+        assert_eq!(vk_from_name("down"), 0x28);
+        assert_eq!(vk_from_name("left"), 0x25);
+        assert_eq!(vk_from_name("right"), 0x27);
+        assert_eq!(vk_from_name("escape"), 0x1B);
+        assert_eq!(vk_from_name("esc"), 0x1B);
+        assert_eq!(vk_from_name("home"), 0x24);
+        assert_eq!(vk_from_name("end"), 0x23);
+        assert_eq!(vk_from_name("pageup"), 0x21);
+        assert_eq!(vk_from_name("pagedown"), 0x22);
+        assert_eq!(vk_from_name("f4"), 0x73);
+        assert_eq!(vk_from_name("win"), 0x5B);
+        assert_eq!(vk_from_name("a"), b'A' as u16);
+        assert!(is_extended_vk(vk_from_name("up")));
+        assert!(is_extended_vk(vk_from_name("win")));
+        assert!(is_extended_vk(vk_from_name("delete")));
+        assert!(!is_extended_vk(vk_from_name("a")));
+    }
+
+    #[test]
+    fn post_key_settle_gives_start_menu_and_shell_shortcuts_time_to_open() {
+        assert!(post_key_settle_ms(&["win".into()]) >= 300);
+        assert!(post_key_settle_ms(&["win".into(), "r".into()]) >= 350);
+        assert!(post_key_settle_ms(&["win".into(), "e".into()]) >= 350);
+        assert!(post_key_settle_ms(&["alt".into(), "d".into()]) >= 120);
+        assert!(post_key_settle_ms(&["ctrl".into(), "l".into()]) >= 120);
+    }
+}

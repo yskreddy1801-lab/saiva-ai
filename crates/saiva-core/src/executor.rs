@@ -690,21 +690,33 @@ fn smooth_scroll(
     Ok(())
 }
 
+/// Maximum Manhattan pixel jitter tolerated during calm_guard before treating
+/// pointer movement as an intentional human takeover (avoids 1-3px optical
+/// mouse sensor jitter cancelling valid clicks).
+const CALM_GUARD_JITTER_PX: i32 = 8;
+
+fn pointer_moved_significantly(a: (i32, i32), b: (i32, i32)) -> bool {
+    (a.0 - b.0).abs() + (a.1 - b.1).abs() > CALM_GUARD_JITTER_PX
+}
+
 fn calm_guard(backends: &mut DesktopBackends) -> Result<(), CoreError> {
     let before = backends.input.pointer();
     thread::sleep(Duration::from_millis(CALM_GUARD_MS));
     for event in backends.hooks.poll() {
-        if matches!(
-            event,
-            TakeoverEvent::PhysicalPointer { .. }
-                | TakeoverEvent::PhysicalKey { .. }
-                | TakeoverEvent::Escape
-        ) {
-            return Err(CoreError::CalmCancelled);
+        match event {
+            TakeoverEvent::PhysicalKey { .. } | TakeoverEvent::Escape => {
+                return Err(CoreError::CalmCancelled);
+            }
+            TakeoverEvent::PhysicalPointer { x, y } => {
+                if pointer_moved_significantly(before, (x, y)) {
+                    return Err(CoreError::CalmCancelled);
+                }
+            }
+            TakeoverEvent::SyntheticIgnored => {}
         }
     }
     let after = backends.input.pointer();
-    if before != after {
+    if pointer_moved_significantly(before, after) {
         return Err(CoreError::CalmCancelled);
     }
     Ok(())
@@ -742,6 +754,8 @@ mod tests {
         )
         .expect("queued mouse bumps while Thinking must not pause");
         assert_eq!(report.outcome, ExecOutcome::Planned);
+        assert!(!pointer_moved_significantly((500, 500), (503, 502)));
+        assert!(pointer_moved_significantly((500, 500), (520, 500)));
         assert_ne!(session.state, SessionState::Paused);
     }
 

@@ -360,6 +360,7 @@ impl OpenAiStt {
         let mut fields = vec![
             ("model", self.model.clone()),
             ("response_format", "json".to_string()),
+            ("temperature", "0".to_string()),
         ];
         if let Some(prompt) = &self.prompt {
             fields.push(("prompt", prompt.clone()));
@@ -371,21 +372,29 @@ impl OpenAiStt {
     }
 
     pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, BrainError> {
-        let text = self.transcribe_wav_with_model(wav, None).await?;
-        // gpt-4o-mini-transcribe / gpt-4o-transcribe can still drift into Hindi,
-        // Urdu, Telugu, Bengali, or Malayalam scripts on Indian-accented English
-        // even when language=en is sent. Fall back once to whisper-1 (which
-        // strictly enforces <|en|> Latin decoding) whenever English was requested
-        // and the transcript is predominantly non-Latin script.
-        if self.language.as_deref() == Some("en")
-            && !self.model.eq_ignore_ascii_case("whisper-1")
-            && is_non_latin_script_drift(&text)
-        {
-            if let Ok(fallback) = self.transcribe_wav_with_model(wav, Some("whisper-1")).await {
-                if !fallback.is_empty() && !is_non_latin_script_drift(&fallback) {
+        let raw = self.transcribe_wav_with_model(wav, None).await?;
+        let text = clean_stt_transcript(&raw);
+        let english_requested = self.language.as_deref() == Some("en");
+        let drifted = english_requested
+            && (is_non_latin_script_drift(&text) || is_foreign_latin_hallucination(&text));
+        // gpt-4o-mini-transcribe / gpt-4o-transcribe can drift into Hindi,
+        // Urdu, Telugu, Malayalam, Turkish, Portuguese, or Irish on short or
+        // Indian-accented English clips even when language=en is sent. Fall back
+        // once to whisper-1 (which strictly enforces <|en|> decoding).
+        if drifted && !self.model.eq_ignore_ascii_case("whisper-1") {
+            if let Ok(fallback_raw) = self.transcribe_wav_with_model(wav, Some("whisper-1")).await {
+                let fallback = clean_stt_transcript(&fallback_raw);
+                if !fallback.is_empty()
+                    && !is_non_latin_script_drift(&fallback)
+                    && !is_foreign_latin_hallucination(&fallback)
+                {
                     return Ok(fallback);
                 }
             }
+        }
+        // Never leak obvious non-Latin script drift to the planner when English was requested.
+        if english_requested && is_non_latin_script_drift(&text) {
+            return Ok(String::new());
         }
         Ok(text)
     }
@@ -450,6 +459,154 @@ impl OpenAiStt {
         }
         Ok(text)
     }
+}
+
+/// Minimum 20 ms window RMS (PCM16) required to treat an utterance as real
+/// speech (~-42 dBFS, matching freefall's heard_speech gate). Prevents room
+/// noise or mic clicks from being sent to cloud STT and hallucinating "you".
+const MIN_SPEECH_WINDOW_RMS: f64 = 260.0;
+
+/// Returns true iff at least one 20 ms window (320 samples at 16 kHz) contains
+/// real speech energy above the silence floor.
+pub fn heard_speech(pcm16_16khz: &[i16]) -> bool {
+    const WIN: usize = 320;
+    if pcm16_16khz.is_empty() {
+        return false;
+    }
+    for chunk in pcm16_16khz.chunks(WIN) {
+        let sum: f64 = chunk.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        let rms = (sum / chunk.len() as f64).sqrt();
+        if rms >= MIN_SPEECH_WINDOW_RMS {
+            return true;
+        }
+    }
+    false
+}
+
+/// Gently normalize quiet microphone captures toward ~-4.3 dBFS (peak 20_000)
+/// with gain capped at 6.0x so soft speech is transcribed accurately without
+/// amplifying pure room noise.
+pub fn normalize_pcm_for_stt(pcm: &[i16]) -> Vec<i16> {
+    let peak = pcm
+        .iter()
+        .map(|&s| (s as i32).abs())
+        .max()
+        .unwrap_or(0) as f32;
+    if peak < 600.0 || peak >= 18_000.0 {
+        return pcm.to_vec();
+    }
+    let gain = (20_000.0 / peak).min(6.0);
+    pcm.iter()
+        .map(|&s| ((s as f32 * gain).round()).clamp(-32_767.0, 32_767.0) as i16)
+        .collect()
+}
+
+/// Strip bracketed/parenthesized non-speech tags ("[BLANK_AUDIO]", "(coughing)",
+/// music notes) and suppress classic Whisper/4o silence hallucinations ("you",
+/// "thanks for watching", "obrigado", etc.).
+pub fn clean_stt_transcript(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut bracket_depth = 0usize;
+    let mut paren_depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '[' => bracket_depth += 1,
+            ']' if bracket_depth > 0 => bracket_depth -= 1,
+            '(' => paren_depth += 1,
+            ')' if paren_depth > 0 => paren_depth -= 1,
+            '♪' | '♫' => {}
+            _ if bracket_depth == 0 && paren_depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    let collapsed = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let lowered = collapsed
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    const SILENCE_HALLUCINATIONS: &[&str] = &[
+        "you",
+        "thank you",
+        "thanks for watching",
+        "thank you for watching",
+        "please subscribe",
+        "subtitles by",
+        "mbc",
+        "obrigado",
+        "obrigada",
+    ];
+    if SILENCE_HALLUCINATIONS.contains(&lowered.as_str()) {
+        return String::new();
+    }
+    collapsed
+}
+
+/// Detect Latin-script foreign hallucinations produced by gpt-4o-transcribe on
+/// noisy Indian-English clips (e.g. Turkish "Çek de şepo", Irish "Níl ...").
+pub fn is_foreign_latin_hallucination(text: &str) -> bool {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    // Turkish/Eastern-European/Celtic diacritics that virtually never appear in
+    // English desktop commands.
+    let foreign_diacritics = trimmed
+        .chars()
+        .filter(|c| matches!(c, 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ç' | 'Ç' | 'í' | 'Í' | 'ú' | 'Ú' | 'á' | 'Á' | 'ó' | 'Ó' | 'ń' | 'ł' | 'ź' | 'ż'))
+        .count();
+    if foreign_diacritics >= 1 {
+        return true;
+    }
+    let lowered = trimmed
+        .trim_matches(|c: char| !c.is_alphanumeric())
+        .to_ascii_lowercase();
+    matches!(lowered.as_str(), "obrigado" | "obrigada" | "de nada" | "gracias")
+}
+
+fn debug_audio_enabled() -> bool {
+    for key in ["SAIVA_DEBUG_AUDIO", "SAIVA_DEBUG_FRAMES"] {
+        if let Ok(v) = std::env::var(key) {
+            let v = v.trim();
+            if v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes") {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+fn maybe_dump_debug_audio(pcm: &[i16], wav: &[u8]) {
+    if !debug_audio_enabled() {
+        return;
+    }
+    let base = std::env::var("SAIVA_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saiva"));
+    let dir = base.join("debug");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(dir.join("last_audio.wav"), wav);
+    let dur_ms = (pcm.len() as u64 * 1000) / 16_000;
+    let peak = pcm.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
+    let sum: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    let rms = if pcm.is_empty() { 0.0 } else { (sum / pcm.len() as f64).sqrt() };
+    let dbfs = if rms > 0.0 { 20.0 * (rms / 32_768.0).log10() } else { -120.0 };
+    let meta = format!(
+        "samples={}
+duration_ms={}
+peak={}
+rms={:.1}
+dbfs={:.1}
+",
+        pcm.len(),
+        dur_ms,
+        peak,
+        rms,
+        dbfs
+    );
+    let _ = std::fs::write(dir.join("last_audio.txt"), meta);
 }
 
 /// Returns true when a transcript requested in English (language=en) drifted
@@ -589,12 +746,13 @@ impl SttBackend {
                     .await
             }
             SttBackend::OpenAi(client) => {
-                if pcm16_16khz.len() < MIN_OPENAI_STT_SAMPLES {
+                if pcm16_16khz.len() < MIN_OPENAI_STT_SAMPLES || !heard_speech(pcm16_16khz) {
                     return Ok(String::new());
                 }
-                client
-                    .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
-                    .await
+                let normalized = normalize_pcm_for_stt(pcm16_16khz);
+                let wav = pcm16_to_wav(&normalized, 16_000);
+                maybe_dump_debug_audio(&normalized, &wav);
+                client.transcribe_wav(&wav).await
             }
             SttBackend::GeminiLive => Err(BrainError::Provider(
                 "Gemini Live is a duplex passthrough; use the Live session, not file STT".into(),
@@ -937,5 +1095,51 @@ mod tests {
         assert!(!is_non_latin_script_drift("Open Microsoft Teams"));
         assert!(!is_non_latin_script_drift("12345"));
         assert!(!is_non_latin_script_drift(""));
+    }
+
+    #[test]
+    fn heard_speech_rejects_silence_and_accepts_speech_level_signal() {
+        assert!(!heard_speech(&vec![0i16; 16_000]));
+        assert!(!heard_speech(&vec![50i16; 16_000]));
+        let mut clip = vec![0i16; 8_000];
+        clip.extend(vec![1_500i16; 640]);
+        assert!(heard_speech(&clip));
+    }
+
+    #[test]
+    fn normalize_pcm_boosts_quiet_speech_and_leaves_loud_or_silent_alone() {
+        let quiet = vec![2_000i16; 100];
+        let boosted = normalize_pcm_for_stt(&quiet);
+        assert!(boosted[0] >= 10_000);
+        let silent = vec![100i16; 100];
+        assert_eq!(normalize_pcm_for_stt(&silent), silent);
+        let loud = vec![25_000i16; 100];
+        assert_eq!(normalize_pcm_for_stt(&loud), loud);
+    }
+
+    #[test]
+    fn clean_stt_transcript_drops_tags_and_silence_hallucinations() {
+        assert_eq!(clean_stt_transcript("you"), "");
+        assert_eq!(clean_stt_transcript("You."), "");
+        assert_eq!(clean_stt_transcript("Obrigado."), "");
+        assert_eq!(clean_stt_transcript("[BLANK_AUDIO]"), "");
+        assert_eq!(clean_stt_transcript("(coughing) Open Microsoft Edge"), "Open Microsoft Edge");
+        assert_eq!(clean_stt_transcript("  Scroll   down ♪ "), "Scroll down");
+    }
+
+    #[test]
+    fn foreign_latin_hallucination_catches_turkish_irish_portuguese_and_keeps_english() {
+        assert!(is_foreign_latin_hallucination("Çek de şepo."));
+        assert!(is_foreign_latin_hallucination("Níl quantumise go holc duit."));
+        assert!(is_foreign_latin_hallucination("Obrigado."));
+        assert!(!is_foreign_latin_hallucination("Open Microsoft Edge."));
+        assert!(!is_foreign_latin_hallucination("Send mail to vani@snapwork.com"));
+    }
+
+    #[test]
+    fn openai_stt_sends_temperature_zero() {
+        let client = OpenAiStt::new("sk-test", "gpt-4o-transcribe").unwrap();
+        let fields = client.form_fields();
+        assert!(fields.iter().any(|(k, v)| *k == "temperature" && v == "0"));
     }
 }

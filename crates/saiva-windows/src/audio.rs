@@ -64,9 +64,10 @@ impl AudioEngine for WasapiAudio {
     }
 
     fn stop_ptt(&mut self) -> Result<Vec<i16>, CoreError> {
-        let mut captured = self.poll_capture_16k();
-        captured.append(&mut self.recording);
-        Ok(captured)
+        // poll_capture_16k() already drains the capture queue into self.recording
+        // in chronological order, so just flush once and take self.recording.
+        let _ = self.poll_capture_16k();
+        Ok(std::mem::take(&mut self.recording))
     }
 
     fn play_pcm16(&mut self, samples: &[i16]) -> Result<(), CoreError> {

@@ -95,10 +95,21 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
+/// LLKHF_INJECTED (0x10) and LLKHF_LOWER_IL_INJECTED (0x02) flags on
+/// KBDLLHOOKSTRUCT.flags. Just like mouse_event_is_synthetic, checking these
+/// prevents SaiVa's own SendInput keystrokes from looking like a physical human
+/// takeover when dwExtraInfo is stripped by a driver or OS path.
+pub fn key_event_is_synthetic(flags: u32, dw_extra_info: usize) -> bool {
+    const LLKHF_LOWER_IL_INJECTED: u32 = 0x0000_0002;
+    const LLKHF_INJECTED: u32 = 0x0000_0010;
+    dw_extra_info == SYNTHETIC_INPUT_MARKER
+        || (flags & (LLKHF_INJECTED | LLKHF_LOWER_IL_INJECTED)) != 0
+}
+
 unsafe extern "system" fn keyboard_proc(code: i32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
     if code >= 0 {
         let info = unsafe { &*(lparam.0 as *const KBDLLHOOKSTRUCT) };
-        if info.dwExtraInfo == SYNTHETIC_INPUT_MARKER {
+        if key_event_is_synthetic(info.flags.0, info.dwExtraInfo) {
             push(TakeoverEvent::SyntheticIgnored);
         } else if wparam.0 as u32 == WM_KEYDOWN || wparam.0 as u32 == WM_SYSKEYDOWN {
             if info.vkCode == 0x1B {
@@ -180,5 +191,13 @@ mod tests {
         assert!(!mouse_event_is_synthetic(0, 0));
         // Unrelated extra info from other software is not our marker.
         assert!(!mouse_event_is_synthetic(0, 0x1234));
+    }
+
+    #[test]
+    fn injected_keyboard_events_without_extra_info_are_synthetic() {
+        assert!(key_event_is_synthetic(0x10, 0));
+        assert!(key_event_is_synthetic(0x02, 0));
+        assert!(key_event_is_synthetic(0, SYNTHETIC_INPUT_MARKER));
+        assert!(!key_event_is_synthetic(0, 0));
     }
 }

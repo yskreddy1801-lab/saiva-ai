@@ -15,8 +15,8 @@ pub use embedder::OnnxSpeakerEmbedder;
 pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintStore};
 
 pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.62;
-pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 1_200;
-pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;
+pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 700;
+pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 60;
 
 #[derive(Debug, Clone)]
 pub struct VoiceAuthConfig {

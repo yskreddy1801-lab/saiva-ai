@@ -11,9 +11,9 @@ use crate::provider::BrainStream;
 use crate::router::{local_decide_addressed, RoutePlan};
 
 /// Maximum observe -> act -> re-observe iterations per user request.
-pub const MAX_STEPS: usize = 6;
+pub const MAX_STEPS: usize = 12;
 /// Time for the UI to settle after actions before the next observation.
-const SETTLE_MS: u64 = 250;
+const SETTLE_MS: u64 = 350;
 
 #[derive(Debug, Default)]
 pub struct TurnLog {

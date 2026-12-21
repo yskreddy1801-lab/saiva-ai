@@ -8,11 +8,12 @@ use std::collections::VecDeque;
 
 pub const SAMPLE_RATE_HZ: u32 = 16_000;
 pub const WINDOW_SAMPLES: usize = 160; // 10 ms
-pub const PREROLL_SAMPLES: usize = 1_280; // 80 ms
+pub const PREROLL_SAMPLES: usize = 6_400; // 400 ms (must exceed ONSET_WINDOWS so attack consonants are never clipped)
 pub const ONSET_WINDOWS: usize = 10; // 100 ms voiced
 pub const MAX_INTRA_WORD_GAP_WINDOWS: usize = 10; // 100 ms
 pub const SPECULATIVE_PAUSE_WINDOWS: usize = 28; // 280 ms
 pub const END_PAUSE_WINDOWS: usize = 70; // 700 ms
+pub const TAIL_KEEP_WINDOWS: usize = 25; // 250 ms trailing silence kept after speech end
 pub const FLOOR_MIN: f64 = 160.0;
 pub const FLOOR_MAX: f64 = 512.0;
 
@@ -132,9 +133,14 @@ impl VoiceGate {
                         });
                     }
                     if self.pause_run >= END_PAUSE_WINDOWS {
-                        events.push(VoiceGateEvent::Utterance {
-                            pcm: std::mem::take(&mut self.utterance),
-                        });
+                        let mut pcm = std::mem::take(&mut self.utterance);
+                        let trim_samples = END_PAUSE_WINDOWS
+                            .saturating_sub(TAIL_KEEP_WINDOWS)
+                            * WINDOW_SAMPLES;
+                        if pcm.len() > trim_samples + WINDOW_SAMPLES {
+                            pcm.truncate(pcm.len() - trim_samples);
+                        }
+                        events.push(VoiceGateEvent::Utterance { pcm });
                         self.phase = Phase::Idle;
                         self.voiced_run = 0;
                         self.gap_run = 0;
@@ -244,6 +250,24 @@ mod tests {
         assert!(end
             .iter()
             .any(|e| matches!(e, VoiceGateEvent::Utterance { pcm } if !pcm.is_empty())));
+    }
+
+    #[test]
+    fn preroll_preserves_leading_unvoiced_attack_before_onset() {
+        let mut gate = VoiceGate::new();
+        // 200 ms of quiet unvoiced consonant attack (below threshold) with distinct marker
+        let mut lead = vec![123i16; WINDOW_SAMPLES * 20];
+        lead.extend(tone(WINDOW_SAMPLES * (ONSET_WINDOWS + 5), 5_000));
+        lead.extend(silence(WINDOW_SAMPLES * END_PAUSE_WINDOWS));
+        let events = gate.push(&lead);
+        let utt = events.into_iter().find_map(|e| match e {
+            VoiceGateEvent::Utterance { pcm } => Some(pcm),
+            _ => None,
+        }).expect("expected Utterance");
+        assert!(
+            utt.iter().take(WINDOW_SAMPLES * 25).any(|&s| s == 123),
+            "400ms preroll must preserve leading unvoiced consonant samples before onset"
+        );
     }
 
     #[test]
