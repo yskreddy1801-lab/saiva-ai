@@ -443,3 +443,129 @@ fn spectral_v2_is_68_dim_and_not_c0_dominated() {
     let cross = saiva_brain::cosine_similarity(&v1, &v2);
     assert!(cross < 0.70, "distinct synthetic voices must separate cleanly, got {cross:.4}");
 }
+
+
+#[test]
+fn onnx_default_threshold_is_calibrated_and_env_override_wins() {
+    assert!(
+        (DEFAULT_VOICE_AUTH_THRESHOLD - 0.50).abs() < 1e-6,
+        "ONNX default threshold should be 0.50, got {DEFAULT_VOICE_AUTH_THRESHOLD}"
+    );
+    // Real owner audio scored >= 0.55 before the fix; TTS impostors <= 0.31.
+    let owner_near_miss = 0.551f32;
+    let impostor_max = 0.311f32;
+    assert!(owner_near_miss > DEFAULT_VOICE_AUTH_THRESHOLD);
+    assert!(impostor_max < DEFAULT_VOICE_AUTH_THRESHOLD);
+    assert!(DEFAULT_VOICE_AUTH_THRESHOLD - impostor_max >= 0.15);
+}
+
+#[test]
+fn outlier_enrollment_sample_is_ignored_when_matching() {
+    let mut store = VoiceprintStore::new();
+    let outlier = vec![0.0f32, 0.0, 1.0];
+    let a = vec![1.0f32, 0.0, 0.0];
+    let b = vec![0.97f32, 0.2, 0.0];
+    store
+        .enroll_with_meta(
+            "Sai",
+            SpeakerRole::Owner,
+            vec![outlier.clone(), a.clone(), b],
+            Some("onnx"),
+            Some(1),
+        )
+        .unwrap();
+    // Owner probe close to samples 1 and 2.
+    let probe = vec![0.99f32, 0.1, 0.0];
+    let (_, score) = store.match_embedding(&probe).unwrap();
+    assert!(score > 0.95, "owner score {score}");
+    // A probe resembling only the outlier sample must not be boosted by it.
+    let (_, outlier_score) = store.match_embedding(&outlier).unwrap();
+    assert!(
+        outlier_score < 0.30,
+        "outlier sample must not be used for matching, got {outlier_score}"
+    );
+}
+
+/// Mock embedder returning a fixed direction per peak band, for middleware tests.
+#[test]
+fn verify_trims_silence_padding_before_embedding() {
+    // Padded clip: 1 s silence + 1.5 s speech + 1 s silence. The mock embedder
+    // keys on peak, so identity is unchanged, but trimming must keep speech.
+    let mut clip = vec![0i16; 16_000];
+    clip.extend(synth_voice(1500, 120.0, 750.0, 2000.0));
+    clip.extend(vec![0i16; 16_000]);
+    let trimmed = saiva_brain::trim_silence(&clip);
+    assert!(trimmed.len() < clip.len());
+    assert!(trimmed.len() >= 16_000 * 3 / 2);
+    let peak = trimmed.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
+    assert!(peak < 4_000 && peak > 1_000, "speech preserved, peak {peak}");
+
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = VoiceprintStore::new();
+    store
+        .enroll("Sai", SpeakerRole::Owner, vec![vec![1.0, 0.0, 0.0, 0.0]])
+        .unwrap();
+    let mut auth = VoiceAuthMiddleware::with_embedder(
+        test_config(dir.path().join("vp.dat")),
+        store,
+        Box::new(BandMockEmbedder),
+    );
+    assert!(auth.verify(&clip, Instant::now()).is_accepted());
+}
+
+const DUMP_CHILD_ENV: &str = "SAIVA_TEST_REJECT_DUMP_CHILD";
+
+/// Runs the dump check in a separate child process so the process-wide
+/// SAIVA_RUNTIME_DIR / SAIVA_DEBUG_FRAMES variables never affect tests running
+/// in parallel in this process.
+#[test]
+fn rejected_audio_is_dumped_when_debug_frames_enabled() {
+    if std::env::var(DUMP_CHILD_ENV).is_ok() {
+        rejected_dump_child_body();
+        return;
+    }
+    let dir = tempfile::tempdir().unwrap();
+    let exe = std::env::current_exe().unwrap();
+    let output = std::process::Command::new(exe)
+        .args([
+            "--exact",
+            "rejected_audio_is_dumped_when_debug_frames_enabled",
+            "--nocapture",
+        ])
+        .env(DUMP_CHILD_ENV, "1")
+        .env("SAIVA_RUNTIME_DIR", dir.path())
+        .env("SAIVA_DEBUG_FRAMES", "1")
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "child dump test failed:
+{}
+{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    let wav = dir.path().join("debug").join("last_rejected_audio.wav");
+    let txt = dir.path().join("debug").join("last_rejected_audio.txt");
+    assert!(wav.exists(), "rejected wav should be written");
+    let meta = std::fs::read_to_string(&txt).unwrap();
+    assert!(meta.contains("reason=below_threshold"), "{meta}");
+    assert!(meta.contains("score="), "{meta}");
+    assert!(meta.contains("duration_ms=1500"), "{meta}");
+}
+
+fn rejected_dump_child_body() {
+    let mut store = VoiceprintStore::new();
+    store
+        .enroll("Sai", SpeakerRole::Owner, vec![vec![1.0, 0.0, 0.0, 0.0]])
+        .unwrap();
+    let dir = tempfile::tempdir().unwrap();
+    let mut auth = VoiceAuthMiddleware::with_embedder(
+        test_config(dir.path().join("vp.dat")),
+        store,
+        Box::new(BandMockEmbedder),
+    );
+    let impostor = vec![15_000i16; (SAMPLE_RATE_HZ as usize * 3) / 2];
+    let decision = auth.verify(&impostor, Instant::now());
+    assert!(!decision.is_accepted());
+}

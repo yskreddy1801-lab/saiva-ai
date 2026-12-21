@@ -219,12 +219,7 @@ impl VoiceprintStore {
             if profile.centroid.len() != embedding.len() {
                 continue;
             }
-            let mut score = cosine_similarity(embedding, &profile.centroid);
-            for sample in &profile.embeddings {
-                if sample.len() == embedding.len() {
-                    score = score.max(cosine_similarity(embedding, sample));
-                }
-            }
+            let score = profile_score(profile, embedding);
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((profile, score));
             }
@@ -259,12 +254,7 @@ impl VoiceprintStore {
                     continue;
                 }
             }
-            let mut score = cosine_similarity(embedding, &profile.centroid);
-            for sample in &profile.embeddings {
-                if sample.len() == embedding.len() {
-                    score = score.max(cosine_similarity(embedding, sample));
-                }
-            }
+            let score = profile_score(profile, embedding);
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((profile, score));
             }
@@ -279,6 +269,41 @@ impl VoiceprintStore {
             },
         }
     }
+}
+
+/// Score `embedding` against one enrolled profile.
+///
+/// Enrollment samples that disagree with every other sample of the same
+/// profile (for example a noise burst captured as sample 0) are ignored, and
+/// the centroid is recomputed from the consistent samples. A noise sample can
+/// otherwise match background noise or other voices and inflate impostor
+/// scores, while dragging the stored centroid away from the owner.
+fn profile_score(profile: &SpeakerProfile, embedding: &[f32]) -> f32 {
+    let samples: Vec<Vec<f32>> = profile
+        .embeddings
+        .iter()
+        .filter(|s| s.len() == embedding.len())
+        .cloned()
+        .collect();
+    let keep = crate::voice_auth::consistent_enrollment_indices(&samples);
+    let use_subset = samples.len() >= 3 && !keep.is_empty() && keep.len() < samples.len();
+    let refs: Vec<&Vec<f32>> = if use_subset {
+        keep.iter().map(|&i| &samples[i]).collect()
+    } else {
+        samples.iter().collect()
+    };
+    let mut score = if use_subset {
+        let owned: Vec<Vec<f32>> = refs.iter().map(|s| (*s).clone()).collect();
+        cosine_similarity(embedding, &compute_centroid(&owned))
+    } else if profile.centroid.len() == embedding.len() {
+        cosine_similarity(embedding, &profile.centroid)
+    } else {
+        -1.0
+    };
+    for sample in refs {
+        score = score.max(cosine_similarity(embedding, sample));
+    }
+    score
 }
 
 fn compute_centroid(embeddings: &[Vec<f32>]) -> Vec<f32> {

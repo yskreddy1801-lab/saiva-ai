@@ -1,0 +1,230 @@
+//! Speech-activity analysis and silence trimming for speaker embeddings.
+//!
+//! Voice-gate utterances carry pre-roll and trailing silence, and push-to-talk
+//! clips can contain long silent stretches. Silence and steady background hiss
+//! shift the cepstral-mean-normalized fbank and dilute the speaker embedding,
+//! which lowers same-speaker cosine scores. These helpers measure how much
+//! usable speech a clip contains and trim leading/trailing non-speech.
+
+/// Analysis window: 20 ms at 16 kHz.
+const WIN: usize = 320;
+/// Context kept around the detected speech span (100 ms).
+const MARGIN_WINS: usize = 5;
+/// Frames more than this far below the loud reference are treated as non-speech.
+const REL_DROP_DB: f64 = 35.0;
+/// Absolute floor: frames quieter than this are never speech (-54 dBFS).
+const ABS_FLOOR_DB: f64 = -54.0;
+
+/// Summary of speech activity inside a 16 kHz PCM16 clip.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SpeechActivity {
+    /// Total clip duration in milliseconds.
+    pub duration_ms: u64,
+    /// Duration of frames classified as speech, in milliseconds.
+    pub active_ms: u64,
+    /// Duration of active frames that are periodic (voiced), in milliseconds.
+    pub voiced_ms: u64,
+    /// Loud reference level (90th percentile frame RMS) in dBFS.
+    pub speech_dbfs: f64,
+    /// Quiet reference level (10th percentile frame RMS) in dBFS.
+    pub noise_dbfs: f64,
+    first_active: Option<usize>,
+    last_active: Option<usize>,
+}
+
+impl SpeechActivity {
+    /// True when the clip contains enough speech to enroll a voiceprint.
+    pub fn usable_for_enrollment(&self) -> bool {
+        self.active_ms >= 700 && self.voiced_ms >= 300 && self.speech_dbfs >= -45.0
+    }
+}
+
+fn dbfs(rms: f64) -> f64 {
+    if rms > 0.0 {
+        20.0 * (rms / 32768.0).log10()
+    } else {
+        -120.0
+    }
+}
+
+fn frame_rms(frame: &[i16]) -> f64 {
+    if frame.is_empty() {
+        return 0.0;
+    }
+    let sum: f64 = frame.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+    (sum / frame.len() as f64).sqrt()
+}
+
+/// Normalized autocorrelation voicing strength in the 70-400 Hz pitch range.
+fn voicing(frame: &[i16]) -> f64 {
+    if frame.len() < 64 {
+        return 0.0;
+    }
+    let mean = frame.iter().map(|&s| f64::from(s)).sum::<f64>() / frame.len() as f64;
+    let x: Vec<f64> = frame.iter().map(|&s| f64::from(s) - mean).collect();
+    let r0: f64 = x.iter().map(|v| v * v).sum();
+    if r0 <= 1e-6 {
+        return 0.0;
+    }
+    let min_lag = 40usize; // 400 Hz
+    let max_lag = 228usize.min(x.len() - 1); // 70 Hz
+    let mut best = 0.0f64;
+    for lag in min_lag..=max_lag {
+        let mut acc = 0.0;
+        for i in lag..x.len() {
+            acc += x[i] * x[i - lag];
+        }
+        best = best.max(acc / r0);
+    }
+    best
+}
+
+fn percentile(sorted: &[f64], p: f64) -> f64 {
+    if sorted.is_empty() {
+        return -120.0;
+    }
+    let idx = ((sorted.len() - 1) as f64 * p).round() as usize;
+    sorted[idx.min(sorted.len() - 1)]
+}
+
+/// Classify 20 ms frames as speech / voiced speech.
+fn classify(pcm: &[i16]) -> (Vec<bool>, Vec<bool>, f64, f64) {
+    let frames: Vec<&[i16]> = pcm.chunks(WIN).filter(|c| c.len() >= WIN / 2).collect();
+    let levels: Vec<f64> = frames.iter().map(|f| dbfs(frame_rms(f))).collect();
+    let mut sorted = levels.clone();
+    sorted.sort_by(f64::total_cmp);
+    let speech = percentile(&sorted, 0.90);
+    let noise = percentile(&sorted, 0.10);
+    let mut thr = (speech - REL_DROP_DB).max(ABS_FLOOR_DB);
+    // Loud stationary background: also require frames to stand above the floor.
+    if speech - noise < REL_DROP_DB {
+        thr = thr.max(noise + 6.0).min(speech - 3.0);
+    }
+    let active: Vec<bool> = levels.iter().map(|&l| l >= thr && l > ABS_FLOOR_DB).collect();
+    let voiced: Vec<bool> = frames
+        .iter()
+        .zip(active.iter())
+        .map(|(f, &a)| a && voicing(f) >= 0.45)
+        .collect();
+    (active, voiced, speech, noise)
+}
+
+/// Measure speech activity in a 16 kHz PCM16 clip.
+pub fn speech_activity(pcm: &[i16]) -> SpeechActivity {
+    let (active, voiced, speech_dbfs, noise_dbfs) = classify(pcm);
+    let first_active = active.iter().position(|&a| a);
+    let last_active = active.iter().rposition(|&a| a);
+    SpeechActivity {
+        duration_ms: pcm.len() as u64 * 1000 / 16_000,
+        active_ms: active.iter().filter(|&&a| a).count() as u64 * 20,
+        voiced_ms: voiced.iter().filter(|&&v| v).count() as u64 * 20,
+        speech_dbfs,
+        noise_dbfs,
+        first_active,
+        last_active,
+    }
+}
+
+/// Trim leading and trailing non-speech, keeping 100 ms of context on each side.
+/// Internal pauses are preserved. Returns the original clip when no speech is
+/// detected or when trimming would leave less than 300 ms.
+pub fn trim_silence(pcm: &[i16]) -> Vec<i16> {
+    let act = speech_activity(pcm);
+    let (Some(first), Some(last)) = (act.first_active, act.last_active) else {
+        return pcm.to_vec();
+    };
+    let start = first.saturating_sub(MARGIN_WINS) * WIN;
+    let end = ((last + 1 + MARGIN_WINS) * WIN).min(pcm.len());
+    if start >= end || end - start < 16_000 * 300 / 1000 {
+        return pcm.to_vec();
+    }
+    pcm[start..end].to_vec()
+}
+
+/// Minimum cosine similarity between an enrollment sample and at least one
+/// other enrollment sample of the same speaker.
+pub const ENROLL_CONSISTENCY_MIN: f32 = 0.40;
+
+/// Indices of enrollment samples that are consistent with the others.
+///
+/// A sample is an outlier when its similarity to every other sample is below
+/// the consistency minimum (for example a noise burst or another voice captured
+/// during enrollment). With fewer than two samples, all indices are kept.
+pub fn consistent_enrollment_indices(embeddings: &[Vec<f32>]) -> Vec<usize> {
+    if embeddings.len() < 2 {
+        return (0..embeddings.len()).collect();
+    }
+    (0..embeddings.len())
+        .filter(|&i| {
+            (0..embeddings.len()).any(|j| {
+                j != i
+                    && crate::voice_auth::cosine_similarity(&embeddings[i], &embeddings[j])
+                        >= ENROLL_CONSISTENCY_MIN
+            })
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tone(ms: u64, f0: f32, amp: f32) -> Vec<i16> {
+        let n = (16_000 * ms / 1000) as usize;
+        (0..n)
+            .map(|i| {
+                let t = i as f32 / 16_000.0;
+                let s = 0.6 * (2.0 * std::f32::consts::PI * f0 * t).sin()
+                    + 0.3 * (2.0 * std::f32::consts::PI * 2.0 * f0 * t).sin()
+                    + 0.1 * (2.0 * std::f32::consts::PI * 3.0 * f0 * t).sin();
+                (s * amp) as i16
+            })
+            .collect()
+    }
+
+    fn noise(ms: u64, amp: i16, seed: u32) -> Vec<i16> {
+        let n = (16_000 * ms / 1000) as usize;
+        let mut s = seed;
+        (0..n)
+            .map(|_| {
+                s = s.wrapping_mul(1_664_525).wrapping_add(1_013_904_223);
+                (((s >> 16) as i32 % (2 * i32::from(amp) + 1)) - i32::from(amp)) as i16
+            })
+            .collect()
+    }
+
+    #[test]
+    fn trim_removes_leading_and_trailing_silence_but_keeps_speech() {
+        let mut clip = vec![0i16; 16_000];
+        clip.extend(tone(1500, 130.0, 6000.0));
+        clip.extend(vec![0i16; 16_000]);
+        let trimmed = trim_silence(&clip);
+        let ms = trimmed.len() * 1000 / 16_000;
+        assert!((1500..=1800).contains(&ms), "trimmed ms {ms}");
+    }
+
+    #[test]
+    fn silence_and_hiss_are_rejected_for_enrollment() {
+        let silence = noise(2000, 20, 7);
+        assert!(!speech_activity(&silence).usable_for_enrollment());
+        let hiss = noise(2000, 1500, 11);
+        let act = speech_activity(&hiss);
+        assert!(!act.usable_for_enrollment(), "{act:?}");
+        let mut speech = vec![0i16; 4800];
+        speech.extend(tone(1600, 125.0, 7000.0));
+        speech.extend(vec![0i16; 4000]);
+        let act = speech_activity(&speech);
+        assert!(act.usable_for_enrollment(), "{act:?}");
+    }
+
+    #[test]
+    fn outlier_enrollment_sample_is_dropped() {
+        let a = vec![1.0f32, 0.0, 0.0];
+        let b = vec![0.95f32, 0.1, 0.0];
+        let outlier = vec![0.0f32, 0.0, 1.0];
+        let keep = consistent_enrollment_indices(&[outlier, a, b]);
+        assert_eq!(keep, vec![1, 2]);
+        let keep_all = consistent_enrollment_indices(&[vec![1.0, 0.0], vec![0.9, 0.1]]);
+        assert_eq!(keep_all, vec![0, 1]);
+    }
+}

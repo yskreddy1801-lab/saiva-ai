@@ -1,3 +1,4 @@
+mod audio_prep;
 mod embedder;
 mod store;
 
@@ -12,9 +13,16 @@ use crate::error::BrainError;
 pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
 #[cfg(feature = "native-stt")]
 pub use embedder::OnnxSpeakerEmbedder;
+pub use audio_prep::{
+    consistent_enrollment_indices, speech_activity, trim_silence, SpeechActivity,
+    ENROLL_CONSISTENCY_MIN,
+};
 pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintMatch, VoiceprintStore};
 
-pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.62;
+/// Default ONNX cosine threshold. Calibrated on real microphone audio from the
+/// enrolled owner (near-miss attempts scored 0.55-0.64) against Windows TTS
+/// David/Zira impostors (at most 0.31).
+pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.50;
 pub const DEFAULT_SPECTRAL_VOICE_AUTH_THRESHOLD: f32 = 0.86;
 pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 700;
 pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;
@@ -307,6 +315,14 @@ impl VoiceAuthMiddleware {
 
     /// Verify a 16 kHz PCM16 speech segment at timestamp `now`.
     pub fn verify(&mut self, pcm16: &[i16], now: Instant) -> VoiceAuthDecision {
+        let decision = self.verify_inner(pcm16, now);
+        if let VoiceAuthDecision::Rejected { .. } = &decision {
+            dump_rejected_audio(pcm16, &decision, self.embedder.as_ref().map(|e| e.name()));
+        }
+        decision
+    }
+
+    fn verify_inner(&mut self, pcm16: &[i16], now: Instant) -> VoiceAuthDecision {
         let duration_ms = (pcm16.len() as u64 * 1000) / SAMPLE_RATE_HZ as u64;
 
         if self.store.is_empty() {
@@ -402,7 +418,10 @@ impl VoiceAuthMiddleware {
 
         let backend_name = embedder.name();
         let backend_ver = embedder.version();
-        let emb = match embedder.embed(pcm16) {
+        // Embed only the speech span: leading/trailing silence and background
+        // hiss dilute the speaker embedding and depress same-speaker scores.
+        let speech_pcm = audio_prep::trim_silence(pcm16);
+        let emb = match embedder.embed(&speech_pcm) {
             Ok(e) => e,
             Err(err) => {
                 self.last_verified = None;
@@ -631,4 +650,80 @@ pub fn env_truthy(key: &str) -> bool {
             )
         })
         .unwrap_or(false)
+}
+
+fn debug_dump_enabled() -> bool {
+    ["SAIVA_DEBUG_AUDIO", "SAIVA_DEBUG_FRAMES"].iter().any(|key| {
+        std::env::var(key)
+            .ok()
+            .map(|v| {
+                let v = v.trim();
+                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+            })
+            .unwrap_or(false)
+    })
+}
+
+/// When debug audio is enabled, save the audio of a rejected utterance to
+/// debug/last_rejected_audio.wav plus last_rejected_audio.txt so rejections
+/// can be inspected later.
+fn dump_rejected_audio(pcm16: &[i16], decision: &VoiceAuthDecision, backend: Option<&str>) {
+    if !debug_dump_enabled() {
+        return;
+    }
+    let VoiceAuthDecision::Rejected {
+        reason,
+        best_similarity,
+        best_candidate,
+        duration_ms,
+        detail,
+    } = decision
+    else {
+        return;
+    };
+    let base = std::env::var("SAIVA_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saiva"));
+    let dir = base.join("debug");
+    if std::fs::create_dir_all(&dir).is_err() {
+        return;
+    }
+    let _ = std::fs::write(
+        dir.join("last_rejected_audio.wav"),
+        crate::stt::pcm16_to_wav(pcm16, 16_000),
+    );
+    let activity = audio_prep::speech_activity(pcm16);
+    let trimmed = audio_prep::trim_silence(pcm16);
+    let peak = pcm16.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
+    let score = best_similarity
+        .map(|s| format!("{s:.3}"))
+        .unwrap_or_else(|| "n/a".to_string());
+    let meta = format!(
+        "reason={}\nbackend={}\nscore={}\ncandidate={}\nduration_ms={}\ntrimmed_ms={}\nactive_ms={}\nvoiced_ms={}\nspeech_dbfs={:.1}\nnoise_dbfs={:.1}\npeak={}\ndetail={}\n",
+        reason.as_str(),
+        backend.unwrap_or("unavailable"),
+        score,
+        best_candidate.as_deref().unwrap_or("n/a"),
+        duration_ms,
+        trimmed.len() as u64 * 1000 / 16_000,
+        activity.active_ms,
+        activity.voiced_ms,
+        activity.speech_dbfs,
+        activity.noise_dbfs,
+        peak,
+        detail
+    );
+    let _ = std::fs::write(dir.join("last_rejected_audio.txt"), &meta);
+    // Append-only history so consecutive rejections are all inspectable.
+    let line = meta.replace('\n', " ");
+    if let Ok(mut f) = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("rejected_audio.log"))
+    {
+        use std::io::Write;
+        let _ = writeln!(f, "{line}");
+    }
 }

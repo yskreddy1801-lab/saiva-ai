@@ -3,7 +3,8 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use saiva_brain::{
-    build_embedder, download_model, local_model_catalog, read_wav_pcm16, AppConfig, HttpFetcher,
+    build_embedder, consistent_enrollment_indices, download_model, local_model_catalog,
+    read_wav_pcm16, speech_activity, trim_silence, AppConfig, HttpFetcher,
     RoutePlan, VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
 };
 use saiva_cli::{acp, mcp, tui};
@@ -544,7 +545,20 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
             if !wav.is_empty() {
                 for path in &wav {
                     let pcm = read_wav_pcm16(path).map_err(|e| e.to_string())?;
-                    let emb = embedder.embed(&pcm).map_err(|e| e.to_string())?;
+                    let activity = speech_activity(&pcm);
+                    if !activity.usable_for_enrollment() {
+                        eprintln!(
+                            "Skipping {}: not enough clear speech (speech {}ms, voiced {}ms, level {:.1} dBFS)",
+                            path.display(),
+                            activity.active_ms,
+                            activity.voiced_ms,
+                            activity.speech_dbfs
+                        );
+                        continue;
+                    }
+                    let emb = embedder
+                        .embed(&trim_silence(&pcm))
+                        .map_err(|e| e.to_string())?;
                     embeddings.push(emb);
                 }
             } else {
@@ -576,7 +590,17 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                                 );
                                 continue;
                             }
-                            let emb = embedder.embed(&utt).map_err(|e| e.to_string())?;
+                            let activity = speech_activity(&utt);
+                            if !activity.usable_for_enrollment() {
+                                eprintln!(
+                                    "Sample rejected: not enough clear speech (speech {}ms, voiced {}ms, level {:.1} dBFS). Please speak a full phrase of at least 1.5 seconds...",
+                                    activity.active_ms, activity.voiced_ms, activity.speech_dbfs
+                                );
+                                continue;
+                            }
+                            let emb = embedder
+                                .embed(&trim_silence(&utt))
+                                .map_err(|e| e.to_string())?;
                             embeddings.push(emb);
                             eprintln!("Captured sample {}/{target} ({ms}ms)", embeddings.len());
                             if embeddings.len() >= target {
@@ -589,6 +613,20 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                 if embeddings.is_empty() {
                     return Err("timed out waiting for speech samples during enrollment".into());
                 }
+            }
+
+            // Drop samples that disagree with every other sample (noise bursts
+            // or a different voice) so they cannot pollute the stored voiceprint.
+            let keep = consistent_enrollment_indices(&embeddings);
+            if keep.len() < embeddings.len() {
+                eprintln!(
+                    "Dropping {} inconsistent enrollment sample(s)",
+                    embeddings.len() - keep.len()
+                );
+                embeddings = keep.iter().map(|&i| embeddings[i].clone()).collect();
+            }
+            if embeddings.is_empty() {
+                return Err("no usable enrollment samples; please run voice enroll again".into());
             }
 
             let mut store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
