@@ -355,7 +355,7 @@ pub fn is_cua_brain_spec(spec: &str) -> bool {
 }
 
 fn cua_system_instructions() -> &'static str {
-    "You are SaiVa, a precise Windows 11 desktop automation agent operating through the computer tool. The screenshot is captured at full native physical desktop resolution (1:1 screen pixels). Ground-truth foreground app rule: the user prompt includes OS-reported Active foreground app and Active window title. Treat them as authoritative. NEVER confuse Grok Bot.exe with Microsoft Teams or Outlook, and never claim you are inside an app that does not match active_app. Email compose accuracy (Outlook / Gmail / Teams): always click directly inside the target text field BEFORE typing. Fill one field at a time in order: click the To input -> type the email address -> press Enter -> click the Subject input -> type the subject -> click the email body area below Subject -> type the body -> click Send only when asked to send. NEVER click inside the body to type a recipient address. Use the computer tool for all UI actions. When the user's request is completely finished, or when answering a question about what is on screen without needing any UI action, respond with a brief plain-text spoken answer (no markdown, no code) and do NOT call the computer tool."
+    "You are SaiVa, a precise Windows 11 desktop automation agent operating through the computer tool. The screenshot is captured at full native physical desktop resolution (1:1 screen pixels, unstretched). Ground-truth app & window position rule: the prompt includes OS-reported Active foreground app, Active window title, and Visible windows with exact physical bounds (left,top)-(right,bottom). ALWAYS verify the target app, window bounds, and exact visual control position on the fresh screenshot BEFORE clicking; never guess taskbar or button positions from memory. If the target app is not focused or is behind another window, bring it to front first (click its exact visible taskbar icon or use Win/Alt+Tab) and verify it is focused before clicking inside it. NEVER confuse Grok Bot.exe with Microsoft Teams or Outlook, and never claim you are inside an app that does not match active_app. Multilingual rule: the user speaks English, Telugu (తెలుగు), or mixed Tenglish (including Romanized Telugu commands such as 'Chrome open cheyyi', 'tabs close chesey'). Understand English and Telugu commands and reply in the user's language. Anti-gibberish rule: NEVER type an unrecognized, nonsensical, or garbled voice transcript into any application unless the user explicitly asked to type, write, or send text; if the transcript looks like garbled speech noise, do NOT call the computer tool and briefly ask the user to repeat. Email compose accuracy (Outlook / Gmail / Teams): always click directly inside the target text field BEFORE typing. Fill one field at a time in order: click the To input -> type the email address -> press Enter -> click the Subject input -> type the subject -> click the email body area below Subject -> type the body -> click Send only when asked to send. NEVER click inside the body to type a recipient address. Use the computer tool for all UI actions. When the user's request is completely finished, or when answering a question about what is on screen without needing any UI action, respond with a brief plain-text spoken answer (no markdown, no code) and do NOT call the computer tool."
 }
 
 /// Build the OpenAI Responses API (`/v1/responses`) request body for native
@@ -661,24 +661,48 @@ pub fn build_openai_cua_output_body(
     call_id: &str,
     jpeg: &[u8],
 ) -> serde_json::Value {
+    build_openai_cua_output_body_with_note(model, previous_response_id, call_id, jpeg, None)
+}
+
+/// Build the follow-up Responses API request body carrying a
+/// computer_call_output (computer_screenshot, detail: original) and an
+/// optional updated OS ground-truth note (foreground app, visible window bounds,
+/// and click-unchanged warnings) so step 2+ stays grounded to current window state.
+pub fn build_openai_cua_output_body_with_note(
+    model: &str,
+    previous_response_id: &str,
+    call_id: &str,
+    jpeg: &[u8],
+    state_note: Option<&str>,
+) -> serde_json::Value {
     use base64::Engine as _;
     let b64 = base64::engine::general_purpose::STANDARD.encode(jpeg);
+    let mut input = vec![json!({
+        "type": "computer_call_output",
+        "call_id": call_id,
+        "output": {
+            "type": "computer_screenshot",
+            "image_url": format!("data:image/jpeg;base64,{b64}"),
+            "detail": "original"
+        }
+    })];
+    if let Some(note) = state_note.map(str::trim).filter(|s| !s.is_empty()) {
+        input.push(json!({
+            "role": "user",
+            "content": [
+                {
+                    "type": "input_text",
+                    "text": note
+                }
+            ]
+        }));
+    }
     let mut body = json!({
         "model": model,
         "previous_response_id": previous_response_id,
         "tools": [{"type": "computer"}],
         "instructions": cua_system_instructions(),
-        "input": [
-            {
-                "type": "computer_call_output",
-                "call_id": call_id,
-                "output": {
-                    "type": "computer_screenshot",
-                    "image_url": format!("data:image/jpeg;base64,{b64}"),
-                    "detail": "original"
-                }
-            }
-        ],
+        "input": input,
         "max_output_tokens": 1024
     });
     if let Some(effort) = reasoning_effort_for_request() {
@@ -687,6 +711,40 @@ pub fn build_openai_cua_output_body(
         }
     }
     body
+}
+
+fn compact_cua_step_note(prompt: &str, screenshot_hint: &str) -> Option<String> {
+    let mut parts: Vec<String> = Vec::new();
+    for line in prompt.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Foreground app (OS-reported") || trimmed.starts_with("Warning:") {
+            parts.push(trimmed.to_string());
+        }
+    }
+    let mut in_windows = false;
+    let mut win_lines: Vec<String> = Vec::new();
+    for line in screenshot_hint.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with("Visible windows (") {
+            in_windows = true;
+            win_lines.push(trimmed.to_string());
+            continue;
+        }
+        if in_windows {
+            if trimmed.starts_with("Visible accessibility elements") || trimmed.starts_with('#') || trimmed.is_empty() {
+                break;
+            }
+            win_lines.push(trimmed.to_string());
+        }
+    }
+    if !win_lines.is_empty() {
+        parts.push(win_lines.join("\n"));
+    }
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("\n"))
+    }
 }
 
 /// Like `stream_brain_observed`, but preserves `CuaTurnState` across steps of
@@ -771,7 +829,14 @@ async fn openai_cua_stream_with_state(
         cua_state.pending_call_id.as_deref(),
         jpeg_bytes,
     ) {
-        let follow_body = build_openai_cua_output_body(model, prev_id, call_id, img);
+        let step_note = compact_cua_step_note(prompt, screenshot_hint);
+        let follow_body = build_openai_cua_output_body_with_note(
+            model,
+            prev_id,
+            call_id,
+            img,
+            step_note.as_deref(),
+        );
         match post_openai_responses(&client, &api_key, &follow_body).await {
             Ok(val) => val,
             Err(_) => {
@@ -1094,4 +1159,33 @@ mod tests {
         assert_eq!(dsl, vec!["press win\n", "type \"Microsoft Edge\"\n", "press enter\n"]);
     }
 
+
+    #[test]
+    fn cua_output_body_with_note_attaches_ground_truth_state() {
+        let note = compact_cua_step_note(
+            "Foreground app (OS-reported ground truth): active_app=\"chrome.exe\"; window_title=\"YouTube\".\nWarning: click at (100,200) did not change the screen",
+            "Screen size: 1920x1080\nVisible windows (front-to-back, physical pixels):\nchrome.exe \"YouTube\" @ (0,0)-(1920,1032)\n#1 Search (Edit) @ (800,140)",
+        )
+        .expect("step note present");
+        assert!(note.contains("chrome.exe"));
+        assert!(note.contains("Warning:"));
+        assert!(note.contains("Visible windows"));
+        let body = build_openai_cua_output_body_with_note(
+            "gpt-5.4",
+            "resp_1",
+            "call_1",
+            b"fake-jpg",
+            Some(&note),
+        );
+        assert_eq!(body["input"].as_array().unwrap().len(), 2);
+        assert_eq!(body["input"][0]["type"], "computer_call_output");
+        assert_eq!(body["input"][1]["role"], "user");
+        assert!(body["input"][1]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Visible windows"));
+        let instr = cua_system_instructions();
+        assert!(instr.contains("Telugu"));
+        assert!(instr.contains("Anti-gibberish"));
+    }
 }

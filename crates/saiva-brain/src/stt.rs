@@ -253,6 +253,12 @@ struct TranscribeResponse {
 pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English, Telugu, or mixed Tenglish (such as open Microsoft Teams, open notepad, scroll down, open Vani Korivi chat, or Telugu commands). Transcribe Indian names, contact names, and app names accurately.";
 
 /// Default OpenAI transcription model.
+/// Concise default multilingual prompt for English + Telugu auto-detection.
+/// Contains no concrete command examples (like "open Teams") so silent/noisy
+/// clips cannot echo executable commands, while preventing gpt-4o-transcribe
+/// from drifting into Greek, Malayalam, Tamil, Hindi, Sindhi, or Albanian.
+pub const OPENAI_BILINGUAL_STT_PROMPT: &str = "Language: English or Telugu (తెలుగు). Transcribe strictly in English or Telugu.";
+
 pub const OPENAI_STT_DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
 
 /// Map an STT spec to an OpenAI transcription model, if it selects OpenAI STT.
@@ -319,12 +325,16 @@ impl OpenAiStt {
             .build()
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let model = model.into();
-        // Only send a prompt when one was explicitly configured. A long default
-        // prompt can be echoed back verbatim by the model on noisy/silent clips.
-        let effective_prompt = prompt
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_string);
+        let resolved_language = crate::config::resolve_openai_stt_language(language);
+        // When an explicit prompt is configured, use it. In multilingual auto
+        // mode (language omitted), attach the concise English+Telugu guard prompt
+        // so gpt-4o-transcribe stays locked to English/Telugu instead of drifting
+        // into Greek, Malayalam, Sindhi, Tamil, Hindi, or Albanian.
+        let effective_prompt = match prompt.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(p) => Some(p.to_string()),
+            None if resolved_language.is_none() => Some(OPENAI_BILINGUAL_STT_PROMPT.to_string()),
+            None => None,
+        };
         Ok(Self {
             client,
             api_key: api_key.trim().to_string(),
@@ -334,7 +344,7 @@ impl OpenAiStt {
                 model
             },
             base_url: base_url.into(),
-            language: crate::config::resolve_openai_stt_language(language),
+            language: resolved_language,
             prompt: effective_prompt,
         })
     }
@@ -372,30 +382,54 @@ impl OpenAiStt {
     }
 
     pub async fn transcribe_wav(&self, wav: &[u8]) -> Result<String, BrainError> {
-        let raw = self.transcribe_wav_with_model(wav, None).await?;
+        let raw = self.transcribe_wav_with_model(wav, None, None).await?;
         let text = clean_stt_transcript(&raw);
         let english_requested = self.language.as_deref() == Some("en");
-        let drifted = english_requested
-            && (is_non_latin_script_drift(&text) || is_foreign_latin_hallucination(&text));
-        // gpt-4o-mini-transcribe / gpt-4o-transcribe can drift into Hindi,
-        // Urdu, Telugu, Malayalam, Turkish, Portuguese, or Irish on short or
-        // Indian-accented English clips even when language=en is sent. Fall back
-        // once to whisper-1 (which strictly enforces <|en|> decoding).
-        if drifted && !self.model.eq_ignore_ascii_case("whisper-1") {
-            if let Ok(fallback_raw) = self.transcribe_wav_with_model(wav, Some("whisper-1")).await {
-                let fallback = clean_stt_transcript(&fallback_raw);
-                if !fallback.is_empty()
-                    && !is_non_latin_script_drift(&fallback)
-                    && !is_foreign_latin_hallucination(&fallback)
+        let auto_multilingual = self.language.is_none();
+
+        if english_requested {
+            let drifted =
+                is_non_latin_script_drift(&text) || is_foreign_latin_hallucination(&text);
+            if drifted && !self.model.eq_ignore_ascii_case("whisper-1") {
+                if let Ok(fallback_raw) =
+                    self.transcribe_wav_with_model(wav, Some("whisper-1"), None).await
                 {
-                    return Ok(fallback);
+                    let fallback = clean_stt_transcript(&fallback_raw);
+                    if !fallback.is_empty()
+                        && !is_non_latin_script_drift(&fallback)
+                        && !is_foreign_latin_hallucination(&fallback)
+                    {
+                        return Ok(fallback);
+                    }
                 }
             }
+            if is_non_latin_script_drift(&text) {
+                return Ok(String::new());
+            }
+            return Ok(text);
         }
-        // Never leak obvious non-Latin script drift to the planner when English was requested.
-        if english_requested && is_non_latin_script_drift(&text) {
+
+        // In default English+Telugu multilingual auto mode, recover from
+        // unexpected foreign-script drift (Greek, Malayalam, Tamil, Hindi,
+        // Sindhi/Arabic, Albanian, Turkish) by retrying once with language=te
+        // on gpt-4o-* models; if still foreign garbage, drop it cleanly.
+        if auto_multilingual && is_unexpected_multilingual_script_drift(&text) {
+            if !self.model.eq_ignore_ascii_case("whisper-1") {
+                if let Ok(fallback_raw) = self
+                    .transcribe_wav_with_model(wav, None, Some("te"))
+                    .await
+                {
+                    let fallback = clean_stt_transcript(&fallback_raw);
+                    if !fallback.is_empty()
+                        && !is_unexpected_multilingual_script_drift(&fallback)
+                    {
+                        return Ok(fallback);
+                    }
+                }
+            }
             return Ok(String::new());
         }
+
         Ok(text)
     }
 
@@ -403,6 +437,7 @@ impl OpenAiStt {
         &self,
         wav: &[u8],
         model_override: Option<&str>,
+        language_override: Option<&str>,
     ) -> Result<String, BrainError> {
         let url = format!(
             "{}/audio/transcriptions",
@@ -413,6 +448,7 @@ impl OpenAiStt {
             .mime_str("audio/wav")
             .map_err(|e| BrainError::Provider(e.to_string()))?;
         let mut form = reqwest::multipart::Form::new();
+        let mut saw_language = false;
         for (k, v) in self.form_fields() {
             if k == "model" {
                 if let Some(m) = model_override {
@@ -420,7 +456,19 @@ impl OpenAiStt {
                     continue;
                 }
             }
+            if k == "language" {
+                saw_language = true;
+                if let Some(lang) = language_override {
+                    form = form.text(k, lang.to_string());
+                    continue;
+                }
+            }
             form = form.text(k, v);
+        }
+        if !saw_language {
+            if let Some(lang) = language_override {
+                form = form.text("language", lang.to_string());
+            }
         }
         form = form.part("file", part);
         let resp = self
@@ -533,6 +581,9 @@ pub fn clean_stt_transcript(text: &str) -> String {
         "mbc",
         "obrigado",
         "obrigada",
+        "context",
+        "language",
+        "english or telugu",
     ];
     if SILENCE_HALLUCINATIONS.contains(&lowered.as_str()) {
         return String::new();
@@ -551,7 +602,7 @@ pub fn is_foreign_latin_hallucination(text: &str) -> bool {
     // English desktop commands.
     let foreign_diacritics = trimmed
         .chars()
-        .filter(|c| matches!(c, 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ç' | 'Ç' | 'í' | 'Í' | 'ú' | 'Ú' | 'á' | 'Á' | 'ó' | 'Ó' | 'ń' | 'ł' | 'ź' | 'ż'))
+        .filter(|c| matches!(c, 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ç' | 'Ç' | 'ë' | 'Ë' | 'í' | 'Í' | 'ú' | 'Ú' | 'á' | 'Á' | 'ó' | 'Ó' | 'ń' | 'ł' | 'ź' | 'ż'))
         .count();
     if foreign_diacritics >= 1 {
         return true;
@@ -626,6 +677,31 @@ pub fn is_non_latin_script_drift(text: &str) -> bool {
         }
     }
     total_alpha > 0 && non_latin * 2 > total_alpha
+}
+
+/// Returns true when a transcript in multilingual English+Telugu mode drifted
+/// into an unexpected foreign script (Greek, Malayalam, Tamil, Hindi/Devanagari,
+/// Arabic/Urdu/Sindhi, Bengali, Kannada, Cyrillic, CJK, etc.) or foreign-Latin
+/// diacritic hallucinations (Turkish/Albanian/etc.).
+/// Pure English, pure Telugu (U+0C00..=U+0C7F), and mixed Tenglish are allowed.
+pub fn is_unexpected_multilingual_script_drift(text: &str) -> bool {
+    if is_foreign_latin_hallucination(text) {
+        return true;
+    }
+    let mut total_alpha = 0usize;
+    let mut unexpected = 0usize;
+    for ch in text.chars() {
+        if !ch.is_alphabetic() {
+            continue;
+        }
+        total_alpha += 1;
+        let is_english_latin = ch.is_ascii_alphabetic();
+        let is_telugu = ('\u{0C00}'..='\u{0C7F}').contains(&ch);
+        if !is_english_latin && !is_telugu {
+            unexpected += 1;
+        }
+    }
+    total_alpha > 0 && (unexpected * 10 >= total_alpha * 3 || unexpected >= 2)
 }
 
 fn normalize_words(s: &str) -> Vec<String> {
@@ -966,30 +1042,44 @@ mod tests {
     }
 
     #[test]
-    fn openai_stt_language_resolution_defaults_to_english() {
+    fn openai_stt_language_resolution_defaults_to_multilingual_auto() {
         use crate::config::resolve_openai_stt_language as r;
-        assert_eq!(r(None).as_deref(), Some("en"));
-        assert_eq!(r(Some("")).as_deref(), Some("en"));
-        assert_eq!(r(Some("   ")).as_deref(), Some("en"));
+        assert_eq!(r(None), None);
+        assert_eq!(r(Some("")), None);
+        assert_eq!(r(Some("   ")), None);
         assert_eq!(r(Some("auto")), None);
         assert_eq!(r(Some("AUTO")), None);
         assert_eq!(r(Some("none")), None);
+        assert_eq!(r(Some("multilingual")), None);
         assert_eq!(r(Some("te")).as_deref(), Some("te"));
         assert_eq!(r(Some(" HI ")).as_deref(), Some("hi"));
         assert_eq!(r(Some("en")).as_deref(), Some("en"));
     }
 
     #[test]
-    fn openai_stt_defaults_to_english_language_without_prompt() {
-        let client = OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap();
-        assert_eq!(client.language(), Some("en"));
+    fn openai_stt_defaults_to_bilingual_english_telugu_prompt() {
+        let client = OpenAiStt::new("sk-test", "gpt-4o-transcribe").unwrap();
+        assert_eq!(client.language(), None);
         let fields = client.form_fields();
-        assert!(
-            fields.iter().any(|(k, v)| *k == "language" && v == "en"),
-            "default OpenAI STT must pin language=en to stop Urdu/Bengali misdetection"
-        );
-        assert_eq!(client.prompt(), None, "no prompt is sent unless explicitly configured");
-        assert!(!client.form_fields().iter().any(|(k, _)| *k == "prompt"));
+        assert!(!fields.iter().any(|(k, _)| *k == "language"));
+        assert_eq!(client.prompt(), Some(OPENAI_BILINGUAL_STT_PROMPT));
+        assert!(fields
+            .iter()
+            .any(|(k, v)| *k == "prompt" && v == OPENAI_BILINGUAL_STT_PROMPT));
+    }
+
+    #[test]
+    fn unexpected_multilingual_script_drift_allows_english_and_telugu_and_blocks_foreign_scripts() {
+        assert!(!is_unexpected_multilingual_script_drift("Open Google Chrome"));
+        assert!(!is_unexpected_multilingual_script_drift("క్రోమ్ ఓపెన్ చేసి YouTube open చెయ్యి."));
+        assert!(!is_unexpected_multilingual_script_drift("టీమ్స్ ఓపెన్ చేయి, వాణి కొరివి చాట్ ఓపెన్ చేయి."));
+        assert!(is_unexpected_multilingual_script_drift("Πέτα το μαύρη."));
+        assert!(is_unexpected_multilingual_script_drift("Chrome തുറന്നു."));
+        assert!(is_unexpected_multilingual_script_drift("يوٽيوب اوپن ڪريو."));
+        assert!(is_unexpected_multilingual_script_drift("ஏய் குரு லர்னர்."));
+        assert!(is_unexpected_multilingual_script_drift("ओकेट क्लोज येसाय टाब."));
+        assert!(is_unexpected_multilingual_script_drift("Është hapur YouTube."));
+        assert!(is_unexpected_multilingual_script_drift("Open e guruluların canı."));
     }
 
     #[test]
@@ -1037,20 +1127,29 @@ mod tests {
     }
 
     #[test]
-    fn openai_stt_sends_no_prompt_by_default() {
-        let client = OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap();
-        assert_eq!(client.prompt(), None);
-        let fields = client.form_fields();
-        assert!(!fields.iter().any(|(k, _)| *k == "prompt"));
-        let blank = OpenAiStt::with_options(
+    fn openai_stt_explicit_language_omits_default_prompt_unless_configured() {
+        let en = OpenAiStt::with_options(
             "sk-test",
             "gpt-4o-mini-transcribe",
+            "https://api.openai.com/v1",
+            Some("en"),
+            None,
+        )
+        .unwrap();
+        assert_eq!(en.language(), Some("en"));
+        assert_eq!(en.prompt(), None);
+        assert!(!en.form_fields().iter().any(|(k, _)| *k == "prompt"));
+
+        let blank_auto = OpenAiStt::with_options(
+            "sk-test",
+            "gpt-4o-transcribe",
             "https://api.openai.com/v1",
             None,
             Some("   "),
         )
         .unwrap();
-        assert_eq!(blank.prompt(), None);
+        assert_eq!(blank_auto.language(), None);
+        assert_eq!(blank_auto.prompt(), Some(OPENAI_BILINGUAL_STT_PROMPT));
     }
 
     #[test]

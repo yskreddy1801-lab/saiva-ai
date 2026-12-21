@@ -50,6 +50,11 @@ pub trait AccessibilityTree: Send {
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
         (None, None)
     }
+    /// Best-effort list of visible top-level application windows on screen
+    /// in front-to-back Z-order with physical screen bounds (left,top)-(right,bottom).
+    fn visible_windows(&mut self) -> Vec<String> {
+        Vec::new()
+    }
 }
 
 pub trait InputDriver: Send {

@@ -3,7 +3,7 @@
 use saiva_core::CoreError;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
-    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat32bppBGRA,
+    CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
 use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
@@ -11,13 +11,36 @@ use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 
+/// Convert 32bpp BGRA pixels ([B, G, R, A]) into tightly packed 24bpp BGR
+/// ([B, G, R], stride = width * 3) required by Windows WIC's JPEG encoder.
+///
+/// WIC JPEG does not support 32bppBGRA; requesting 32bppBGRA silently
+/// negotiates 24bppBGR, and feeding 4-byte pixels into a 3-byte buffer
+/// stretches the image horizontally by 4/3, crops the right 25% of the
+/// screen, and interleaves alpha bytes into RGB channels.
+pub fn bgra_to_bgr24(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
+    let pixel_count = (width as usize).saturating_mul(height as usize);
+    let mut bgr = Vec::with_capacity(pixel_count * 3);
+    for px in bgra.chunks_exact(4).take(pixel_count) {
+        bgr.push(px[0]);
+        bgr.push(px[1]);
+        bgr.push(px[2]);
+    }
+    bgr
+}
+
 /// Encode BGRA pixels as a JPEG using Windows Imaging Component.
 pub fn encode_jpeg_wic(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CoreError> {
-    if width == 0 || height == 0 || bgra.len() < (width * height * 4) as usize {
+    let expected_bgra = (width as usize)
+        .checked_mul(height as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    if width == 0 || height == 0 || bgra.len() < expected_bgra {
         return Err(CoreError::Backend(
             "JPEG encode received an empty frame".into(),
         ));
     }
+    let bgr = bgra_to_bgr24(bgra, width, height);
     unsafe {
         let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
         let factory: IWICImagingFactory =
@@ -43,13 +66,20 @@ pub fn encode_jpeg_wic(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
         frame
             .SetSize(width, height)
             .map_err(|e| CoreError::Backend(e.to_string()))?;
-        let mut format = GUID_WICPixelFormat32bppBGRA;
+        let mut format = GUID_WICPixelFormat24bppBGR;
         frame
             .SetPixelFormat(&mut format)
             .map_err(|e| CoreError::Backend(e.to_string()))?;
-        let stride = width * 4;
+        if format != GUID_WICPixelFormat24bppBGR {
+            return Err(CoreError::Backend(format!(
+                "WIC JPEG negotiated unexpected pixel format: {format:?}"
+            )));
+        }
+        let stride = width
+            .checked_mul(3)
+            .ok_or_else(|| CoreError::Backend("JPEG stride overflow".into()))?;
         frame
-            .WritePixels(height, stride, bgra)
+            .WritePixels(height, stride, &bgr)
             .map_err(|e| CoreError::Backend(e.to_string()))?;
         frame
             .Commit()
@@ -85,4 +115,77 @@ unsafe fn read_stream(stream: &windows::Win32::System::Com::IStream) -> Result<V
         return Err(CoreError::Backend("WIC did not produce a JPEG".into()));
     }
     Ok(buf)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use windows::Win32::Graphics::Imaging::{
+        WICBitmapDitherTypeNone, WICBitmapPaletteTypeCustom, WICDecodeMetadataCacheOnDemand,
+    };
+
+    #[test]
+    fn bgra_to_bgr24_strips_alpha_and_preserves_order() {
+        let bgra = [10u8, 20, 30, 255, 40, 50, 60, 128];
+        let bgr = bgra_to_bgr24(&bgra, 2, 1);
+        assert_eq!(bgr, vec![10, 20, 30, 40, 50, 60]);
+    }
+
+    #[test]
+    fn encode_jpeg_wic_preserves_full_width_without_horizontal_stretch() {
+        let w = 1920u32;
+        let h = 1080u32;
+        let mut bgra = vec![0u8; (w * h * 4) as usize];
+        for y in 0..h {
+            for x in 0..w {
+                let i = ((y * w + x) * 4) as usize;
+                if x < 320 {
+                    bgra[i] = 240; bgra[i + 1] = 20; bgra[i + 2] = 20; bgra[i + 3] = 255;
+                } else if x >= 1600 {
+                    bgra[i] = 20; bgra[i + 1] = 20; bgra[i + 2] = 240; bgra[i + 3] = 255;
+                } else {
+                    bgra[i] = 128; bgra[i + 1] = 128; bgra[i + 2] = 128; bgra[i + 3] = 255;
+                }
+            }
+        }
+        let jpeg = encode_jpeg_wic(&bgra, w, h).expect("JPEG encode succeeds");
+        assert!(jpeg.starts_with(&[0xFF, 0xD8]));
+        unsafe {
+            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+            let factory: IWICImagingFactory =
+                CoCreateInstance(&CLSID_WICImagingFactory, None, CLSCTX_INPROC_SERVER).unwrap();
+            let stream = factory.CreateStream().unwrap();
+            stream.InitializeFromMemory(&jpeg).unwrap();
+            let decoder = factory
+                .CreateDecoderFromStream(&stream, std::ptr::null(), WICDecodeMetadataCacheOnDemand)
+                .unwrap();
+            let frame = decoder.GetFrame(0).unwrap();
+            let mut dw = 0u32;
+            let mut dh = 0u32;
+            frame.GetSize(&mut dw, &mut dh).unwrap();
+            assert_eq!((dw, dh), (w, h));
+            let conv = factory.CreateFormatConverter().unwrap();
+            conv.Initialize(
+                &frame,
+                &GUID_WICPixelFormat24bppBGR,
+                WICBitmapDitherTypeNone,
+                None,
+                0.0,
+                WICBitmapPaletteTypeCustom,
+            )
+            .unwrap();
+            let mut decoded = vec![0u8; (w * h * 3) as usize];
+            conv.CopyPixels(std::ptr::null(), w * 3, &mut decoded).unwrap();
+            let sample = |x: u32, y: u32| -> (u8, u8, u8) {
+                let idx = ((y * w + x) * 3) as usize;
+                (decoded[idx], decoded[idx + 1], decoded[idx + 2])
+            };
+            let (lb, lg, lr) = sample(100, 540);
+            assert!(lb > 200 && lr < 60 && lg < 60, "left bar should be blue, got BGR=({lb},{lg},{lr})");
+            let (mb, mg, mr) = sample(960, 540);
+            assert!((mb as i32 - 128).abs() < 15 && (mg as i32 - 128).abs() < 15 && (mr as i32 - 128).abs() < 15, "center should be gray, got BGR=({mb},{mg},{mr})");
+            let (rb, rg, rr) = sample(1800, 540);
+            assert!(rr > 200 && rb < 60 && rg < 60, "far-right bar at x=1800 should be red, got BGR=({rb},{rg},{rr})");
+        }
+    }
 }

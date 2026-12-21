@@ -64,8 +64,15 @@ pub fn keep_explicit_stt_language(lang: Option<&str>) -> Option<String> {
 /// * any other code ("te", "hi", "en", ...) -> that code, lowercased.
 pub fn resolve_openai_stt_language(lang: Option<&str>) -> Option<String> {
     match lang.map(str::trim).filter(|s| !s.is_empty()) {
-        None => Some("en".to_string()),
-        Some(s) if s.eq_ignore_ascii_case("auto") || s.eq_ignore_ascii_case("none") => None,
+        None => None,
+        Some(s)
+            if s.eq_ignore_ascii_case("auto")
+                || s.eq_ignore_ascii_case("none")
+                || s.eq_ignore_ascii_case("multi")
+                || s.eq_ignore_ascii_case("multilingual") =>
+        {
+            None
+        }
         Some(s) => Some(s.to_ascii_lowercase()),
     }
 }

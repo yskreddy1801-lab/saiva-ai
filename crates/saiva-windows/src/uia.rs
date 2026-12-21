@@ -8,7 +8,8 @@ use saiva_core::{
 };
 use windows::core::BSTR;
 use windows::core::PWSTR;
-use windows::Win32::Foundation::{CloseHandle, HWND};
+use windows::core::BOOL;
+use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
@@ -35,7 +36,8 @@ use windows::Win32::UI::Accessibility::{
     UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetForegroundWindow, GetWindowTextW, GetWindowThreadProcessId,
+    EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible,
 };
 
 /// Bounds for the accessibility walk so heavy WebView2/Electron apps (Teams,
@@ -190,6 +192,10 @@ impl AccessibilityTree for WindowsUia {
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
         query_foreground_window()
     }
+
+    fn visible_windows(&mut self) -> Vec<String> {
+        query_visible_windows()
+    }
 }
 
 fn query_foreground_window() -> (Option<String>, Option<String>) {
@@ -246,6 +252,109 @@ fn query_foreground_window() -> (Option<String>, Option<String>) {
 
         (app, title)
     }
+}
+
+
+fn window_app_and_title(hwnd: HWND) -> (Option<String>, Option<String>) {
+    unsafe {
+        if hwnd.0.is_null() {
+            return (None, None);
+        }
+        let mut title_buf = [0u16; 512];
+        let title_len = GetWindowTextW(hwnd, &mut title_buf);
+        let title = if title_len > 0 {
+            let s = String::from_utf16_lossy(&title_buf[..title_len as usize]);
+            let trimmed = s.trim();
+            if trimmed.is_empty() {
+                None
+            } else {
+                Some(trimmed.to_string())
+            }
+        } else {
+            None
+        };
+
+        let mut pid: u32 = 0;
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        let app = if pid != 0 {
+            if let Ok(handle) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
+                let mut path_buf = [0u16; 512];
+                let mut len = path_buf.len() as u32;
+                let app_name = if QueryFullProcessImageNameW(
+                    handle,
+                    PROCESS_NAME_FORMAT(0),
+                    PWSTR(path_buf.as_mut_ptr()),
+                    &mut len,
+                )
+                .is_ok()
+                    && len > 0
+                {
+                    let full = String::from_utf16_lossy(&path_buf[..len as usize]);
+                    std::path::Path::new(&full)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map(str::to_string)
+                } else {
+                    None
+                };
+                let _ = CloseHandle(handle);
+                app_name
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+
+        (app, title)
+    }
+}
+
+fn query_visible_windows() -> Vec<String> {
+    crate::dpi::enable_thread_dpi();
+    let mut out: Vec<String> = Vec::new();
+    unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let list = unsafe { &mut *(lparam.0 as *mut Vec<String>) };
+        if list.len() >= 12 {
+            return BOOL(0);
+        }
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut rect = RECT::default();
+            if GetWindowRect(hwnd, &mut rect).is_err() {
+                return BOOL(1);
+            }
+            let w = rect.right - rect.left;
+            let h = rect.bottom - rect.top;
+            if w < 80 || h < 40 {
+                return BOOL(1);
+            }
+            let (app, title) = window_app_and_title(hwnd);
+            let Some(title) = title else {
+                return BOOL(1);
+            };
+            let exe = app.unwrap_or_else(|| "unknown".into());
+            // Skip desktop shell container noise
+            if exe.eq_ignore_ascii_case("TextInputHost.exe")
+                || title == "Program Manager"
+                || title == "Windows Input Experience"
+            {
+                return BOOL(1);
+            }
+            let short_title: String = title.chars().take(60).collect();
+            list.push(format!(
+                "{exe} \"{short_title}\" @ ({},{})-({},{})",
+                rect.left, rect.top, rect.right, rect.bottom
+            ));
+        }
+        BOOL(1)
+    }
+    unsafe {
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut Vec<String> as isize));
+    }
+    out
 }
 
 #[allow(non_upper_case_globals)]

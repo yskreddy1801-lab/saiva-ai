@@ -672,6 +672,23 @@ fn observe_screen(
     let nodes = backends.accessibility.refresh().unwrap_or_default();
     let prioritized = saiva_core::select_prioritized_nodes(&nodes, MAX_PRIORITIZED_ELEMENTS);
     let mut hint = format_selected_labels(&prioritized);
+    if !sensitive {
+        let visible_wins = backends.accessibility.visible_windows();
+        if !visible_wins.is_empty() {
+            let win_block = format!(
+                "Visible windows (front-to-back, physical pixels):
+{}",
+                visible_wins.join("
+")
+            );
+            hint = if hint.is_empty() {
+                win_block
+            } else {
+                format!("{win_block}
+{hint}")
+            };
+        }
+    }
     let mut jpeg = None;
     let use_som = !sensitive && !prefer_clean_for_cua && saiva_core::som_enabled();
     let som_boxes = if use_som {
