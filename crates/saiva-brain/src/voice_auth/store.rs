@@ -22,8 +22,20 @@ pub struct SpeakerProfile {
     pub embeddings: Vec<Vec<f32>>,
     /// L2-normalized centroid across `embeddings`.
     pub centroid: Vec<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub backend: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub embedder_version: Option<u32>,
     pub created_at_unix: u64,
     pub updated_at_unix: u64,
+}
+
+/// Outcome of matching a speaker embedding against enrolled voiceprints.
+#[derive(Debug)]
+pub enum VoiceprintMatch<'a> {
+    Matched(&'a SpeakerProfile, f32),
+    NoProfiles,
+    Incompatible { detail: String },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -125,7 +137,19 @@ impl VoiceprintStore {
         &mut self,
         name: &str,
         role: SpeakerRole,
+        embeddings: Vec<Vec<f32>>,
+    ) -> Result<SpeakerProfile, BrainError> {
+        self.enroll_with_meta(name, role, embeddings, None, None)
+    }
+
+    /// Enroll or update a speaker profile, recording the embedder backend and version.
+    pub fn enroll_with_meta(
+        &mut self,
+        name: &str,
+        role: SpeakerRole,
         mut embeddings: Vec<Vec<f32>>,
+        backend: Option<&str>,
+        embedder_version: Option<u32>,
     ) -> Result<SpeakerProfile, BrainError> {
         let trimmed = name.trim();
         if trimmed.is_empty() {
@@ -147,6 +171,7 @@ impl VoiceprintStore {
         }
         let centroid = compute_centroid(&embeddings);
         let now = unix_now();
+        let backend_owned = backend.map(str::to_string);
 
         if let Some(existing) = self
             .profiles
@@ -156,6 +181,8 @@ impl VoiceprintStore {
             existing.role = role;
             existing.embeddings = embeddings;
             existing.centroid = centroid;
+            existing.backend = backend_owned;
+            existing.embedder_version = embedder_version;
             existing.updated_at_unix = now;
             return Ok(existing.clone());
         }
@@ -167,6 +194,8 @@ impl VoiceprintStore {
             role,
             embeddings,
             centroid,
+            backend: backend_owned,
+            embedder_version,
             created_at_unix: now,
             updated_at_unix: now,
         };
@@ -187,15 +216,68 @@ impl VoiceprintStore {
     pub fn match_embedding(&self, embedding: &[f32]) -> Option<(&SpeakerProfile, f32)> {
         let mut best: Option<(&SpeakerProfile, f32)> = None;
         for profile in &self.profiles {
+            if profile.centroid.len() != embedding.len() {
+                continue;
+            }
             let mut score = cosine_similarity(embedding, &profile.centroid);
             for sample in &profile.embeddings {
-                score = score.max(cosine_similarity(embedding, sample));
+                if sample.len() == embedding.len() {
+                    score = score.max(cosine_similarity(embedding, sample));
+                }
             }
             if best.map(|(_, s)| score > s).unwrap_or(true) {
                 best = Some((profile, score));
             }
         }
         best
+    }
+
+    /// Match `embedding` against enrolled profiles compatible with `(backend, version, dim)`.
+    pub fn match_embedding_for(
+        &self,
+        embedding: &[f32],
+        backend: &str,
+        version: u32,
+    ) -> VoiceprintMatch<'_> {
+        if self.profiles.is_empty() {
+            return VoiceprintMatch::NoProfiles;
+        }
+        let mut best: Option<(&SpeakerProfile, f32)> = None;
+        let mut stored_dims = Vec::new();
+        for profile in &self.profiles {
+            stored_dims.push(profile.centroid.len());
+            if profile.centroid.len() != embedding.len() {
+                continue;
+            }
+            if let Some(ref b) = profile.backend {
+                if !b.eq_ignore_ascii_case(backend) {
+                    continue;
+                }
+            }
+            if let Some(v) = profile.embedder_version {
+                if v != version {
+                    continue;
+                }
+            }
+            let mut score = cosine_similarity(embedding, &profile.centroid);
+            for sample in &profile.embeddings {
+                if sample.len() == embedding.len() {
+                    score = score.max(cosine_similarity(embedding, sample));
+                }
+            }
+            if best.map(|(_, s)| score > s).unwrap_or(true) {
+                best = Some((profile, score));
+            }
+        }
+        match best {
+            Some((profile, score)) => VoiceprintMatch::Matched(profile, score),
+            None => VoiceprintMatch::Incompatible {
+                detail: format!(
+                    "enrolled voiceprint(s) (dim={stored_dims:?}) are incompatible with active backend '{backend}' v{version} (dim={}); re-enroll with `saiva voice enroll <name> --role owner`",
+                    embedding.len()
+                ),
+            },
+        }
     }
 }
 

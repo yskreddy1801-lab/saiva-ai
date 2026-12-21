@@ -12,11 +12,12 @@ use crate::error::BrainError;
 pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
 #[cfg(feature = "native-stt")]
 pub use embedder::OnnxSpeakerEmbedder;
-pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintStore};
+pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintMatch, VoiceprintStore};
 
 pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.62;
+pub const DEFAULT_SPECTRAL_VOICE_AUTH_THRESHOLD: f32 = 0.86;
 pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 700;
-pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 60;
+pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;
 
 #[derive(Debug, Clone)]
 pub struct VoiceAuthConfig {
@@ -47,11 +48,16 @@ impl VoiceAuthConfig {
             .filter(|s| !s.trim().is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(|| store_path.to_path_buf());
+        let default_threshold = if backend == "spectral" {
+            DEFAULT_SPECTRAL_VOICE_AUTH_THRESHOLD
+        } else {
+            DEFAULT_VOICE_AUTH_THRESHOLD
+        };
         let threshold = std::env::var("SAIVA_VOICE_AUTH_THRESHOLD")
             .ok()
             .and_then(|s| s.trim().parse::<f32>().ok())
             .map(|v| v.clamp(0.0, 1.0))
-            .unwrap_or(DEFAULT_VOICE_AUTH_THRESHOLD);
+            .unwrap_or(default_threshold);
         let min_utterance_ms = std::env::var("SAIVA_VOICE_AUTH_MIN_MS")
             .ok()
             .and_then(|s| s.trim().parse::<u64>().ok())
@@ -85,6 +91,7 @@ pub enum RejectReason {
     BelowThreshold,
     TooShortUnauthenticated,
     NoEnrolledSpeakers,
+    IncompatibleVoiceprint,
     BackendUnavailable,
     EmbedderError,
 }
@@ -95,6 +102,7 @@ impl RejectReason {
             Self::BelowThreshold => "below_threshold",
             Self::TooShortUnauthenticated => "too_short_unauthenticated",
             Self::NoEnrolledSpeakers => "no_enrolled_speakers",
+            Self::IncompatibleVoiceprint => "incompatible_voiceprint",
             Self::BackendUnavailable => "backend_unavailable",
             Self::EmbedderError => "embedder_error",
         }
@@ -135,6 +143,20 @@ impl VoiceAuthDecision {
             Self::Rejected {
                 best_similarity, ..
             } => *best_similarity,
+        }
+    }
+
+    pub fn best_candidate(&self) -> Option<&str> {
+        match self {
+            Self::Accepted { speaker, .. } => Some(&speaker.name),
+            Self::Rejected { best_candidate, .. } => best_candidate.as_deref(),
+        }
+    }
+
+    pub fn detail(&self) -> Option<&str> {
+        match self {
+            Self::Accepted { .. } => None,
+            Self::Rejected { detail, .. } => Some(detail.as_str()),
         }
     }
 
@@ -354,8 +376,10 @@ impl VoiceAuthMiddleware {
             };
         }
 
-        // Full utterance (>= min_utterance_ms): compute speaker embedding & match.
+        // Full utterance (>= min_utterance_ms): ALWAYS compute speaker embedding
+        // and match against enrolled voiceprints (never bypassed by trust window).
         let Some(embedder) = self.embedder.as_mut() else {
+            self.last_verified = None;
             self.rejected_count += 1;
             let detail = self
                 .backend_error
@@ -376,9 +400,12 @@ impl VoiceAuthMiddleware {
             };
         };
 
+        let backend_name = embedder.name();
+        let backend_ver = embedder.version();
         let emb = match embedder.embed(pcm16) {
             Ok(e) => e,
             Err(err) => {
+                self.last_verified = None;
                 self.rejected_count += 1;
                 tracing::warn!(
                     duration_ms,
@@ -396,71 +423,101 @@ impl VoiceAuthMiddleware {
             }
         };
 
-        if let Some((profile, similarity)) = self.store.match_embedding(&emb) {
-            if similarity >= self.config.threshold {
-                let speaker = ActiveSpeaker {
-                    id: profile.id.clone(),
-                    name: profile.name.clone(),
-                    role: profile.role,
-                };
-                self.last_verified = Some(VerifiedSession {
-                    speaker: speaker.clone(),
-                    verified_at: now,
-                    similarity,
-                });
-                self.last_speaker = Some(LastSpeakerInfo {
-                    id: speaker.id.clone(),
-                    name: speaker.name.clone(),
-                    role: speaker.role,
-                    similarity,
-                    via: VerifiedVia::Voiceprint,
-                });
-                self.accepted_count += 1;
-                tracing::info!(
-                    speaker = %speaker.name,
-                    role = %speaker.role,
-                    duration_ms,
+        match self
+            .store
+            .match_embedding_for(&emb, backend_name, backend_ver)
+        {
+            VoiceprintMatch::Matched(profile, similarity) => {
+                if similarity >= self.config.threshold {
+                    let speaker = ActiveSpeaker {
+                        id: profile.id.clone(),
+                        name: profile.name.clone(),
+                        role: profile.role,
+                    };
+                    self.last_verified = Some(VerifiedSession {
+                        speaker: speaker.clone(),
+                        verified_at: now,
+                        similarity,
+                    });
+                    self.last_speaker = Some(LastSpeakerInfo {
+                        id: speaker.id.clone(),
+                        name: speaker.name.clone(),
+                        role: speaker.role,
+                        similarity,
+                        via: VerifiedVia::Voiceprint,
+                    });
+                    self.accepted_count += 1;
+                    tracing::info!(
+                        speaker = %speaker.name,
+                        role = %speaker.role,
+                        backend = backend_name,
+                        duration_ms,
+                        similarity,
+                        threshold = self.config.threshold,
+                        via = "voiceprint",
+                        "voice_auth accepted utterance"
+                    );
+                    return VoiceAuthDecision::Accepted {
+                        speaker,
+                        similarity,
+                        via: VerifiedVia::Voiceprint,
+                        duration_ms,
+                    };
+                }
+                // Invalidate trust window immediately on any rejected speaker.
+                self.last_verified = None;
+                self.rejected_count += 1;
+                let best_name = profile.name.clone();
+                tracing::warn!(
+                    best_candidate = %best_name,
+                    backend = backend_name,
                     similarity,
                     threshold = self.config.threshold,
-                    via = "voiceprint",
-                    "voice_auth accepted utterance"
-                );
-                return VoiceAuthDecision::Accepted {
-                    speaker,
-                    similarity,
-                    via: VerifiedVia::Voiceprint,
                     duration_ms,
-                };
+                    reason = "below_threshold",
+                    "voice_auth rejected utterance below cosine threshold"
+                );
+                VoiceAuthDecision::Rejected {
+                    reason: RejectReason::BelowThreshold,
+                    best_similarity: Some(similarity),
+                    best_candidate: Some(best_name),
+                    duration_ms,
+                    detail: format!(
+                        "speaker similarity {similarity:.3} below threshold {:.3}",
+                        self.config.threshold
+                    ),
+                }
             }
-            self.rejected_count += 1;
-            let best_name = profile.name.clone();
-            tracing::warn!(
-                best_candidate = %best_name,
-                similarity,
-                threshold = self.config.threshold,
-                duration_ms,
-                reason = "below_threshold",
-                "voice_auth rejected utterance below cosine threshold"
-            );
-            return VoiceAuthDecision::Rejected {
-                reason: RejectReason::BelowThreshold,
-                best_similarity: Some(similarity),
-                best_candidate: Some(best_name),
-                duration_ms,
-                detail: format!(
-                    "speaker similarity {similarity:.3} below threshold {:.3}",
-                    self.config.threshold
-                ),
-            };
-        }
-
-        self.rejected_count += 1;
-        VoiceAuthDecision::Rejected {
-            reason: RejectReason::NoEnrolledSpeakers,
-            best_similarity: None,
-            best_candidate: None,
-            duration_ms,
-            detail: "no matching speaker profile".into(),
+            VoiceprintMatch::Incompatible { detail } => {
+                self.last_verified = None;
+                self.rejected_count += 1;
+                tracing::warn!(
+                    backend = backend_name,
+                    backend_version = backend_ver,
+                    duration_ms,
+                    reason = "incompatible_voiceprint",
+                    detail = %detail,
+                    "voice_auth rejected utterance: incompatible stored voiceprint"
+                );
+                VoiceAuthDecision::Rejected {
+                    reason: RejectReason::IncompatibleVoiceprint,
+                    best_similarity: None,
+                    best_candidate: None,
+                    duration_ms,
+                    detail,
+                }
+            }
+            VoiceprintMatch::NoProfiles => {
+                self.last_verified = None;
+                self.rejected_count += 1;
+                VoiceAuthDecision::Rejected {
+                    reason: RejectReason::NoEnrolledSpeakers,
+                    best_similarity: None,
+                    best_candidate: None,
+                    duration_ms,
+                    detail: "no matching speaker profile".into(),
+                }
+            }
         }
     }
 

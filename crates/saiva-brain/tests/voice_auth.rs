@@ -364,3 +364,82 @@ fn missing_onnx_model_fails_closed_without_crashing() {
         "expected actionable error message, got: {msg}"
     );
 }
+
+#[test]
+fn trust_window_never_bypasses_full_impostor_and_invalidates_on_reject() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("vp.dat");
+    let mut store = VoiceprintStore::new();
+    store
+        .enroll("Sai", SpeakerRole::Owner, vec![vec![1.0, 0.0, 0.0, 0.0]])
+        .unwrap();
+    store.save(&store_path).unwrap();
+
+    let cfg = test_config(store_path);
+    let mut auth = VoiceAuthMiddleware::with_embedder(cfg, store, Box::new(BandMockEmbedder));
+    let t0 = Instant::now();
+
+    // 1. Full owner utterance establishes trust window.
+    let owner_full = vec![2_000i16; (SAMPLE_RATE_HZ as usize * 3) / 2];
+    assert!(auth.verify(&owner_full, t0).is_accepted());
+
+    // 2. Full-length impostor utterance 2s later MUST be rejected (never bypassed by trust window).
+    let impostor_full = vec![12_000i16; (SAMPLE_RATE_HZ as usize * 3) / 2];
+    match auth.verify(&impostor_full, t0 + Duration::from_secs(2)) {
+        VoiceAuthDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectReason::BelowThreshold);
+        }
+        other => panic!("full impostor utterance must be rejected, got {other:?}"),
+    }
+
+    // 3. Trust window must now be invalidated: a short (< min_ms) follow-up is rejected.
+    let short_followup = vec![2_000i16; (SAMPLE_RATE_HZ as usize) / 4];
+    match auth.verify(&short_followup, t0 + Duration::from_secs(3)) {
+        VoiceAuthDecision::Rejected { reason, .. } => {
+            assert_eq!(reason, RejectReason::TooShortUnauthenticated);
+        }
+        other => panic!("short utterance after rejection must not use trust window, got {other:?}"),
+    }
+}
+
+#[test]
+fn incompatible_legacy_voiceprint_fails_closed() {
+    let dir = tempfile::tempdir().unwrap();
+    let store_path = dir.path().join("vp.dat");
+    // Simulate a legacy 64-dim spectral v1 voiceprint stored on disk.
+    let mut store = VoiceprintStore::new();
+    let mut legacy = vec![0.0f32; 64];
+    legacy[0] = -0.98;
+    legacy[1] = -0.04;
+    store.enroll("Sai", SpeakerRole::Owner, vec![legacy]).unwrap();
+    store.save(&store_path).unwrap();
+
+    let cfg = test_config(store_path);
+    let mut auth = VoiceAuthMiddleware::with_embedder(
+        cfg,
+        store,
+        Box::new(SpectralSpeakerEmbedder::new()),
+    );
+    let speech = synth_voice(1_500, 140.0, 900.0, 8_000.0);
+    match auth.verify(&speech, Instant::now()) {
+        VoiceAuthDecision::Rejected { reason, detail, .. } => {
+            assert_eq!(reason, RejectReason::IncompatibleVoiceprint);
+            assert!(detail.contains("re-enroll"), "expected re-enroll hint: {detail}");
+        }
+        other => panic!("legacy 64-dim voiceprint must fail closed, got {other:?}"),
+    }
+}
+
+#[test]
+fn spectral_v2_is_68_dim_and_not_c0_dominated() {
+    let mut emb = SpectralSpeakerEmbedder::new();
+    let low_voice = synth_voice(1_500, 115.0, 720.0, 8_000.0);
+    let high_voice = synth_voice(1_500, 290.0, 2_600.0, 8_000.0);
+    let v1 = emb.embed(&low_voice).unwrap();
+    let v2 = emb.embed(&high_voice).unwrap();
+    assert_eq!(v1.len(), SpectralSpeakerEmbedder::DIM);
+    assert_eq!(v1.len(), 68);
+    assert!(v1[0].abs() < 0.85, "dim 0 must not dominate norm: {}", v1[0]);
+    let cross = saiva_brain::cosine_similarity(&v1, &v2);
+    assert!(cross < 0.70, "distinct synthetic voices must separate cleanly, got {cross:.4}");
+}

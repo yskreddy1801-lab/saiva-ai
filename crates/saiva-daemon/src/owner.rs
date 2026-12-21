@@ -408,8 +408,22 @@ impl Owner {
         }
         let (active_app, active_title) = self.backends.accessibility.foreground_window();
         let reason = decision.reason_str().unwrap_or("rejected");
+        let (backend, threshold) = self
+            .voice
+            .voice_auth
+            .as_ref()
+            .map(|a| (a.config().backend.as_str(), a.config().threshold))
+            .unwrap_or(("unknown", 0.0));
+        let score_part = match decision.similarity() {
+            Some(sim) => format!(", score={sim:.3}, threshold={threshold:.3}"),
+            None => format!(", threshold={threshold:.3}"),
+        };
+        let cand_part = match decision.best_candidate() {
+            Some(c) => format!(", candidate={c}"),
+            None => String::new(),
+        };
         let detail = format!(
-            "voice authorization rejected live microphone utterance ({reason}, {} ms); skipped STT/LLM",
+            "voice authorization rejected live microphone utterance (reason={reason}, backend={backend}{score_part}{cand_part}, {} ms); skipped STT/LLM",
             decision.duration_ms()
         );
         let _ = self.session.audit.record(AuditEntry::sanitized(

@@ -593,7 +593,13 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
 
             let mut store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
             let profile = store
-                .enroll(&name, parsed_role, embeddings)
+                .enroll_with_meta(
+                    &name,
+                    parsed_role,
+                    embeddings,
+                    Some(embedder.name()),
+                    Some(embedder.version()),
+                )
                 .map_err(|e| e.to_string())?;
             store.save(&store_path).map_err(|e| e.to_string())?;
             print_json_or(

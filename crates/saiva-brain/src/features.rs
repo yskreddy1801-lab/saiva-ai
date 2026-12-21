@@ -139,16 +139,66 @@ fn hann(n: usize) -> Vec<f32> {
 fn rfft_power(frame: &[f32]) -> Vec<f32> {
     let n = frame.len();
     let bins = n / 2 + 1;
+    if !n.is_power_of_two() || n < 2 {
+        let mut out = vec![0.0f32; bins];
+        for (k, slot) in out.iter_mut().enumerate() {
+            let mut re = 0.0f32;
+            let mut im = 0.0f32;
+            for (t, sample) in frame.iter().enumerate() {
+                let angle = -2.0 * std::f32::consts::PI * (k * t) as f32 / n as f32;
+                re += sample * angle.cos();
+                im += sample * angle.sin();
+            }
+            *slot = re * re + im * im;
+        }
+        return out;
+    }
+
+    let mut re = frame.to_vec();
+    let mut im = vec![0.0f32; n];
+    let mut j = 0usize;
+    for i in 1..n {
+        let mut bit = n >> 1;
+        while (j & bit) != 0 {
+            j ^= bit;
+            bit >>= 1;
+        }
+        j ^= bit;
+        if i < j {
+            re.swap(i, j);
+        }
+    }
+    let mut len = 2usize;
+    while len <= n {
+        let half = len >> 1;
+        let step = -2.0 * std::f32::consts::PI / len as f32;
+        let wlen_re = step.cos();
+        let wlen_im = step.sin();
+        let mut i = 0usize;
+        while i < n {
+            let mut w_re = 1.0f32;
+            let mut w_im = 0.0f32;
+            for k in 0..half {
+                let u_re = re[i + k];
+                let u_im = im[i + k];
+                let v_re = re[i + k + half] * w_re - im[i + k + half] * w_im;
+                let v_im = re[i + k + half] * w_im + im[i + k + half] * w_re;
+                re[i + k] = u_re + v_re;
+                im[i + k] = u_im + v_im;
+                re[i + k + half] = u_re - v_re;
+                im[i + k + half] = u_im - v_im;
+                let next_re = w_re * wlen_re - w_im * wlen_im;
+                let next_im = w_re * wlen_im + w_im * wlen_re;
+                w_re = next_re;
+                w_im = next_im;
+            }
+            i += len;
+        }
+        len <<= 1;
+    }
     let mut out = vec![0.0f32; bins];
     for (k, slot) in out.iter_mut().enumerate() {
-        let mut re = 0.0f32;
-        let mut im = 0.0f32;
-        for (t, sample) in frame.iter().enumerate() {
-            let angle = -2.0 * std::f32::consts::PI * (k * t) as f32 / n as f32;
-            re += sample * angle.cos();
-            im += sample * angle.sin();
-        }
-        *slot = re * re + im * im;
+        *slot = re[k] * re[k] + im[k] * im[k];
     }
     out
 }

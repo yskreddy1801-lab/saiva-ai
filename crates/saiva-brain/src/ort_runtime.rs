@@ -30,7 +30,8 @@ pub fn find_ort_dylib() -> Option<PathBuf> {
         roots.push(PathBuf::from(dir));
     }
     if let Ok(home) = std::env::var("HOME").or_else(|_| std::env::var("USERPROFILE")) {
-        roots.push(PathBuf::from(home).join(".saiva").join("runtime"));
+        roots.push(PathBuf::from(&home).join(".saiva").join("runtime"));
+        roots.push(PathBuf::from(home).join(".saiva").join("models"));
     }
     roots.push(PathBuf::from("."));
     for root in roots {

@@ -104,4 +104,9 @@ async fn live_mic_loop_routes_through_voice_auth_and_attributes_audit_speaker() 
         .collect();
     assert_eq!(rejected.len(), 1, "rejected live voice must be audited: {entries:?}");
     assert!(rejected[0].utterance.is_none(), "no transcript for rejected audio");
+    let rej_detail = rejected[0].detail.as_deref().unwrap_or("");
+    assert!(rej_detail.contains("reason=below_threshold"), "detail={rej_detail}");
+    assert!(rej_detail.contains("score="), "detail={rej_detail}");
+    assert!(rej_detail.contains("threshold=0.930"), "detail={rej_detail}");
+    assert!(rej_detail.contains("candidate=Sai"), "detail={rej_detail}");
 }
