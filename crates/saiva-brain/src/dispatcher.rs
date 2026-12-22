@@ -14,6 +14,10 @@ use crate::router::{local_decide_addressed, RoutePlan};
 pub const MAX_STEPS: usize = 12;
 /// Time for the UI to settle after actions before the next observation.
 const SETTLE_MS: u64 = 350;
+/// Maximum UI actions executed from one planner response before re-observing.
+pub const MAX_BATCH_ACTIONS: usize = 8;
+/// Pause after a focus-changing action before the next action in the same batch.
+const BATCH_SETTLE_MS: u64 = 150;
 
 #[derive(Debug, Default)]
 pub struct TurnLog {
@@ -38,6 +42,13 @@ struct StepResult {
     failures: Vec<String>,
     rejected: Vec<String>,
     clicks: Vec<(i32, i32)>,
+    /// UI actions attempted from this response.
+    ui_actions: usize,
+    /// Why the rest of the batch was abandoned, and at which action.
+    halted: Option<(usize, String)>,
+    skipped: usize,
+    /// The last action may have moved focus, so settle and re-bind state.
+    rebind: bool,
 }
 
 /// Unambiguous local reflexes (`stop`, `pause`, `resume`, `confirm`,
@@ -58,6 +69,9 @@ pub async fn run_turn(
     let mut log = TurnLog::default();
     if !local_decide_addressed(user_text) {
         return Ok(log);
+    }
+    if session.state != SessionState::Confirming {
+        session.observation = None;
     }
     let (active_app, fg_title) = backends.accessibility.foreground_window();
     let active_window = fg_title.or_else(|| foreground_window_title(backends));
@@ -199,6 +213,11 @@ pub async fn run_turn(
         )
         .await
     };
+
+    // A pending confirm keeps its observation so the approved action is preflighted.
+    if session.state != SessionState::Confirming {
+        session.observation = None;
+    }
 
     let note = match &outcome {
         Ok(exit_reason) => exit_reason.clone(),
@@ -412,47 +431,52 @@ where
             res = &mut fut => return res.map(Some),
             _ = tick.tick() => {
                 let _ = backends.audio.poll_capture_16k();
-                for event in backends.hooks.poll() {
-                    match session.handle_hook_event(&event) {
-                        saiva_core::TakeoverAction::Pause => {
-                            let _ = backends.input.release_held();
-                        }
-                        saiva_core::TakeoverAction::HardStop => {
-                            let _ = backends.input.release_held();
-                            let _ = backends.hud.clear_guide();
-                            let _ = backends.hud.clear_target_cue();
-                            let _ = backends.audio.interrupt_playback();
-                            let _ = backends.speech.interrupt();
-                        }
-                        saiva_core::TakeoverAction::None => {}
-                    }
-                }
-                if backends.hud.poll_stop() {
-                    session.pause();
-                    let _ = backends.input.release_held();
-                    let _ = backends.hud.clear_guide();
-                    let _ = backends.hud.clear_target_cue();
-                    let _ = backends.audio.interrupt_playback();
-                    let _ = backends.speech.interrupt();
-                } else if backends.hud.poll_toggle() || backends.hooks.poll_hotkey() {
-                    if matches!(
-                        session.state,
-                        SessionState::Paused | SessionState::Idle | SessionState::Stopped
-                    ) {
-                        // Leave paused/stopped state alone; only an active turn is cancelled.
-                    } else {
-                        session.pause();
-                        let _ = backends.audio.interrupt_playback();
-                        let _ = backends.speech.interrupt();
-                    }
-                }
-                if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
+                if poll_interrupt(session, backends, false) {
                     let _ = backends.hud.show_pill(session.hud_pill());
                     return Ok(None);
                 }
             }
         }
     }
+}
+
+/// Apply pending Stop / Escape / hotkey / takeover input. Returns true when the
+/// session is now paused or stopped. `mid_turn` is set between batched actions,
+/// where the session is Idle although a turn is still running.
+fn poll_interrupt(session: &mut Session, backends: &mut DesktopBackends, mid_turn: bool) -> bool {
+    for event in backends.hooks.poll() {
+        match session.handle_hook_event(&event) {
+            saiva_core::TakeoverAction::Pause => {
+                let _ = backends.input.release_held();
+            }
+            saiva_core::TakeoverAction::HardStop => {
+                let _ = backends.input.release_held();
+                let _ = backends.hud.clear_guide();
+                let _ = backends.hud.clear_target_cue();
+                let _ = backends.audio.interrupt_playback();
+                let _ = backends.speech.interrupt();
+            }
+            saiva_core::TakeoverAction::None => {}
+        }
+    }
+    if backends.hud.poll_stop() {
+        session.pause();
+        let _ = backends.input.release_held();
+        let _ = backends.hud.clear_guide();
+        let _ = backends.hud.clear_target_cue();
+        let _ = backends.audio.interrupt_playback();
+        let _ = backends.speech.interrupt();
+    } else if backends.hud.poll_toggle() || backends.hooks.poll_hotkey() {
+        // Outside a turn, leave paused/idle/stopped state alone.
+        let inactive = matches!(session.state, SessionState::Paused | SessionState::Stopped)
+            || (!mid_turn && session.state == SessionState::Idle);
+        if !inactive {
+            session.pause();
+            let _ = backends.audio.interrupt_playback();
+            let _ = backends.speech.interrupt();
+        }
+    }
+    matches!(session.state, SessionState::Stopped | SessionState::Paused)
 }
 
 async fn run_observed_loop<F, Fut>(
@@ -513,7 +537,7 @@ where
             break;
         }
 
-        let observation = if step_eval.decision == PolicyDecisionKind::NoCloudVision && cloud_brain
+        let mut observation = if step_eval.decision == PolicyDecisionKind::NoCloudVision && cloud_brain
         {
             let rule_pat = step_eval
                 .matched_rule
@@ -535,10 +559,12 @@ where
             Observation {
                 hint: String::new(),
                 jpeg: None,
+                window: backends.capture.window_observation(),
             }
         } else {
             observe_screen(backends, step_eval.decision.is_sensitive(), crate::provider::is_cua_brain_spec(brain_spec) && !saiva_core::som_explicitly_enabled())
         };
+        session.observation = observation.window.take();
         let current_fp = observation_fingerprint(
             &observation,
             step_app.as_deref(),
@@ -718,6 +744,14 @@ async fn run_planner_stream(
             }
         }
     }
+    if let Some((index, reason)) = &result.halted {
+        if result.skipped > 0 {
+            result.failures.push(format!(
+                "batch halted at action {index} ({reason}); {} remaining command(s) not run",
+                result.skipped
+            ));
+        }
+    }
     result.commands = log.reports.len() - before;
     result.rejected = log.rejected[rejected_before..].to_vec();
     Ok(result)
@@ -726,6 +760,7 @@ async fn run_planner_stream(
 struct Observation {
     hint: String,
     jpeg: Option<Vec<u8>>,
+    window: Option<saiva_core::WindowObservation>,
 }
 
 /// Set SAIVA_DEBUG_FRAMES=1 (or true/yes/on) to dump the exact JPEG and UIA
@@ -735,7 +770,7 @@ pub const ENV_DEBUG_FRAMES: &str = "SAIVA_DEBUG_FRAMES";
 
 /// Maximum prioritized UIA elements included in both the Set-of-Mark overlay
 /// and the planner prompt (strict 1:1 parity).
-pub const MAX_PRIORITIZED_ELEMENTS: usize = 100;
+pub const MAX_PRIORITIZED_ELEMENTS: usize = saiva_core::MAX_RANKED_UIA_NODES;
 
 pub fn debug_frames_enabled_from_value(val: Option<&str>) -> bool {
     val.map(|v| {
@@ -791,6 +826,7 @@ fn observe_screen(
         }
     }
     let mut jpeg = None;
+    let mut window = None;
     let use_som = !sensitive && !prefer_clean_for_cua && saiva_core::som_enabled();
     let som_boxes = if use_som {
         saiva_core::som_boxes_from_nodes(&prioritized)
@@ -803,6 +839,7 @@ fn observe_screen(
         backends.capture.capture()
     };
     if let Ok(frame) = frame_res {
+        window = frame.observation;
         let dims = if use_som && !frame.private_mode {
             format!(
                 "Screen size: {}x{} pixels. Screenshot has numbered Set-of-Mark boxes [N] matching #N below (1:1 parity) plus 200px ruler ticks on top/left edges; prefer click #N when a numbered box matches your target.",
@@ -826,7 +863,7 @@ fn observe_screen(
             jpeg = Some(frame.jpeg);
         }
     }
-    Observation { hint, jpeg }
+    Observation { hint, jpeg, window }
 }
 
 /// Format an already-prioritized node list (1:1 parity with Set-of-Mark boxes).
@@ -972,12 +1009,49 @@ fn apply_outcome(
         ParseOutcome::Ignored => Ok(false),
         ParseOutcome::Rejected { line, error } => {
             log.rejected.push(format!("{line}: {error}"));
+            // Later actions may depend on the one that could not be parsed.
+            result
+                .halted
+                .get_or_insert_with(|| (result.ui_actions + 1, "unparseable command".into()));
             Ok(false)
         }
         ParseOutcome::Command(cmd) => {
             let action = is_ui_action(&cmd);
             let is_wait = matches!(cmd, Command::Wait { .. });
             let is_done = matches!(cmd, Command::Done { .. });
+            if result.halted.is_some() {
+                result.skipped += 1;
+                result.failed |= action;
+                return Ok(false);
+            }
+            if action {
+                if result.ui_actions >= MAX_BATCH_ACTIONS {
+                    result.halted = Some((
+                        result.ui_actions + 1,
+                        format!("batch limit of {MAX_BATCH_ACTIONS} actions"),
+                    ));
+                    result.skipped += 1;
+                    result.failed = true;
+                    return Ok(false);
+                }
+                result.ui_actions += 1;
+                if result.ui_actions > 1 {
+                    if result.rebind && session.mode != ExecutionMode::DryRun {
+                        std::thread::sleep(std::time::Duration::from_millis(BATCH_SETTLE_MS));
+                        if session.observation.is_some() {
+                            session.observation = backends.capture.window_observation();
+                        }
+                        result.rebind = false;
+                    }
+                    if poll_interrupt(session, backends, true) {
+                        result.interrupted = true;
+                        result.halted = Some((result.ui_actions, format!("{:?}", session.state)));
+                        result.skipped += 1;
+                        return Ok(false);
+                    }
+                }
+            }
+            let index = result.ui_actions.max(1);
             match execute_command(session, backends, &cmd, Origin::Model) {
                 Ok(report) => {
                     if report.outcome == ExecOutcome::Done {
@@ -1002,25 +1076,50 @@ fn apply_outcome(
                         }
                         _ => {}
                     }
-                    if report.outcome == ExecOutcome::WaitingConfirm {
-                        result.interrupted = true;
+                    match report.outcome {
+                        ExecOutcome::WaitingConfirm => {
+                            result.interrupted = true;
+                            result.halted = Some((index, "waiting for local Confirm".into()));
+                        }
+                        ExecOutcome::Denied => {
+                            result.failed = true;
+                            result.halted = Some((index, format!("blocked: {}", report.detail)));
+                        }
+                        _ if report.detail.ends_with(saiva_core::READBACK_MISMATCH) => {
+                            result.failed = true;
+                            result.halted = Some((index, "typed text not confirmed".into()));
+                        }
+                        _ => {}
                     }
+                    result.rebind |= matches!(
+                        cmd,
+                        Command::Click { .. }
+                            | Command::Double { .. }
+                            | Command::Drag { .. }
+                            | Command::ClickElement { .. }
+                            | Command::PressElement { .. }
+                            | Command::FocusElement { .. }
+                            | Command::Press { .. }
+                            | Command::Open { .. }
+                    );
                     log.reports.push(report);
                 }
                 Err(CoreError::Stopped | CoreError::Paused) => {
                     result.interrupted = true;
-                    return Ok(true);
+                    result.halted = Some((index, format!("{:?}", session.state)));
+                    return Ok(false);
                 }
                 Err(err) => {
                     result.failed = true;
                     result.failures.push(format!("{} -> {err}", cmd.summary()));
+                    result.halted = Some((index, err.to_string()));
                     return Ok(false);
                 }
             }
             if is_done {
                 result.done = true;
             }
-            Ok(result.done)
+            Ok(result.done && result.halted.is_none())
         }
     }
 }
@@ -1029,6 +1128,126 @@ fn apply_outcome(
 mod tests {
     use super::*;
     use saiva_core::AccessibilityNode;
+
+    async fn run_batch(
+        fake: saiva_core::FakeDesktop,
+        session: &mut Session,
+        lines: &str,
+    ) -> (StepResult, TurnLog) {
+        let mut backends = fake.into_backends();
+        let mut log = TurnLog::default();
+        let result = run_planner_stream(session, &mut backends, stream_of(lines), &mut log)
+            .await
+            .unwrap();
+        (result, log)
+    }
+
+    fn observed_window() -> (saiva_core::WindowObservation, saiva_core::WindowProbe) {
+        let obs = saiva_core::WindowObservation {
+            hwnd: 1,
+            bounds: (0, 0, 800, 600),
+            covering: Vec::new(),
+            screen: (1920, 1080),
+        };
+        let probe = saiva_core::WindowProbe {
+            exists: true,
+            visible: true,
+            minimized: false,
+            bounds: (0, 0, 800, 600),
+            foreground: 1,
+            window_at_point: Some(1),
+            screen: (1920, 1080),
+        };
+        (obs, probe)
+    }
+
+    #[tokio::test]
+    async fn batch_runs_click_type_enter_in_order() {
+        let fake = saiva_core::FakeDesktop::default();
+        let input = fake.input.log.clone();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let (result, log) = run_batch(
+            fake,
+            &mut session,
+            "click 100 100\ntype \"hello\"\npress enter\ndone\n",
+        )
+        .await;
+        assert!(result.done && !result.failed, "{result:?}");
+        assert_eq!(log.reports.len(), 4);
+        let input = input.lock().unwrap().join("|");
+        let at = |s: &str| input.find(s).unwrap_or_else(|| panic!("{s} missing: {input}"));
+        assert!(at("click 100 100") < at("type hello") && at("type hello") < at("press enter"));
+    }
+
+    #[tokio::test]
+    async fn batch_stops_on_first_failure_and_reports_the_index() {
+        let fake = saiva_core::FakeDesktop::default();
+        let input = fake.input.log.clone();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let (result, _) = run_batch(
+            fake,
+            &mut session,
+            "click 100 100\nclick #99\ntype \"hello\"\ndone\n",
+        )
+        .await;
+        assert!(result.failed && !result.done);
+        assert_eq!(result.halted.as_ref().map(|h| h.0), Some(2));
+        assert!(result.failures.iter().any(|f| f.contains("2 remaining")), "{result:?}");
+        assert!(!input.lock().unwrap().join("|").contains("type hello"));
+    }
+
+    #[tokio::test]
+    async fn batch_stops_on_needs_confirm() {
+        let fake = saiva_core::FakeDesktop::default();
+        let input = fake.input.log.clone();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let (result, log) =
+            run_batch(fake, &mut session, "press ctrl+w\ntype \"hello\"\npress enter\n").await;
+        assert!(result.interrupted, "{result:?}");
+        assert_eq!(log.reports[0].outcome, ExecOutcome::WaitingConfirm);
+        assert_eq!(log.reports.len(), 1);
+        assert!(input.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn batch_halts_when_readback_does_not_show_the_text() {
+        let mut fake = saiva_core::FakeDesktop::default();
+        fake.accessibility.field_value = Some(saiva_core::FieldValue::Text("other".into()));
+        let input = fake.input.log.clone();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let (result, log) =
+            run_batch(fake, &mut session, "type \"hello\"\npress enter\ndone\n").await;
+        assert!(result.failed && !result.done);
+        assert!(log.reports[0].detail.ends_with(saiva_core::READBACK_MISMATCH));
+        assert!(!input.lock().unwrap().join("|").contains("press"));
+    }
+
+    #[tokio::test]
+    async fn preflight_blocks_typing_after_focus_moves() {
+        let fake = saiva_core::FakeDesktop::default();
+        let input = fake.input.log.clone();
+        let (obs, mut probe) = observed_window();
+        probe.foreground = 2;
+        *fake.capture.window.lock().unwrap() = Some((obs.clone(), probe));
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.observation = Some(obs);
+        let (result, _) =
+            run_batch(fake, &mut session, "type \"hello\"\npress enter\n").await;
+        assert!(result.failures[0].contains("preflight_failed: focus_changed"), "{result:?}");
+        assert!(input.lock().unwrap().is_empty());
+        assert_eq!(session.state, SessionState::Idle);
+    }
+
+    #[tokio::test]
+    async fn batch_is_capped() {
+        let fake = saiva_core::FakeDesktop::default();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let lines = "press tab\n".repeat(MAX_BATCH_ACTIONS + 3);
+        let (result, log) = run_batch(fake, &mut session, &lines).await;
+        assert_eq!(log.reports.len(), MAX_BATCH_ACTIONS);
+        assert_eq!(result.skipped, 3);
+        assert!(result.failed);
+    }
 
     #[test]
     fn labels_include_ids_roles_and_center_coordinates() {

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use crate::CoreError;
+use crate::{CoreError, FieldValue, WindowObservation, WindowProbe};
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CapturedFrame {
@@ -8,6 +8,9 @@ pub struct CapturedFrame {
     pub height: u32,
     pub jpeg: Vec<u8>,
     pub private_mode: bool,
+    /// Foreground window state at capture time, used by action preflight.
+    #[serde(default)]
+    pub observation: Option<WindowObservation>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -38,6 +41,15 @@ pub trait ScreenCapture: Send {
         self.capture()
     }
     fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError>;
+    /// Current foreground window state (`None` when unsupported).
+    fn window_observation(&mut self) -> Option<WindowObservation> {
+        None
+    }
+    /// Live state of a previously observed window and the window under `point`.
+    fn probe_window(&mut self, hwnd: u64, point: Option<(i32, i32)>) -> Option<WindowProbe> {
+        let _ = (hwnd, point);
+        None
+    }
 }
 
 pub trait AccessibilityTree: Send {
@@ -49,6 +61,12 @@ pub trait AccessibilityTree: Send {
     fn press(&mut self, id: u32) -> Result<(), CoreError>;
     fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError>;
     fn focus(&mut self, id: u32) -> Result<(), CoreError>;
+    /// Best-effort value of element `id`, or of the focused element. Must never
+    /// read a password field.
+    fn read_value(&mut self, id: Option<u32>) -> Option<FieldValue> {
+        let _ = id;
+        None
+    }
     /// Best-effort active foreground application/process name and window title.
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
         (None, None)

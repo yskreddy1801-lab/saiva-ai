@@ -16,6 +16,8 @@ pub enum CoreError {
     NeedsConfirm,
     #[error("confirm approval rejected: {0}")]
     ConfirmRejected(String),
+    #[error("preflight_failed: {0}; re-observe before acting")]
+    PreflightFailed(&'static str),
     #[error("calm guard cancelled the click")]
     CalmCancelled,
     #[error("password fields are never read or typed into")]

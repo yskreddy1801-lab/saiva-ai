@@ -13,6 +13,8 @@ mod capture;
 #[cfg(windows)]
 mod creds;
 #[cfg(windows)]
+mod cursor;
+#[cfg(windows)]
 mod dpi;
 #[cfg(windows)]
 mod hooks;
@@ -24,6 +26,8 @@ mod input;
 mod jpeg;
 #[cfg(windows)]
 mod launch;
+#[cfg(windows)]
+mod observe;
 #[cfg(windows)]
 mod private;
 #[cfg(windows)]

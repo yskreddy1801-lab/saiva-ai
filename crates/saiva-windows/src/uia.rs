@@ -3,8 +3,9 @@
 use std::time::{Duration, Instant};
 
 use saiva_core::{
-    index_visible_nodes, require_actionable_node, AccessibilityNode, AccessibilityTree, CoreError,
-    UiaPattern,
+    index_visible_nodes, is_interactive_som_role, rank_and_prune, require_actionable_node,
+    AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker, FieldValue, RankSignals,
+    UiaPattern, MAX_RANKED_UIA_NODES,
 };
 use windows::core::BSTR;
 use windows::core::PWSTR;
@@ -34,6 +35,7 @@ use windows::Win32::UI::Accessibility::{
     UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
     UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
     UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
+    UIA_HasKeyboardFocusPropertyId, UIA_SelectionItemIsSelectedPropertyId,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -44,28 +46,68 @@ use windows::Win32::UI::WindowsAndMessaging::{
 /// Outlook, Edge) reach deep interactive controls (filter pills, tabs, chat
 /// items) without stalling observation.
 const MAX_UIA_DEPTH: usize = 32;
-const MAX_UIA_NODES: usize = 350;
+/// Candidates collected before ranking prunes to `MAX_RANKED_UIA_NODES`.
+const MAX_UIA_NODES: usize = 500;
 const MAX_UIA_VISITED: usize = 5000;
 const UIA_BUDGET: Duration = Duration::from_millis(600);
+/// Hard limit on a tree walk; a hung app must not stall the voice loop.
+const WALK_DEADLINE: Duration = Duration::from_millis(1300);
+const READBACK_DEADLINE: Duration = Duration::from_millis(400);
+
+/// UIA interface pointers created in the MTA may cross MTA threads.
+struct Agile<T>(T);
+unsafe impl<T> Send for Agile<T> {}
+
+enum Job {
+    Walk(isize),
+    /// Value of an element, or of the focused element.
+    Value(Option<Agile<IUIAutomationElement>>),
+}
+
+type Walked = (Vec<AccessibilityNode>, Agile<Vec<IUIAutomationElement>>);
+
+enum Reply {
+    Walk(Result<Walked, CoreError>),
+    Value(Option<FieldValue>),
+}
 
 pub struct WindowsUia {
     cache: Vec<AccessibilityNode>,
     elements: Vec<IUIAutomationElement>,
-    automation: Option<IUIAutomation>,
+    cache_hwnd: isize,
+    worker: DeadlineWorker<Job, Reply>,
 }
 
 unsafe impl Send for WindowsUia {}
 
 impl WindowsUia {
     pub fn new() -> Self {
-        let automation = unsafe {
-            let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
-            CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
-        };
+        let worker = DeadlineWorker::spawn(
+            "saiva-uia",
+            || -> Option<IUIAutomation> {
+                crate::dpi::enable_thread_dpi();
+                unsafe {
+                    let _ = CoInitializeEx(None, COINIT_MULTITHREADED);
+                    CoCreateInstance(&CUIAutomation, None, CLSCTX_INPROC_SERVER).ok()
+                }
+            },
+            |automation, job| match job {
+                Job::Walk(hwnd) => Reply::Walk(match automation {
+                    Some(a) => walk(a, HWND(hwnd as *mut core::ffi::c_void)),
+                    None => Ok((Vec::new(), Agile(Vec::new()))),
+                }),
+                Job::Value(element) => Reply::Value(
+                    automation
+                        .as_ref()
+                        .and_then(|a| field_value(a, element.map(|e| e.0))),
+                ),
+            },
+        );
         Self {
             cache: Vec::new(),
             elements: Vec::new(),
-            automation,
+            cache_hwnd: 0,
+            worker,
         }
     }
 
@@ -80,6 +122,8 @@ impl WindowsUia {
             let _ = req.AddProperty(UIA_IsEnabledPropertyId);
             let _ = req.AddProperty(UIA_IsOffscreenPropertyId);
             let _ = req.AddProperty(UIA_BoundingRectanglePropertyId);
+            let _ = req.AddProperty(UIA_HasKeyboardFocusPropertyId);
+            let _ = req.AddProperty(UIA_SelectionItemIsSelectedPropertyId);
             let _ = req.AddPattern(UIA_InvokePatternId);
             let _ = req.AddPattern(UIA_TogglePatternId);
             let _ = req.AddPattern(UIA_SelectionItemPatternId);
@@ -94,41 +138,36 @@ impl WindowsUia {
 impl AccessibilityTree for WindowsUia {
     fn refresh(&mut self) -> Result<Vec<AccessibilityNode>, CoreError> {
         crate::dpi::enable_thread_dpi();
-        let Some(automation) = self.automation.clone() else {
-            return Ok(self.cache.clone());
-        };
-        unsafe {
-            let cache = Self::cache_request(&automation)?;
-            let hwnd = GetForegroundWindow();
-            let root = if !hwnd.0.is_null() {
-                automation
-                    .ElementFromHandleBuildCache(hwnd, &cache)
-                    .or_else(|_| automation.GetRootElementBuildCache(&cache))
-            } else {
-                automation.GetRootElementBuildCache(&cache)
+        let hwnd = unsafe { GetForegroundWindow() }.0 as isize;
+        match self.worker.call(Job::Walk(hwnd), WALK_DEADLINE) {
+            Ok(Reply::Walk(walked)) => {
+                let (nodes, elements) = walked?;
+                self.cache = index_visible_nodes(nodes);
+                self.elements = elements.0;
+                self.cache_hwnd = hwnd;
             }
-            .map_err(|e| CoreError::Backend(e.to_string()))?;
-            let walker = automation
-                .ControlViewWalker()
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-            let deadline = Instant::now() + UIA_BUDGET;
-            let mut visited = 0usize;
-            let mut aligned = Vec::new();
-            let mut nodes = Vec::new();
-            collect_non_password(
-                &walker,
-                &cache,
-                &root,
-                0,
-                deadline,
-                &mut visited,
-                &mut nodes,
-                &mut aligned,
-            )?;
-            let indexed = index_visible_nodes(nodes);
-            self.cache = indexed;
-            self.elements = aligned;
-            Ok(self.cache.clone())
+            _ => {
+                tracing::warn!("UIA walk missed its deadline; target app may be hung");
+                // Never hand out another window's elements as if they were current.
+                if hwnd != self.cache_hwnd {
+                    self.cache.clear();
+                    self.elements.clear();
+                }
+            }
+        }
+        Ok(self.cache.clone())
+    }
+
+    fn read_value(&mut self, id: Option<u32>) -> Option<FieldValue> {
+        let element = match id {
+            Some(id) => Some(Agile(
+                self.elements.get((id as usize).checked_sub(1)?)?.clone(),
+            )),
+            None => None,
+        };
+        match self.worker.call(Job::Value(element), READBACK_DEADLINE) {
+            Ok(Reply::Value(value)) => value,
+            _ => None,
         }
     }
 
@@ -393,18 +432,97 @@ fn control_type_name(ct: UIA_CONTROLTYPE_ID) -> &'static str {
     }
 }
 
+/// Walk the window's tree and keep the highest-priority nodes (worker thread).
+fn walk(automation: &IUIAutomation, hwnd: HWND) -> Result<Walked, CoreError> {
+    let backend = |e: windows::core::Error| CoreError::Backend(e.to_string());
+    unsafe {
+        let cache = WindowsUia::cache_request(automation)?;
+        let root = if !hwnd.0.is_null() {
+            automation
+                .ElementFromHandleBuildCache(hwnd, &cache)
+                .or_else(|_| automation.GetRootElementBuildCache(&cache))
+        } else {
+            automation.GetRootElementBuildCache(&cache)
+        }
+        .map_err(backend)?;
+        let walker = automation.ControlViewWalker().map_err(backend)?;
+        let deadline = Instant::now() + UIA_BUDGET;
+        let mut visited = 0usize;
+        let mut found = Vec::new();
+        collect_non_password(&walker, &cache, &root, 0, false, deadline, &mut visited, &mut found)?;
+        let (nodes, elements) = rank_and_prune(found, MAX_RANKED_UIA_NODES)
+            .into_iter()
+            .unzip();
+        Ok((nodes, Agile(elements)))
+    }
+}
+
+/// Current `ValuePattern` text. Password fields are never read; if the password
+/// flag itself cannot be queried the field is treated as a password.
+fn field_value(
+    automation: &IUIAutomation,
+    element: Option<IUIAutomationElement>,
+) -> Option<FieldValue> {
+    unsafe {
+        let element = match element {
+            Some(e) => e,
+            None => automation.GetFocusedElement().ok()?,
+        };
+        if element.CurrentIsPassword().map_or(true, |b| b.as_bool()) {
+            return Some(FieldValue::Password);
+        }
+        let value = element
+            .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
+            .and_then(|p| p.CurrentValue());
+        Some(match value {
+            Ok(v) => FieldValue::Text(v.to_string()),
+            Err(_) => FieldValue::Unavailable,
+        })
+    }
+}
+
+fn rank_signals(
+    element: &IUIAutomationElement,
+    role: &str,
+    name: &str,
+    enabled: bool,
+    in_dialog_or_menu: bool,
+) -> RankSignals {
+    unsafe {
+        let selected = element
+            .GetCachedPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
+            .and_then(|p| p.CachedIsSelected())
+            .is_ok_and(|b| b.as_bool());
+        let interactive = is_interactive_som_role(role)
+            || element
+                .GetCachedPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
+                .is_ok()
+            || element
+                .GetCachedPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
+                .is_ok();
+        RankSignals {
+            focused: element.CachedHasKeyboardFocus().is_ok_and(|b| b.as_bool()),
+            selected,
+            in_dialog_or_menu,
+            interactive,
+            named: !name.trim().is_empty(),
+            enabled,
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 unsafe fn collect_non_password(
     walker: &IUIAutomationTreeWalker,
     cache: &IUIAutomationCacheRequest,
     element: &IUIAutomationElement,
     depth: usize,
+    in_dialog_or_menu: bool,
     deadline: Instant,
     visited: &mut usize,
-    nodes: &mut Vec<AccessibilityNode>,
-    elements: &mut Vec<IUIAutomationElement>,
+    found: &mut Vec<(RankSignals, (AccessibilityNode, IUIAutomationElement))>,
 ) -> Result<(), CoreError> {
-    if *visited >= MAX_UIA_VISITED || nodes.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
+    if *visited >= MAX_UIA_VISITED || found.len() >= MAX_UIA_NODES || Instant::now() >= deadline {
         return Ok(());
     }
     *visited += 1;
@@ -434,6 +552,9 @@ unsafe fn collect_non_password(
         .unwrap_or_default();
     let bw = rect.right - rect.left;
     let bh = rect.bottom - rect.top;
+    // A nested Window is a dialog; everything under it or under a Menu ranks up.
+    let in_dialog_or_menu =
+        in_dialog_or_menu || role == "Menu" || (role == "Window" && depth > 0);
 
     // Keep visible named elements (and visible input fields) without burning
     // MAX_UIA_NODES on unnamed WebView2/Electron layout wrappers.
@@ -446,20 +567,21 @@ unsafe fn collect_non_password(
             .or_else(|_| unsafe { element.CurrentIsEnabled() })
             .unwrap_or(windows::Win32::Foundation::TRUE)
             .as_bool();
-        nodes.push(AccessibilityNode {
+        let signals = rank_signals(element, role, &name, enabled, in_dialog_or_menu);
+        let node = AccessibilityNode {
             id: 0,
             name,
             role: role.into(),
             is_password: false,
             enabled,
             bounds: (rect.left, rect.top, bw, bh),
-        });
-        elements.push(element.clone());
+        };
+        found.push((signals, (node, element.clone())));
     }
 
     if depth >= MAX_UIA_DEPTH
         || *visited >= MAX_UIA_VISITED
-        || nodes.len() >= MAX_UIA_NODES
+        || found.len() >= MAX_UIA_NODES
         || Instant::now() >= deadline
     {
         return Ok(());
@@ -471,15 +593,15 @@ unsafe fn collect_non_password(
                 cache,
                 &child,
                 depth + 1,
+                in_dialog_or_menu,
                 deadline,
                 visited,
-                nodes,
-                elements,
+                found,
             )?
         };
         let mut sibling = child;
         while *visited < MAX_UIA_VISITED
-            && nodes.len() < MAX_UIA_NODES
+            && found.len() < MAX_UIA_NODES
             && Instant::now() < deadline
         {
             let Ok(next) = (unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) })
@@ -492,10 +614,10 @@ unsafe fn collect_non_password(
                     cache,
                     &next,
                     depth + 1,
+                    in_dialog_or_menu,
                     deadline,
                     visited,
-                    nodes,
-                    elements,
+                    found,
                 )?
             };
             sibling = next;

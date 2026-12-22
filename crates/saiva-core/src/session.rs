@@ -80,6 +80,8 @@ pub struct Session {
     pub onboarding: bool,
     pub last_transcript: Option<String>,
     pub pending_command: Option<saiva_protocol::Command>,
+    /// Window state the current plan was made against (see action preflight).
+    pub observation: Option<crate::WindowObservation>,
     pub memory: VecDeque<TurnMemory>,
     /// True while continuous hands-free voice mode is enabled.
     pub voice_active: bool,
@@ -110,6 +112,7 @@ impl Session {
             onboarding: false,
             last_transcript: None,
             pending_command: None,
+            observation: None,
             memory: VecDeque::new(),
             voice_active: false,
             yield_resume_at: None,
@@ -295,6 +298,7 @@ impl Session {
     pub fn cancel_confirm(&mut self) {
         self.gate.pending_confirm = None;
         self.pending_command = None;
+        self.observation = None;
         if self.state == SessionState::Confirming {
             if self.voice_active {
                 self.listen();

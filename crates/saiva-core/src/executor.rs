@@ -185,7 +185,20 @@ pub fn execute_command(
     backends.hud.show_pill(session.hud_pill())?;
     tracing::debug!(command = %cmd.summary(), "dispatch");
 
-    let report = dispatch(session, backends, cmd);
+    let report = preflight(session, backends, cmd)
+        .and_then(|()| dispatch(session, backends, cmd))
+        .map(|mut rep| {
+            if rep.outcome == ExecOutcome::Executed {
+                if let Some(suffix) = readback(backends, cmd) {
+                    rep.detail.push_str(suffix);
+                }
+            }
+            rep
+        });
+    if matches!(report, Err(CoreError::PreflightFailed(_))) {
+        session.state = SessionState::Idle;
+        backends.hud.show_pill(session.hud_pill())?;
+    }
     if session.audit.is_enabled() {
         let (event_type, outcome, detail) = match &report {
             Ok(rep) => {
@@ -253,6 +266,52 @@ fn check_mid_gesture_takeover(
         return Err(CoreError::Paused);
     }
     Ok(())
+}
+
+/// Right before a click or keystroke, check the desktop still matches the
+/// observation the plan was made from.
+fn preflight(
+    session: &Session,
+    backends: &mut DesktopBackends,
+    cmd: &Command,
+) -> Result<(), CoreError> {
+    if matches!(session.mode, ExecutionMode::DryRun | ExecutionMode::Guide) {
+        return Ok(());
+    }
+    let Some(observed) = session.observation.as_ref() else {
+        return Ok(());
+    };
+    let point = match cmd {
+        Command::Click { x, y, .. } | Command::Double { x, y } => Some((*x, *y)),
+        Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
+        Command::ClickElement { id, .. } => backends
+            .accessibility
+            .node(*id)
+            .map(|n| (n.bounds.0 + n.bounds.2 / 2, n.bounds.1 + n.bounds.3 / 2)),
+        Command::Type { .. } | Command::Press { .. } => None,
+        _ => return Ok(()),
+    };
+    match backends.capture.probe_window(observed.hwnd, point) {
+        Some(probe) => crate::evaluate_preflight(observed, &probe, point)
+            .map_err(CoreError::PreflightFailed),
+        None => Ok(()),
+    }
+}
+
+/// Best-effort check that typed text landed. One short retry covers apps that
+/// process injected keystrokes asynchronously.
+fn readback(backends: &mut DesktopBackends, cmd: &Command) -> Option<&'static str> {
+    let (id, text) = match cmd {
+        Command::Type { text } => (None, text),
+        Command::TypeElement { id, text } => (Some(*id), text),
+        _ => return None,
+    };
+    let mut suffix = crate::readback_suffix(text, &backends.accessibility.read_value(id)?);
+    if suffix == Some(crate::READBACK_MISMATCH) {
+        thread::sleep(Duration::from_millis(150));
+        suffix = crate::readback_suffix(text, &backends.accessibility.read_value(id)?);
+    }
+    suffix
 }
 
 fn dispatch(

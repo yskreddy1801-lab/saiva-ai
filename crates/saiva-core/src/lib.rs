@@ -4,6 +4,8 @@ mod audio;
 mod audit;
 mod capture_util;
 mod claim;
+mod cursor;
+mod deadline;
 mod error;
 mod executor;
 mod fake;
@@ -13,6 +15,7 @@ mod hud_hit;
 mod instant;
 mod mode;
 mod policy;
+mod preflight;
 mod safety;
 mod session;
 mod som;
@@ -21,6 +24,7 @@ mod takeover;
 mod traits;
 mod uia_dispatch;
 mod uia_index;
+mod uia_rank;
 mod voice_gate;
 
 pub use audio::{downmix_to_mono, resample_mono_i16, to_voice_gate_pcm};
@@ -35,6 +39,13 @@ pub use hud_hit::{
 };
 
 pub use claim::DesktopClaim;
+pub use cursor::{clip_tile, copy_bgra_block};
+pub use deadline::{DeadlineError, DeadlineWorker};
+pub use preflight::{evaluate_preflight, WindowObservation, WindowProbe, BOUNDS_TOLERANCE_PX};
+pub use uia_rank::{
+    rank_and_prune, rank_score, readback_suffix, FieldValue, RankSignals, MAX_RANKED_UIA_NODES,
+    READBACK_CONFIRMED, READBACK_MISMATCH, READBACK_PASSWORD,
+};
 pub use error::CoreError;
 pub use executor::{execute_command, ExecOutcome, ExecReport};
 pub use fake::{

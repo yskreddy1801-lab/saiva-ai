@@ -4,7 +4,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use saiva_core::{
-    composite_private, draw_som_overlay, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError, ScreenCapture, SomBox,
+    composite_private, draw_som_overlay, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError, ScreenCapture, SomBox, WindowObservation, WindowProbe,
 };
 use windows::core::Interface;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -74,6 +74,14 @@ impl ScreenCapture for WindowsCapture {
         });
         Ok(())
     }
+
+    fn window_observation(&mut self) -> Option<WindowObservation> {
+        crate::observe::observe()
+    }
+
+    fn probe_window(&mut self, hwnd: u64, point: Option<(i32, i32)>) -> Option<WindowProbe> {
+        Some(crate::observe::probe(hwnd, point))
+    }
 }
 
 impl WindowsCapture {
@@ -84,16 +92,22 @@ impl WindowsCapture {
         enable_thread_dpi();
         crate::private::hold_mta();
         let effective_overlay = if self.private.is_some() { None } else { overlay };
+        // Bind the frame to the window state just before the pixels are grabbed.
+        let observation = crate::observe::observe();
+        let bind = |mut frame: CapturedFrame| {
+            frame.observation = observation.clone();
+            frame
+        };
         if self.prefer_wgc {
             match capture_wgc(self.private.as_ref(), effective_overlay) {
-                Ok(frame) => return Ok(frame),
+                Ok(frame) => return Ok(bind(frame)),
                 Err(CoreError::PrivateFailedClosed(msg)) => {
                     return Err(CoreError::PrivateFailedClosed(msg));
                 }
                 Err(_) => {}
             }
         }
-        capture_gdi(self.private.as_ref(), effective_overlay)
+        capture_gdi(self.private.as_ref(), effective_overlay).map(bind)
     }
 }
 
@@ -125,6 +139,7 @@ fn finish_frame(
             .collect();
         composite_private(&mut pixels, width, height, origin_x, origin_y, &rects);
     }
+    crate::cursor::draw_cursor(&mut pixels, width, height, (origin_x, origin_y));
     let (nw, nh, mut scaled) = scale_to_max_edge(&pixels, width as u32, height as u32, MAX_EDGE);
     if private.is_none() {
         if let Some((boxes, draw_ruler)) = overlay {
@@ -149,6 +164,7 @@ fn finish_frame(
         height: height.max(0) as u32,
         jpeg,
         private_mode: private.is_some(),
+        observation: None,
     })
 }
 
@@ -410,6 +426,8 @@ fn capture_item_bgra(item: GraphicsCaptureItem) -> Result<(Vec<u8>, i32, i32), C
     let session = pool
         .CreateCaptureSession(&item)
         .map_err(|e| CoreError::Backend(e.to_string()))?;
+    // The cursor is composited in `finish_frame` for both capture paths.
+    let _ = session.SetIsCursorCaptureEnabled(false);
     session
         .StartCapture()
         .map_err(|e| CoreError::Backend(e.to_string()))?;

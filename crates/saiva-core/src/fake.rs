@@ -15,6 +15,8 @@ use crate::traits::{
 pub struct FakeCapture {
     pub private_target: Option<String>,
     pub fail_private: bool,
+    /// Shared so tests can change the "live desktop" after boxing.
+    pub window: Arc<Mutex<Option<(crate::WindowObservation, crate::WindowProbe)>>>,
 }
 
 impl ScreenCapture for FakeCapture {
@@ -29,12 +31,26 @@ impl ScreenCapture for FakeCapture {
             height: 48,
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
             private_mode: self.private_target.is_some(),
+            observation: self.window.lock().unwrap().as_ref().map(|w| w.0.clone()),
         })
     }
 
     fn set_private_target(&mut self, app: Option<String>) -> Result<(), CoreError> {
         self.private_target = app;
         Ok(())
+    }
+
+    fn window_observation(&mut self) -> Option<crate::WindowObservation> {
+        let guard = self.window.lock().unwrap();
+        guard.as_ref().map(|(obs, probe)| crate::WindowObservation {
+            hwnd: probe.foreground,
+            bounds: probe.bounds,
+            ..obs.clone()
+        })
+    }
+
+    fn probe_window(&mut self, _hwnd: u64, _point: Option<(i32, i32)>) -> Option<crate::WindowProbe> {
+        self.window.lock().unwrap().as_ref().map(|w| w.1.clone())
     }
 }
 
@@ -44,6 +60,7 @@ pub struct FakeAccessibility {
     pub actions: Arc<Mutex<Vec<String>>>,
     pub foreground_app: Option<String>,
     pub foreground_title: Option<String>,
+    pub field_value: Option<crate::FieldValue>,
 }
 
 impl Default for FakeAccessibility {
@@ -78,6 +95,7 @@ impl Default for FakeAccessibility {
             actions: Arc::new(Mutex::new(Vec::new())),
             foreground_app: None,
             foreground_title: None,
+            field_value: None,
         }
     }
 }
@@ -133,6 +151,10 @@ impl AccessibilityTree for FakeAccessibility {
         }
         self.actions.lock().unwrap().push(format!("focus #{id}"));
         Ok(())
+    }
+
+    fn read_value(&mut self, _id: Option<u32>) -> Option<crate::FieldValue> {
+        self.field_value.clone()
     }
 
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
