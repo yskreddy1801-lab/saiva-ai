@@ -1,15 +1,17 @@
 #![cfg(windows)]
 
 use saiva_core::CoreError;
+use windows::core::PWSTR;
 use windows::Win32::Foundation::HGLOBAL;
 use windows::Win32::Graphics::Imaging::{
     CLSID_WICImagingFactory, GUID_ContainerFormatJpeg, GUID_WICPixelFormat24bppBGR,
     IWICImagingFactory, WICBitmapEncoderNoCache,
 };
-use windows::Win32::System::Com::StructuredStorage::CreateStreamOnHGlobal;
+use windows::Win32::System::Com::StructuredStorage::{CreateStreamOnHGlobal, PROPBAG2};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
+use windows::Win32::System::Variant::VARIANT;
 
 /// Convert 32bpp BGRA pixels ([B, G, R, A]) into tightly packed 24bpp BGR
 /// ([B, G, R], stride = width * 3) required by Windows WIC's JPEG encoder.
@@ -28,6 +30,9 @@ pub fn bgra_to_bgr24(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
     }
     bgr
 }
+
+/// Screenshot JPEG quality. The planner uploads every frame, so size is latency.
+const JPEG_QUALITY: f32 = 0.8;
 
 /// Encode BGRA pixels as a JPEG using Windows Imaging Component.
 pub fn encode_jpeg_wic(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, CoreError> {
@@ -60,6 +65,15 @@ pub fn encode_jpeg_wic(bgra: &[u8], width: u32, height: u32) -> Result<Vec<u8>, 
             .CreateNewFrame(&mut frame, &mut props)
             .map_err(|e| CoreError::Backend(e.to_string()))?;
         let frame = frame.ok_or_else(|| CoreError::Backend("WIC frame missing".into()))?;
+        if let Some(bag) = props.as_ref() {
+            let mut name: Vec<u16> = "ImageQuality\0".encode_utf16().collect();
+            let option = PROPBAG2 {
+                pstrName: PWSTR(name.as_mut_ptr()),
+                ..Default::default()
+            };
+            // An encoder that refuses the option keeps its default quality.
+            let _ = bag.Write(1, &option, &VARIANT::from(JPEG_QUALITY));
+        }
         frame
             .Initialize(props.as_ref())
             .map_err(|e| CoreError::Backend(e.to_string()))?;

@@ -9,6 +9,14 @@ use crate::ipc::{read_request, write_response};
 use crate::owner::Owner;
 use crate::paths::endpoint;
 
+/// Tick for mic, hotkey and HUD polling. A voice turn holds the loop for many
+/// seconds; skipped ticks must not be replayed back to back afterwards.
+fn local_poll_interval() -> tokio::time::Interval {
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    tick
+}
+
 pub async fn run_daemon(mode: ExecutionMode) -> Result<(), DaemonError> {
     let owner = std::sync::Arc::new(Mutex::new(Owner::start(mode)?));
     info!("SaiVa daemon listening on {}", endpoint());
@@ -31,7 +39,7 @@ async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
     let _ = std::fs::remove_file(&sock);
     let listener = tokio::net::UnixListener::bind(&sock)?;
     std::fs::set_permissions(&sock, std::fs::Permissions::from_mode(0o700))?;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    let mut tick = local_poll_interval();
     loop {
         tokio::select! {
             accepted = listener.accept() => {
@@ -51,7 +59,7 @@ async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
 #[cfg(windows)]
 async fn serve_pipe(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonError> {
     let mut listener = crate::pipe::PipeListener::bind(&endpoint())?;
-    let mut tick = tokio::time::interval(std::time::Duration::from_millis(20));
+    let mut tick = local_poll_interval();
     loop {
         tokio::select! {
             accepted = listener.accept() => {

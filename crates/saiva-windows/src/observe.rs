@@ -5,7 +5,7 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic,
     IsWindow, IsWindowVisible, WindowFromPoint, GA_ROOT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
 };
 
@@ -75,16 +75,23 @@ pub(crate) fn observe() -> Option<WindowObservation> {
     })
 }
 
+fn is_taskbar(hwnd: HWND) -> bool {
+    let mut buf = [0u16; 64];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    let class = String::from_utf16_lossy(&buf[..len.max(0) as usize]);
+    class == "Shell_TrayWnd" || class == "Shell_SecondaryTrayWnd"
+}
+
 pub(crate) fn probe(observed: u64, point: Option<(i32, i32)>) -> WindowProbe {
     crate::dpi::enable_thread_dpi();
     let hwnd = HWND(observed as usize as *mut core::ffi::c_void);
     unsafe {
-        let window_at_point = point.and_then(|(x, y)| {
+        let root_at_point = point.and_then(|(x, y)| {
             let hit = WindowFromPoint(POINT { x, y });
             if hit.0.is_null() {
                 None
             } else {
-                Some(id(GetAncestor(hit, GA_ROOT)))
+                Some(GetAncestor(hit, GA_ROOT))
             }
         });
         WindowProbe {
@@ -93,7 +100,8 @@ pub(crate) fn probe(observed: u64, point: Option<(i32, i32)>) -> WindowProbe {
             minimized: IsIconic(hwnd).as_bool(),
             bounds: bounds(hwnd).unwrap_or_default(),
             foreground: id(GetForegroundWindow()),
-            window_at_point,
+            window_at_point: root_at_point.map(id),
+            point_on_taskbar: root_at_point.is_some_and(is_taskbar),
             screen: screen(),
         }
     }

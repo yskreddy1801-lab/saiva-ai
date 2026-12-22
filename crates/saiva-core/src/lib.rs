@@ -41,7 +41,10 @@ pub use hud_hit::{
 pub use claim::DesktopClaim;
 pub use cursor::{clip_tile, copy_bgra_block};
 pub use deadline::{DeadlineError, DeadlineWorker};
-pub use preflight::{evaluate_preflight, WindowObservation, WindowProbe, BOUNDS_TOLERANCE_PX};
+pub use preflight::{
+    evaluate_preflight, is_global_hotkey, PreflightTarget, WindowObservation, WindowProbe,
+    BOUNDS_TOLERANCE_PX,
+};
 pub use uia_rank::{
     rank_and_prune, rank_score, readback_suffix, FieldValue, RankSignals, MAX_RANKED_UIA_NODES,
     READBACK_CONFIRMED, READBACK_MISMATCH, READBACK_PASSWORD,

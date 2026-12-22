@@ -281,18 +281,22 @@ fn preflight(
     let Some(observed) = session.observation.as_ref() else {
         return Ok(());
     };
-    let point = match cmd {
-        Command::Click { x, y, .. } | Command::Double { x, y } => Some((*x, *y)),
-        Command::Drag { x1, y1, .. } => Some((*x1, *y1)),
+    let target = match cmd {
+        Command::Click { x, y, .. } | Command::Double { x, y } => crate::PreflightTarget::Pointer(*x, *y),
+        Command::Drag { x1, y1, .. } => crate::PreflightTarget::Pointer(*x1, *y1),
         Command::ClickElement { id, .. } => backends
             .accessibility
             .node(*id)
-            .map(|n| (n.bounds.0 + n.bounds.2 / 2, n.bounds.1 + n.bounds.3 / 2)),
-        Command::Type { .. } | Command::Press { .. } => None,
+            .map_or(crate::PreflightTarget::Keys, |n| {
+                crate::PreflightTarget::Element(n.bounds.0 + n.bounds.2 / 2, n.bounds.1 + n.bounds.3 / 2)
+            }),
+        // The OS handles these whatever has focus, so a closed popup is fine.
+        Command::Press { keys } if crate::is_global_hotkey(keys) => return Ok(()),
+        Command::Type { .. } | Command::Press { .. } => crate::PreflightTarget::Keys,
         _ => return Ok(()),
     };
-    match backends.capture.probe_window(observed.hwnd, point) {
-        Some(probe) => crate::evaluate_preflight(observed, &probe, point)
+    match backends.capture.probe_window(observed.hwnd, target.point()) {
+        Some(probe) => crate::evaluate_preflight(observed, &probe, target)
             .map_err(CoreError::PreflightFailed),
         None => Ok(()),
     }

@@ -462,6 +462,22 @@ impl Owner {
         ));
     }
 
+    /// Record how long the voice check and transcription took.
+    fn record_stt_timing(&mut self, stt_ms: u128) {
+        let detail = format!("timing voice_check_and_stt_ms={stt_ms}");
+        let _ = self.session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Turn,
+            None,
+            None,
+            self.session.speaker_audit_label(),
+            None,
+            None,
+            saiva_core::PolicyDecisionKind::Allow,
+            AuditOutcome::Ok,
+            Some(&detail),
+        ));
+    }
+
     /// Record a turn error (previously discarded) in the local audit log and stderr.
     fn record_turn_error(&mut self, user_text: &str, err: &str) {
         eprintln!("saiva: voice turn error: {err}");
@@ -661,7 +677,12 @@ impl Owner {
                 // Live microphone utterances go through the exact same
                 // VoiceAuthMiddleware gate (pre-STT) as the IPC Voice path.
                 // When SAIVA_VOICE_AUTH is off this is identical to plain STT.
-                match self.voice.transcribe_authorized_utterance(&pcm).await {
+                let stt_started = std::time::Instant::now();
+                let transcript = self.voice.transcribe_authorized_utterance(&pcm).await;
+                // Voiceprint check plus speech-to-text, before the planner runs.
+                let stt_ms = stt_started.elapsed().as_millis();
+                tracing::info!("timing voice_check_and_stt_ms={stt_ms}");
+                match transcript {
                     Ok(AuthorizedTranscript::Rejected(decision)) => {
                         // Unauthorized voice: STT and the LLM were never called.
                         self.session.active_speaker = None;
@@ -681,6 +702,7 @@ impl Owner {
                         self.session.active_speaker = speaker;
                         self.session.last_transcript = Some(text.clone());
                         self.record_accepted_voice(similarity, via, duration_ms);
+                        self.record_stt_timing(stt_ms);
                         let _ = self.backends.hud.show_status(&format!("\"{text}\""));
                         if self.session.onboarding {
                             self.session.complete_onboarding();

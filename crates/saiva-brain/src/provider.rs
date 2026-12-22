@@ -7,6 +7,23 @@ use serde_json::json;
 use crate::error::BrainError;
 use crate::roles::RoleBinding;
 
+/// One pooled client, so each planner step reuses the TLS connection instead of
+/// opening a new one. Idle connections are dropped early in case a router has
+/// silently closed them.
+fn http_client() -> Result<reqwest::Client, BrainError> {
+    static CLIENT: std::sync::OnceLock<reqwest::Client> = std::sync::OnceLock::new();
+    if let Some(client) = CLIENT.get() {
+        return Ok(client.clone());
+    }
+    let client = reqwest::Client::builder()
+        .connect_timeout(Duration::from_secs(10))
+        .pool_idle_timeout(Duration::from_secs(30))
+        .tcp_keepalive(Duration::from_secs(15))
+        .build()
+        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    Ok(CLIENT.get_or_init(|| client).clone())
+}
+
 /// Token/line stream from a planner. Chunks may split mid-line.
 pub type BrainStream = AsyncStream<Result<String, BrainError>>;
 
@@ -195,13 +212,12 @@ async fn openai_compat_stream(
     } else {
         binding.model()
     };
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(60))
-        .build()
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let client = http_client()?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let mut req = client.post(format!("{base}/chat/completions")).json(&body);
+    let mut req = client
+        .post(format!("{base}/chat/completions"))
+        .timeout(Duration::from_secs(60))
+        .json(&body);
     if !api_key.is_empty() {
         req = req.bearer_auth(api_key.trim());
     }
@@ -785,6 +801,7 @@ async fn post_openai_responses(
 ) -> Result<serde_json::Value, BrainError> {
     let resp = client
         .post("https://api.openai.com/v1/responses")
+        .timeout(Duration::from_secs(90))
         .bearer_auth(api_key.trim())
         .json(body)
         .send()
@@ -820,11 +837,7 @@ async fn openai_cua_stream_with_state(
     } else {
         binding.model()
     };
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .timeout(Duration::from_secs(90))
-        .build()
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let client = http_client()?;
 
     let jpeg_bytes = jpeg.as_deref().filter(|b| !b.is_empty());
 

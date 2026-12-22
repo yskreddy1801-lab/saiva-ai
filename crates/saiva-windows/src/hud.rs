@@ -39,6 +39,23 @@ const CONFIRM_H: i32 = CORE_CONFIRM_H;
 const FX_TIMER_ID: usize = 0x5346; // "SF"
 const RIPPLE_DURATION_MS: f32 = 520.0;
 const FX_BADGE_TTL_MS: u64 = 2_500;
+/// An unchanged pill is still repainted this often, to stay topmost and follow
+/// resolution changes. The daemon calls `show_pill` on every 20 ms tick.
+const REPAINT_KEEPALIVE: Duration = Duration::from_secs(2);
+
+/// `painted` is the last repaint: whether it drew the confirm layout, and when.
+fn pill_needs_repaint(
+    painted: Option<(bool, Instant)>,
+    current: &str,
+    next: &str,
+    confirm: bool,
+    now: Instant,
+) -> bool {
+    current != next
+        || painted.is_none_or(|(was_confirm, at)| {
+            was_confirm != confirm || now.duration_since(at) >= REPAINT_KEEPALIVE
+        })
+}
 
 #[derive(Clone)]
 struct Ripple {
@@ -64,6 +81,7 @@ struct HudInner {
     ripples: Vec<Ripple>,
     confirm_anchor: Option<(i32, i32, String)>,
     timer_active: bool,
+    painted: Option<(bool, Instant)>,
 }
 
 pub struct WindowsHud {
@@ -132,6 +150,7 @@ impl WindowsHud {
             );
             paint_layered(self.hwnd, PILL_W, height, &self.inner);
             paint_overlay(self.overlay, &self.inner);
+            self.inner.lock().unwrap().painted = Some((confirm, Instant::now()));
             pump(self.hwnd, self.overlay, &self.inner, &self.tray);
         }
     }
@@ -159,8 +178,26 @@ impl OverlayHud for WindowsHud {
     }
 
     fn show_pill(&mut self, pill: HudPill) -> Result<(), CoreError> {
-        self.inner.lock().unwrap().pill = pill.label().to_string();
-        self.redraw(pill == HudPill::Confirm);
+        let confirm = pill == HudPill::Confirm;
+        let repaint = {
+            let mut state = self.inner.lock().unwrap();
+            let repaint = pill_needs_repaint(
+                state.painted,
+                &state.pill,
+                pill.label(),
+                confirm,
+                Instant::now(),
+            );
+            state.pill = pill.label().to_string();
+            repaint
+        };
+        if repaint {
+            self.redraw(confirm);
+        } else if !self.hwnd.0.is_null() {
+            unsafe {
+                pump(self.hwnd, self.overlay, &self.inner, &self.tray);
+            }
+        }
         Ok(())
     }
 
@@ -1363,5 +1400,22 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
         let _ = DeleteObject(HGDIOBJ(bmp.0));
         let _ = DeleteDC(mem);
         ReleaseDC(None, screen);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn unchanged_pill_is_not_repainted_every_tick() {
+        let at = Instant::now();
+        let soon = at + Duration::from_millis(20);
+        let painted = Some((false, at));
+        assert!(!pill_needs_repaint(painted, "Listening", "Listening", false, soon));
+        assert!(pill_needs_repaint(painted, "Listening", "Acting", false, soon));
+        assert!(pill_needs_repaint(painted, "Confirm", "Confirm", true, soon));
+        assert!(pill_needs_repaint(None, "Idle", "Idle", false, soon));
+        assert!(pill_needs_repaint(painted, "Idle", "Idle", false, at + REPAINT_KEEPALIVE));
     }
 }

@@ -506,6 +506,7 @@ where
             ));
             break;
         }
+        let step_started = std::time::Instant::now();
         // Always read the OS foreground window: it drives policy and is passed
         // to the planner as ground truth for which app is focused.
         let (step_app, step_title) = backends.accessibility.foreground_window();
@@ -560,6 +561,8 @@ where
                 hint: String::new(),
                 jpeg: None,
                 window: backends.capture.window_observation(),
+                uia_ms: 0,
+                capture_ms: 0,
             }
         } else {
             observe_screen(backends, step_eval.decision.is_sensitive(), crate::provider::is_cua_brain_spec(brain_spec) && !saiva_core::som_explicitly_enabled())
@@ -591,7 +594,12 @@ where
             memory_context,
             &fg_hint,
         );
+        let observe_ms = step_started.elapsed().as_millis();
+        let (uia_ms, capture_ms) = (observation.uia_ms, observation.capture_ms);
+        let jpeg_kb = observation.jpeg.as_ref().map_or(0, |j| j.len() / 1024);
+        let hint_chars = observation.hint.chars().count();
         let before = log.reports.len();
+        let model_started = std::time::Instant::now();
         let Some(stream) = await_planner_cancellable(
             session,
             backends,
@@ -605,7 +613,26 @@ where
             ));
             break;
         };
+        let model_wait_ms = model_started.elapsed().as_millis();
+        let reply_started = std::time::Instant::now();
         let result = run_planner_stream(session, backends, stream, log).await?;
+        // Counts and durations only, so a slow turn can be traced to its stage.
+        let timing = format!(
+            "timing step={step} observe_ms={observe_ms} uia_ms={uia_ms} capture_ms={capture_ms} model_wait_ms={model_wait_ms} reply_and_act_ms={} jpeg_kb={jpeg_kb} hint_chars={hint_chars}",
+            reply_started.elapsed().as_millis()
+        );
+        tracing::info!("{timing}");
+        let _ = session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Turn,
+            None,
+            None,
+            session.speaker_audit_label(),
+            None,
+            None,
+            step_eval.decision,
+            AuditOutcome::Ok,
+            Some(&timing),
+        ));
         for report in &log.reports[before..] {
             history.push(format!("Step {step} executed: {}", report.detail));
         }
@@ -761,6 +788,8 @@ struct Observation {
     hint: String,
     jpeg: Option<Vec<u8>>,
     window: Option<saiva_core::WindowObservation>,
+    uia_ms: u128,
+    capture_ms: u128,
 }
 
 /// Set SAIVA_DEBUG_FRAMES=1 (or true/yes/on) to dump the exact JPEG and UIA
@@ -805,7 +834,9 @@ fn observe_screen(
     sensitive: bool,
     prefer_clean_for_cua: bool,
 ) -> Observation {
+    let uia_started = std::time::Instant::now();
     let nodes = backends.accessibility.refresh().unwrap_or_default();
+    let uia_ms = uia_started.elapsed().as_millis();
     let prioritized = saiva_core::select_prioritized_nodes(&nodes, MAX_PRIORITIZED_ELEMENTS);
     let mut hint = format_selected_labels(&prioritized);
     if !sensitive {
@@ -833,11 +864,13 @@ fn observe_screen(
     } else {
         Vec::new()
     };
+    let capture_started = std::time::Instant::now();
     let frame_res = if use_som {
         backends.capture.capture_annotated(&som_boxes, true)
     } else {
         backends.capture.capture()
     };
+    let capture_ms = capture_started.elapsed().as_millis();
     if let Ok(frame) = frame_res {
         window = frame.observation;
         let dims = if use_som && !frame.private_mode {
@@ -863,7 +896,13 @@ fn observe_screen(
             jpeg = Some(frame.jpeg);
         }
     }
-    Observation { hint, jpeg, window }
+    Observation {
+        hint,
+        jpeg,
+        window,
+        uia_ms,
+        capture_ms,
+    }
 }
 
 /// Format an already-prioritized node list (1:1 parity with Set-of-Mark boxes).
@@ -1156,6 +1195,7 @@ mod tests {
             bounds: (0, 0, 800, 600),
             foreground: 1,
             window_at_point: Some(1),
+            point_on_taskbar: false,
             screen: (1920, 1080),
         };
         (obs, probe)
@@ -1236,6 +1276,50 @@ mod tests {
         assert!(result.failures[0].contains("preflight_failed: focus_changed"), "{result:?}");
         assert!(input.lock().unwrap().is_empty());
         assert_eq!(session.state, SessionState::Idle);
+    }
+
+    /// The observed window (a search popup, say) is gone and another has focus.
+    fn closed_window_fake() -> (saiva_core::FakeDesktop, Session) {
+        let fake = saiva_core::FakeDesktop::default();
+        let (obs, mut probe) = observed_window();
+        probe.exists = false;
+        probe.visible = false;
+        probe.foreground = 2;
+        *fake.capture.window.lock().unwrap() = Some((obs.clone(), probe));
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.observation = Some(obs);
+        (fake, session)
+    }
+
+    #[tokio::test]
+    async fn global_hotkeys_run_after_the_observed_window_closed() {
+        for line in ["press win\n", "press win+s\n", "press alt+tab\n"] {
+            let (fake, mut session) = closed_window_fake();
+            let input = fake.input.log.clone();
+            let (result, _) = run_batch(fake, &mut session, line).await;
+            assert!(result.failures.is_empty(), "{line}: {result:?}");
+            assert!(!input.lock().unwrap().is_empty(), "{line}");
+        }
+    }
+
+    #[tokio::test]
+    async fn taskbar_click_runs_after_the_observed_window_closed() {
+        let (fake, mut session) = closed_window_fake();
+        let input = fake.input.log.clone();
+        let (result, _) = run_batch(fake, &mut session, "click 685 1050\n").await;
+        assert!(result.failures.is_empty(), "{result:?}");
+        assert!(input.lock().unwrap().join("|").contains("click 685 1050"));
+    }
+
+    #[tokio::test]
+    async fn closed_window_still_blocks_inside_clicks_typing_and_window_keys() {
+        for line in ["click 100 100\n", "type \"hello\"\n", "press enter\n"] {
+            let (fake, mut session) = closed_window_fake();
+            let input = fake.input.log.clone();
+            let (result, _) = run_batch(fake, &mut session, line).await;
+            assert!(result.failures[0].contains("preflight_failed"), "{line}: {result:?}");
+            assert!(input.lock().unwrap().is_empty(), "{line}");
+        }
     }
 
     #[tokio::test]
