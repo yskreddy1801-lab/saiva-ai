@@ -66,8 +66,15 @@ pub fn execute_command(
     let focused = session
         .focused_id
         .and_then(|id| backends.accessibility.node(id).cloned());
+    let target_node = crate::safety::target_node_for_command(
+        cmd,
+        focused.as_ref(),
+        backends.accessibility.cached_nodes(),
+    )
+    .cloned();
     let sensitive_window = policy_eval.decision.is_sensitive()
-        || focused.as_ref().map(|n| n.is_password).unwrap_or(false);
+        || focused.as_ref().map(|n| n.is_password).unwrap_or(false)
+        || target_node.as_ref().map(|n| n.is_password).unwrap_or(false);
 
     if policy_eval.decision == PolicyDecisionKind::Block && cmd.acts_on_desktop() {
         let rule_pat = policy_eval
@@ -99,7 +106,7 @@ pub fn execute_command(
             cmd,
             session.mode,
             origin,
-            focused.as_ref(),
+            target_node.as_ref(),
             session.active_speaker.as_ref(),
         )
     {

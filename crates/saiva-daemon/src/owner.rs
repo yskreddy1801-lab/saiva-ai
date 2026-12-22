@@ -20,6 +20,9 @@ pub struct Owner {
     pub plan: RoutePlan,
     pub voice: VoicePipeline,
     pub stt_language: Option<String>,
+    /// Mic audio captured before this instant is treated as TTS echo / action
+    /// noise and discarded instead of being fed to VoiceGate.
+    mic_gate_until: Option<std::time::Instant>,
     _claim: DesktopClaim,
 }
 
@@ -51,6 +54,7 @@ impl Owner {
             plan,
             voice,
             stt_language,
+            mic_gate_until: None,
             _claim: claim,
         };
         owner.sync_hud();
@@ -205,9 +209,9 @@ impl Owner {
                     .get("command")
                     .and_then(|v| v.as_str())
                     .unwrap_or("guide clear");
-                match saiva_protocol::parse_line(line) {
-                    ParseOutcome::Command(cmd) => self.act(req.id, cmd, origin),
-                    _ => IpcResponse::err(req.id, "bad annotation"),
+                match annotate_guide_command(line) {
+                    Ok(cmd) => self.act(req.id, cmd, origin),
+                    Err(err) => IpcResponse::err(req.id, err),
                 }
             }
             IpcMethod::Confirm => {
@@ -337,7 +341,9 @@ impl Owner {
                             speaker,
                             similarity,
                             via,
+                            duration_ms,
                         }) => {
+                            self.record_accepted_voice(similarity, via, duration_ms);
                             self.session.active_speaker = speaker.clone();
                             self.session.last_transcript = Some(text.clone());
                             if self.session.onboarding {
@@ -397,6 +403,84 @@ impl Owner {
             }
             Err(err) => IpcResponse::err(id, err.to_string()),
         }
+    }
+
+    /// After a voice turn, drop microphone audio captured while the turn ran
+    /// (TTS playback, clicks) and arm the short post-TTS tail.
+    fn discard_audio_captured_during_turn(&mut self) {
+        if fixture_audio() {
+            return;
+        }
+        let _ = self.backends.audio.poll_capture_16k();
+        self.voice.gate = saiva_core::VoiceGate::new();
+        let tail_end = std::time::Instant::now() + POST_TTS_TAIL;
+        self.mic_gate_until = Some(match self.mic_gate_until {
+            Some(t) if t > tail_end => t,
+            _ => tail_end,
+        });
+    }
+
+    /// Record an accepted voice authorization (score, backend, duration, via)
+    /// in the local audit log when SAIVA_AUDIT_LOG=1. Never logs audio.
+    fn record_accepted_voice(
+        &mut self,
+        similarity: Option<f32>,
+        via: Option<saiva_brain::VerifiedVia>,
+        duration_ms: u64,
+    ) {
+        if !self.session.audit.is_enabled() || similarity.is_none() && via.is_none() {
+            return;
+        }
+        let (active_app, active_title) = self.backends.accessibility.foreground_window();
+        let (backend, threshold) = self
+            .voice
+            .voice_auth
+            .as_ref()
+            .map(|a| (a.config().backend.clone(), a.config().threshold))
+            .unwrap_or_else(|| ("unknown".to_string(), 0.0));
+        let score = similarity
+            .map(|s| format!("{s:.3}"))
+            .unwrap_or_else(|| "n/a".to_string());
+        let via_str = match via {
+            Some(saiva_brain::VerifiedVia::TrustWindow) => "trust_window",
+            Some(_) => "voiceprint",
+            None => "none",
+        };
+        let detail = format!(
+            "voice_auth accepted (score={score}, threshold={threshold:.3}, backend={backend}, via={via_str}, {duration_ms} ms)"
+        );
+        let _ = self.session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Turn,
+            active_app,
+            active_title,
+            self.session.speaker_audit_label(),
+            None,
+            None,
+            saiva_core::PolicyDecisionKind::Allow,
+            AuditOutcome::Ok,
+            Some(&detail),
+        ));
+    }
+
+    /// Record a turn error (previously discarded) in the local audit log and stderr.
+    fn record_turn_error(&mut self, user_text: &str, err: &str) {
+        eprintln!("saiva: voice turn error: {err}");
+        if !self.session.audit.is_enabled() {
+            return;
+        }
+        let (active_app, active_title) = self.backends.accessibility.foreground_window();
+        let detail = format!("run_turn error: {err}");
+        let _ = self.session.audit.record(AuditEntry::sanitized(
+            AuditEventType::Error,
+            active_app,
+            active_title,
+            self.session.speaker_audit_label(),
+            Some(user_text).filter(|t| !t.is_empty()),
+            None,
+            saiva_core::PolicyDecisionKind::Allow,
+            AuditOutcome::Error,
+            Some(&detail),
+        ));
     }
 
     /// Record a rejected live-microphone voice in the local audit log (when
@@ -538,16 +622,28 @@ impl Owner {
         } else {
             self.backends.audio.poll_capture_16k()
         };
-        if !pcm.is_empty()
-            && matches!(
+        let now = std::time::Instant::now();
+        if self.backends.speech.is_speaking() {
+            // Keep the gate closed while TTS plays, plus a short post-TTS tail.
+            self.mic_gate_until = Some(now + POST_TTS_TAIL);
+        }
+        if !pcm.is_empty() {
+            if mic_audio_should_be_discarded(
                 self.session.state,
-                SessionState::Listening
-                    | SessionState::Thinking
-                    | SessionState::Acting
-                    | SessionState::Confirming
-            )
-        {
-            let _ = self.ingest_captured_pcm(&pcm).await;
+                self.backends.speech.is_speaking(),
+                self.mic_gate_until,
+                now,
+            ) {
+                // TTS echo / clicks recorded while Thinking or Acting must never
+                // become a new utterance. Reset the VAD so a partial echo
+                // utterance cannot complete later.
+                self.voice.gate = saiva_core::VoiceGate::new();
+            } else if matches!(
+                self.session.state,
+                SessionState::Listening | SessionState::Confirming
+            ) {
+                let _ = self.ingest_captured_pcm(&pcm).await;
+            }
         }
         self.sync_hud();
     }
@@ -575,26 +671,38 @@ impl Owner {
                             .hud
                             .show_status("Voice not recognized; ignoring.");
                     }
-                    Ok(AuthorizedTranscript::Authorized { text, speaker, .. })
-                        if !text.trim().is_empty() =>
-                    {
+                    Ok(AuthorizedTranscript::Authorized {
+                        text,
+                        speaker,
+                        similarity,
+                        via,
+                        duration_ms,
+                    }) if !text.trim().is_empty() => {
                         self.session.active_speaker = speaker;
                         self.session.last_transcript = Some(text.clone());
+                        self.record_accepted_voice(similarity, via, duration_ms);
                         let _ = self.backends.hud.show_status(&format!("\"{text}\""));
                         if self.session.onboarding {
                             self.session.complete_onboarding();
                             mark_onboarding_done();
                         }
-                        let _ = run_turn(
+                        if let Err(err) = run_turn(
                             &self.plan,
                             &mut self.session,
                             &mut self.backends,
                             &text,
                             None,
                         )
-                        .await;
+                        .await
+                        {
+                            self.record_turn_error(&text, &err.to_string());
+                        }
+                        self.discard_audio_captured_during_turn();
                     }
-                    Ok(_) | Err(_) => {}
+                    Ok(AuthorizedTranscript::Authorized { .. }) => {}
+                    Err(err) => {
+                        self.record_turn_error("", &format!("voice transcription failed: {err}"));
+                    }
                 }
                 // Always return cleanly to Listening after a voice turn finishes
                 // unless explicitly paused/stopped or awaiting confirmation.
@@ -631,4 +739,90 @@ fn mark_onboarding_done() {
 
 fn fixture_audio() -> bool {
     std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture")
+}
+
+/// Extra time after TTS playback ends during which mic audio is still treated
+/// as possible echo.
+pub const POST_TTS_TAIL: std::time::Duration = std::time::Duration::from_millis(400);
+
+/// True when captured microphone PCM must be dropped: while the session is
+/// Thinking/Acting, while TTS is speaking, or within the post-TTS tail.
+pub fn mic_audio_should_be_discarded(
+    state: SessionState,
+    tts_speaking: bool,
+    gate_until: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    tts_speaking
+        || matches!(state, SessionState::Thinking | SessionState::Acting)
+        || gate_until.is_some_and(|until| now < until)
+}
+
+/// Parse an `Annotate` IPC command line, accepting only guide/overlay commands.
+pub fn annotate_guide_command(line: &str) -> Result<Command, String> {
+    match saiva_protocol::parse_line(line) {
+        ParseOutcome::Command(cmd @ Command::Guide(_)) => Ok(cmd),
+        ParseOutcome::Command(_) => {
+            Err("annotate only accepts guide commands (for example: guide clear)".into())
+        }
+        _ => Err("bad annotation".into()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn annotate_accepts_only_guide_commands() {
+        assert!(matches!(
+            annotate_guide_command("guide clear"),
+            Ok(Command::Guide(_))
+        ));
+        assert!(annotate_guide_command("click 10 10").is_err());
+        assert!(annotate_guide_command("type \"hello\"").is_err());
+        assert!(annotate_guide_command("press enter").is_err());
+    }
+
+    #[test]
+    fn mic_gate_discards_during_thinking_acting_tts_and_tail() {
+        let now = std::time::Instant::now();
+        assert!(!mic_audio_should_be_discarded(
+            SessionState::Listening,
+            false,
+            None,
+            now
+        ));
+        assert!(mic_audio_should_be_discarded(
+            SessionState::Thinking,
+            false,
+            None,
+            now
+        ));
+        assert!(mic_audio_should_be_discarded(
+            SessionState::Acting,
+            false,
+            None,
+            now
+        ));
+        assert!(mic_audio_should_be_discarded(
+            SessionState::Listening,
+            true,
+            None,
+            now
+        ));
+        assert!(mic_audio_should_be_discarded(
+            SessionState::Listening,
+            false,
+            Some(now + std::time::Duration::from_millis(300)),
+            now
+        ));
+        assert!(!mic_audio_should_be_discarded(
+            SessionState::Listening,
+            false,
+            Some(now),
+            now + std::time::Duration::from_millis(401)
+        ));
+        assert_eq!(POST_TTS_TAIL, std::time::Duration::from_millis(400));
+    }
 }

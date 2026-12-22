@@ -136,6 +136,10 @@ impl AccessibilityTree for WindowsUia {
         self.cache.iter().find(|n| n.id == id)
     }
 
+    fn cached_nodes(&self) -> &[AccessibilityNode] {
+        &self.cache
+    }
+
     fn press(&mut self, id: u32) -> Result<(), CoreError> {
         if self.cache.is_empty() {
             let _ = self.refresh()?;

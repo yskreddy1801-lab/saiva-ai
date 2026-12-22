@@ -166,10 +166,10 @@ pub async fn run_turn(
     log.memory_context = memory_context.clone();
 
     // A caller-supplied stream (tests, replays) is a single planner response.
-    let outcome = if let Some(stream) = stream {
+    let outcome: Result<Option<String>, BrainError> = if let Some(stream) = stream {
         run_planner_stream(session, backends, stream, &mut log)
             .await
-            .map(|_| ())
+            .map(|_| None)
     } else {
         let cua_state = std::sync::Arc::new(tokio::sync::Mutex::new(
             crate::provider::CuaTurnState::default(),
@@ -201,12 +201,19 @@ pub async fn run_turn(
     };
 
     let note = match &outcome {
-        Ok(()) => None,
+        Ok(exit_reason) => exit_reason.clone(),
         Err(err) => Some(format!("turn error: {err}")),
     };
     let turn_outcome = match &outcome {
-        Ok(()) => {
-            if log.reports.iter().any(|r| r.outcome == ExecOutcome::Denied) {
+        Ok(exit_reason) => {
+            if exit_reason.as_deref().is_some_and(|r| {
+                r.contains("Paused")
+                    || r.contains("Stopped")
+                    || r.contains("interrupted")
+                    || r.contains("cancelled")
+            }) {
+                AuditOutcome::Cancelled
+            } else if log.reports.iter().any(|r| r.outcome == ExecOutcome::Denied) {
                 AuditOutcome::Denied
             } else {
                 AuditOutcome::Ok
@@ -383,6 +390,71 @@ fn record_turn_memory(
     });
 }
 
+/// Poll local Stop / Escape / hotkey / takeover hooks while an in-flight model
+/// request is awaiting a response, cancelling the request as soon as the user
+/// pauses or stops SaiVa. Also drains captured mic PCM so audio recorded while
+/// Thinking never queues up to run after the turn completes. Runs on the same
+/// task as the turn, so the single desktop owner stays exclusive.
+async fn await_planner_cancellable<Fut>(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    fut: Fut,
+) -> Result<Option<BrainStream>, BrainError>
+where
+    Fut: std::future::Future<Output = Result<BrainStream, BrainError>>,
+{
+    tokio::pin!(fut);
+    let mut tick = tokio::time::interval(std::time::Duration::from_millis(25));
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            biased;
+            res = &mut fut => return res.map(Some),
+            _ = tick.tick() => {
+                let _ = backends.audio.poll_capture_16k();
+                for event in backends.hooks.poll() {
+                    match session.handle_hook_event(&event) {
+                        saiva_core::TakeoverAction::Pause => {
+                            let _ = backends.input.release_held();
+                        }
+                        saiva_core::TakeoverAction::HardStop => {
+                            let _ = backends.input.release_held();
+                            let _ = backends.hud.clear_guide();
+                            let _ = backends.hud.clear_target_cue();
+                            let _ = backends.audio.interrupt_playback();
+                            let _ = backends.speech.interrupt();
+                        }
+                        saiva_core::TakeoverAction::None => {}
+                    }
+                }
+                if backends.hud.poll_stop() {
+                    session.pause();
+                    let _ = backends.input.release_held();
+                    let _ = backends.hud.clear_guide();
+                    let _ = backends.hud.clear_target_cue();
+                    let _ = backends.audio.interrupt_playback();
+                    let _ = backends.speech.interrupt();
+                } else if backends.hud.poll_toggle() || backends.hooks.poll_hotkey() {
+                    if matches!(
+                        session.state,
+                        SessionState::Paused | SessionState::Idle | SessionState::Stopped
+                    ) {
+                        // Leave paused/stopped state alone; only an active turn is cancelled.
+                    } else {
+                        session.pause();
+                        let _ = backends.audio.interrupt_playback();
+                        let _ = backends.speech.interrupt();
+                    }
+                }
+                if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
+                    let _ = backends.hud.show_pill(session.hud_pill());
+                    return Ok(None);
+                }
+            }
+        }
+    }
+}
+
 async fn run_observed_loop<F, Fut>(
     brain_spec: &str,
     session: &mut Session,
@@ -391,7 +463,7 @@ async fn run_observed_loop<F, Fut>(
     memory_context: &str,
     log: &mut TurnLog,
     mut planner: F,
-) -> Result<(), BrainError>
+) -> Result<Option<String>, BrainError>
 where
     F: FnMut(String, String, Option<Vec<u8>>) -> Fut,
     Fut: std::future::Future<Output = Result<BrainStream, BrainError>>,
@@ -400,9 +472,14 @@ where
     let mut tried_clicks: Vec<(i32, i32)> = Vec::new();
     let mut last_step_clicks: Vec<(i32, i32)> = Vec::new();
     let mut last_fingerprint: Option<u64> = None;
+    let mut exit_reason: Option<String> = None;
     let cloud_brain = is_cloud_provider(brain_spec);
     for step in 1..=MAX_STEPS {
         if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
+            exit_reason = Some(format!(
+                "loop exited early before step {step}: session {:?}",
+                session.state
+            ));
             break;
         }
         // Always read the OS foreground window: it drives policy and is passed
@@ -489,7 +566,19 @@ where
             &fg_hint,
         );
         let before = log.reports.len();
-        let stream = planner(prompt, observation.hint, observation.jpeg).await?;
+        let Some(stream) = await_planner_cancellable(
+            session,
+            backends,
+            planner(prompt, observation.hint, observation.jpeg),
+        )
+        .await?
+        else {
+            exit_reason = Some(format!(
+                "loop cancelled during step {step} model request: session {:?}",
+                session.state
+            ));
+            break;
+        };
         let result = run_planner_stream(session, backends, stream, log).await?;
         for report in &log.reports[before..] {
             history.push(format!("Step {step} executed: {}", report.detail));
@@ -517,6 +606,10 @@ where
             log.failures.push(entry);
         }
         if result.interrupted {
+            exit_reason = Some(format!(
+                "loop exited early at step {step}: interrupted (state={:?})",
+                session.state
+            ));
             break;
         }
         // A failed command is fed back to the planner so it can recover even
@@ -524,15 +617,23 @@ where
         // step when the planner has not already finished with done.
         let recoverable = result.failed || (!result.rejected.is_empty() && !result.done);
         if !recoverable && (result.done || (!result.acted && !result.waited)) {
+            if !result.done && !result.acted && !result.waited {
+                exit_reason = Some(format!("loop exited at step {step}: no action emitted"));
+            }
             break;
         }
         // Dry-run never changes the screen, so further observation adds nothing.
         if session.mode == ExecutionMode::DryRun || step == MAX_STEPS {
+            if step == MAX_STEPS && !result.done && session.mode != ExecutionMode::DryRun {
+                exit_reason = Some(format!(
+                    "loop exited: reached max steps ({MAX_STEPS}) without done"
+                ));
+            }
             break;
         }
         tokio::time::sleep(std::time::Duration::from_millis(SETTLE_MS)).await;
     }
-    Ok(())
+    Ok(exit_reason)
 }
 
 /// Describe the OS-reported foreground window for the planner. Sensitive
@@ -1471,6 +1572,106 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls, 2, "wait without done must continue to next observation step");
+    }
+
+    #[tokio::test]
+    async fn observed_loop_reports_paused_and_no_action_exit_reasons() {
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.pause();
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        let mut log = TurnLog::default();
+        let reason = run_observed_loop(
+            "openai-cua:gpt-5.4",
+            &mut session,
+            &mut backends,
+            "type hello",
+            "",
+            &mut log,
+            |_p, _h, _j| async { Ok(stream_of("done \"ok\"\n")) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            reason.as_deref().unwrap_or("").contains("Paused"),
+            "expected Paused exit reason, got {reason:?}"
+        );
+
+        let mut session2 = Session::new(ExecutionMode::Drive);
+        let mut backends2 = saiva_core::FakeDesktop::default().into_backends();
+        let mut log2 = TurnLog::default();
+        let reason2 = run_observed_loop(
+            "openai-cua:gpt-5.4",
+            &mut session2,
+            &mut backends2,
+            "type hello",
+            "",
+            &mut log2,
+            |_p, _h, _j| async { Ok(stream_of("say \"thinking\"\n")) },
+        )
+        .await
+        .unwrap();
+        assert!(
+            reason2.as_deref().unwrap_or("").contains("no action emitted"),
+            "expected no-action exit reason, got {reason2:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn in_flight_planner_cancels_promptly_on_hotkey_pause() {
+        use std::sync::{
+            atomic::{AtomicBool, Ordering},
+            Arc,
+        };
+        struct DelayedHotkeyHooks {
+            trigger: Arc<AtomicBool>,
+        }
+        impl saiva_core::TakeoverHooks for DelayedHotkeyHooks {
+            fn poll(&mut self) -> Vec<saiva_core::TakeoverEvent> {
+                Vec::new()
+            }
+            fn poll_hotkey(&mut self) -> bool {
+                self.trigger.swap(false, Ordering::SeqCst)
+            }
+        }
+
+        let trigger = Arc::new(AtomicBool::new(false));
+        let trigger_bg = Arc::clone(&trigger);
+        tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            trigger_bg.store(true, Ordering::SeqCst);
+        });
+
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.think();
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        backends.hooks = Box::new(DelayedHotkeyHooks { trigger });
+        let mut log = TurnLog::default();
+
+        let started = std::time::Instant::now();
+        let reason = run_observed_loop(
+            "openai-cua:gpt-5.4",
+            &mut session,
+            &mut backends,
+            "slow request",
+            "",
+            &mut log,
+            |_p, _h, _j| async {
+                tokio::time::sleep(std::time::Duration::from_secs(10)).await;
+                Ok(stream_of("done \"too late\"\n"))
+            },
+        )
+        .await
+        .unwrap();
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < std::time::Duration::from_millis(1500),
+            "expected prompt cancellation, took {elapsed:?}"
+        );
+        assert_eq!(session.state, SessionState::Paused);
+        assert!(
+            reason.as_deref().unwrap_or("").contains("cancelled"),
+            "expected cancelled exit reason, got {reason:?}"
+        );
     }
 
 }

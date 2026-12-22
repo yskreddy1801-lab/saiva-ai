@@ -1236,6 +1236,19 @@ mod tests {
     }
 
     #[test]
+    fn bilingual_stt_prompt_has_no_command_vocabulary() {
+        // Command words in the prompt can be echoed back on silence or low room
+        // noise (e.g. "క్లిక్"), which could become an executable command.
+        let lowered = OPENAI_BILINGUAL_STT_PROMPT.to_lowercase();
+        for term in ["click", "scroll", "క్లిక్", "స్క్రోల్", "టైప్", "ఓపెన్"] {
+            assert!(
+                !lowered.contains(term),
+                "bilingual STT prompt must not contain command word: {term}"
+            );
+        }
+    }
+
+    #[test]
     fn openai_stt_sends_temperature_zero() {
         let client = OpenAiStt::new("sk-test", "gpt-4o-transcribe").unwrap();
         let fields = client.form_fields();

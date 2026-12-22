@@ -25,6 +25,7 @@ pub enum AuthorizedTranscript {
         speaker: Option<ActiveSpeaker>,
         similarity: Option<f32>,
         via: Option<VerifiedVia>,
+        duration_ms: u64,
     },
     Rejected(VoiceAuthDecision),
 }
@@ -88,7 +89,13 @@ impl VoicePipeline {
         for event in &events {
             match event {
                 VoiceGateEvent::SpeechStarted => {
+                    let was_acting = session.state == saiva_core::SessionState::Acting;
                     session.barge_in();
+                    if was_acting {
+                        let _ = backends.input.release_held();
+                        let _ = backends.hud.clear_guide();
+                        let _ = backends.hud.clear_target_cue();
+                    }
                     backends.hud.show_pill(session.hud_pill())?;
                     backends.audio.interrupt_playback()?;
                     backends.speech.interrupt()?;
@@ -151,13 +158,14 @@ impl VoicePipeline {
         pcm: &[i16],
         now: Instant,
     ) -> Result<AuthorizedTranscript, BrainError> {
+        let duration_ms = (pcm.len() as u64 * 1000) / saiva_core::SAMPLE_RATE_HZ as u64;
         if let Some(auth) = self.voice_auth.as_mut() {
             match auth.verify(pcm, now) {
                 VoiceAuthDecision::Accepted {
                     speaker,
                     similarity,
                     via,
-                    ..
+                    duration_ms,
                 } => {
                     let text = self.stt.transcribe_pcm(pcm, self.policy).await?;
                     Ok(AuthorizedTranscript::Authorized {
@@ -165,6 +173,7 @@ impl VoicePipeline {
                         speaker: Some(speaker),
                         similarity: Some(similarity),
                         via: Some(via),
+                        duration_ms,
                     })
                 }
                 rejected @ VoiceAuthDecision::Rejected { .. } => {
@@ -178,6 +187,7 @@ impl VoicePipeline {
                 speaker: None,
                 similarity: None,
                 via: None,
+                duration_ms,
             })
         }
     }
@@ -200,6 +210,20 @@ mod tests {
         let pcm = tone(WINDOW_SAMPLES * (ONSET_WINDOWS + 2), 5_000);
         pipe.push_pcm(&pcm, &mut session, &mut backends).unwrap();
         assert_eq!(session.hud_pill(), HudPill::Listening);
+        assert!(!backends.speech.is_speaking());
+    }
+
+    #[test]
+    fn barge_in_while_acting_pauses_session_and_interrupts_playback() {
+        let fake = FakeDesktop::default();
+        let mut backends = fake.into_backends();
+        backends.speech.speak("working").unwrap();
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.state = saiva_core::SessionState::Acting;
+        let mut pipe = VoicePipeline::free_default();
+        let pcm = tone(WINDOW_SAMPLES * (ONSET_WINDOWS + 2), 5_000);
+        pipe.push_pcm(&pcm, &mut session, &mut backends).unwrap();
+        assert_eq!(session.state, saiva_core::SessionState::Paused);
         assert!(!backends.speech.is_speaking());
     }
 

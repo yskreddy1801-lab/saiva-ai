@@ -29,6 +29,11 @@ pub const DEFAULT_VOICE_AUTH_THRESHOLD: f32 = 0.27;
 pub const DEFAULT_SPECTRAL_VOICE_AUTH_THRESHOLD: f32 = 0.86;
 pub const DEFAULT_VOICE_AUTH_MIN_MS: u64 = 700;
 pub const DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS: u64 = 20;
+/// Minimum cosine similarity for a below-threshold ("near-miss") rejection to
+/// keep an already active sliding trust window for the same previously verified
+/// speaker. Lower scores (or a different candidate) wipe the trust window. The
+/// acceptance threshold itself is unchanged.
+pub const NEAR_MISS_TRUST_FLOOR: f32 = 0.18;
 
 #[derive(Debug, Clone)]
 pub struct VoiceAuthConfig {
@@ -486,8 +491,17 @@ impl VoiceAuthMiddleware {
                         duration_ms,
                     };
                 }
-                // Invalidate trust window immediately on any rejected speaker.
-                self.last_verified = None;
+                // Near-miss (>= NEAR_MISS_TRUST_FLOOR) for the same previously
+                // verified speaker keeps the sliding trust window; a clear
+                // low-score rejection or a different candidate wipes it.
+                let preserved_trust_window = similarity >= NEAR_MISS_TRUST_FLOOR
+                    && self
+                        .last_verified
+                        .as_ref()
+                        .is_some_and(|v| v.speaker.id == profile.id);
+                if !preserved_trust_window {
+                    self.last_verified = None;
+                }
                 self.rejected_count += 1;
                 let best_name = profile.name.clone();
                 tracing::warn!(
@@ -495,6 +509,7 @@ impl VoiceAuthMiddleware {
                     backend = backend_name,
                     similarity,
                     threshold = self.config.threshold,
+                    preserved_trust_window,
                     duration_ms,
                     reason = "below_threshold",
                     "voice_auth rejected utterance below cosine threshold"
@@ -728,5 +743,135 @@ fn dump_rejected_audio(pcm16: &[i16], decision: &VoiceAuthDecision, backend: Opt
     {
         use std::io::Write;
         let _ = writeln!(f, "{line}");
+    }
+}
+
+#[cfg(test)]
+mod near_miss_tests {
+    use super::*;
+    use saiva_core::SpeakerRole;
+    use std::collections::VecDeque;
+
+    struct SeqEmbedder {
+        outputs: VecDeque<Vec<f32>>,
+    }
+
+    impl SpeakerEmbedder for SeqEmbedder {
+        fn name(&self) -> &'static str {
+            "test-seq"
+        }
+        fn version(&self) -> u32 {
+            1
+        }
+        fn embed(&mut self, _pcm16: &[i16]) -> Result<Vec<f32>, BrainError> {
+            Ok(self.outputs.pop_front().unwrap_or_else(|| vec![1.0, 0.0]))
+        }
+    }
+
+    fn unit_vec_for_cosine(cos: f32) -> Vec<f32> {
+        let sin = (1.0 - cos * cos).max(0.0).sqrt();
+        vec![cos, sin]
+    }
+
+    fn make_middleware(outputs: Vec<Vec<f32>>) -> VoiceAuthMiddleware {
+        let mut store = VoiceprintStore::new();
+        store
+            .enroll_with_meta(
+                "Sai",
+                SpeakerRole::Owner,
+                vec![vec![1.0, 0.0]],
+                Some("test-seq"),
+                Some(1),
+            )
+            .unwrap();
+        let cfg = VoiceAuthConfig {
+            enabled: true,
+            backend: "test-seq".into(),
+            model_path: PathBuf::from("unused"),
+            store_path: PathBuf::from("unused"),
+            threshold: 0.27,
+            min_utterance_ms: 700,
+            trust_window_secs: 20,
+        };
+        VoiceAuthMiddleware::with_embedder(
+            cfg,
+            store,
+            Box::new(SeqEmbedder {
+                outputs: outputs.into(),
+            }),
+        )
+    }
+
+    const FULL: usize = 16_000; // 1000 ms
+    const SHORT: usize = 4_800; // 300 ms
+
+    #[test]
+    fn near_miss_same_speaker_preserves_trust_window() {
+        let mut mw = make_middleware(vec![
+            unit_vec_for_cosine(0.60),
+            unit_vec_for_cosine(0.22),
+        ]);
+        let t0 = Instant::now();
+        assert!(matches!(
+            mw.verify(&vec![2000i16; FULL], t0),
+            VoiceAuthDecision::Accepted {
+                via: VerifiedVia::Voiceprint,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mw.verify(&vec![2000i16; FULL], t0 + Duration::from_secs(2)),
+            VoiceAuthDecision::Rejected {
+                reason: RejectReason::BelowThreshold,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mw.verify(&vec![2000i16; SHORT], t0 + Duration::from_secs(4)),
+            VoiceAuthDecision::Accepted {
+                via: VerifiedVia::TrustWindow,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn low_score_rejection_wipes_trust_window() {
+        let mut mw = make_middleware(vec![
+            unit_vec_for_cosine(0.60),
+            unit_vec_for_cosine(0.10),
+        ]);
+        let t0 = Instant::now();
+        assert!(matches!(
+            mw.verify(&vec![2000i16; FULL], t0),
+            VoiceAuthDecision::Accepted { .. }
+        ));
+        assert!(matches!(
+            mw.verify(&vec![2000i16; FULL], t0 + Duration::from_secs(2)),
+            VoiceAuthDecision::Rejected {
+                reason: RejectReason::BelowThreshold,
+                ..
+            }
+        ));
+        assert!(matches!(
+            mw.verify(&vec![2000i16; SHORT], t0 + Duration::from_secs(4)),
+            VoiceAuthDecision::Rejected {
+                reason: RejectReason::TooShortUnauthenticated,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn near_miss_never_accepts_the_near_miss_itself() {
+        let mut mw = make_middleware(vec![
+            unit_vec_for_cosine(0.60),
+            unit_vec_for_cosine(0.25),
+        ]);
+        let t0 = Instant::now();
+        let _ = mw.verify(&vec![2000i16; FULL], t0);
+        let d = mw.verify(&vec![2000i16; FULL], t0 + Duration::from_secs(1));
+        assert!(!d.is_accepted(), "near-miss must still be rejected: {d:?}");
+        assert_eq!(DEFAULT_VOICE_AUTH_THRESHOLD, 0.27);
     }
 }

@@ -16,6 +16,19 @@ use saiva_daemon::{client_call, run_daemon, runtime_dir, voiceprint_store_path, 
 use saiva_protocol::{IpcMethod, IpcRequest};
 use serde_json::json;
 
+/// Suggested mixed English + Telugu enrollment phrases (alternating languages)
+/// so the stored voiceprint covers both languages the owner speaks.
+const BILINGUAL_ENROLL_PHRASES: [&str; 8] = [
+    "Hello SaiVa, this is my voice. Please open Google Chrome.",
+    "నమస్కారం, నేను సాయి కిరణ్ ని మాట్లాడుతున్నాను.",
+    "Scroll down and click the Live button on YouTube.",
+    "పైకి స్క్రోల్ చేయి, తర్వాత కిందకి స్క్రోల్ చేయి.",
+    "Please type this text in the search box and press enter.",
+    "ఈ వచనాన్ని ఇక్కడ టైప్ చేయి, ఆపై స్కిప్ చేయి.",
+    "What is the time on the taskbar clock right now?",
+    "ఇప్పుడు టాస్క్‌బార్ లో టైమ్ ఎంత ఉందో చెప్పు.",
+];
+
 #[derive(Parser)]
 #[command(
     name = "saiva",
@@ -95,7 +108,7 @@ enum VoiceCmd {
         name: String,
         #[arg(long, default_value = "owner")]
         role: String,
-        #[arg(long, default_value_t = 3)]
+        #[arg(long, default_value_t = 8)]
         samples: usize,
         /// Optional WAV file(s) to enroll from instead of live microphone capture.
         #[arg(long)]
@@ -570,8 +583,18 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                     .map_err(|e| e.to_string())?;
                 let mut gate = VoiceGate::new();
                 eprintln!(
-                    "Enrolling '{name}' ({parsed_role}) using '{}' embedder: speak {target} sample phrase(s) (>= 1.5s each)...",
+                    "Enrolling '{name}' ({parsed_role}) using '{}' embedder: speak {target} sample phrase(s) (>= 1.5s each).",
                     embedder.name()
+                );
+                eprintln!(
+                    "For reliable English + Telugu voice recognition, alternate English and Telugu phrases in your normal voice, on the mic you usually use:"
+                );
+                for (i, phrase) in BILINGUAL_ENROLL_PHRASES.iter().enumerate() {
+                    eprintln!("  {}. {phrase}", i + 1);
+                }
+                eprintln!(
+                    "Sample 1/{target}: please say -> {}",
+                    BILINGUAL_ENROLL_PHRASES[0]
                 );
                 let deadline = Instant::now() + Duration::from_secs(60 * target as u64);
                 while embeddings.len() < target && Instant::now() < deadline {
@@ -606,6 +629,12 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                             if embeddings.len() >= target {
                                 break;
                             }
+                            eprintln!(
+                                "Sample {}/{target}: please say -> {}",
+                                embeddings.len() + 1,
+                                BILINGUAL_ENROLL_PHRASES
+                                    [embeddings.len() % BILINGUAL_ENROLL_PHRASES.len()]
+                            );
                         }
                     }
                 }

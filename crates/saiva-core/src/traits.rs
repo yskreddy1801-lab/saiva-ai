@@ -43,6 +43,9 @@ pub trait ScreenCapture: Send {
 pub trait AccessibilityTree: Send {
     fn refresh(&mut self) -> Result<Vec<AccessibilityNode>, CoreError>;
     fn node(&self, id: u32) -> Option<&AccessibilityNode>;
+    fn cached_nodes(&self) -> &[AccessibilityNode] {
+        &[]
+    }
     fn press(&mut self, id: u32) -> Result<(), CoreError>;
     fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError>;
     fn focus(&mut self, id: u32) -> Result<(), CoreError>;

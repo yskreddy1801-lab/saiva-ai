@@ -13,11 +13,12 @@ use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
     CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW,
-    GetDC, LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode, SetTextColor,
-    ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
+    GetDC, GetStockObject, LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
+    SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
     DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
     DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
+    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, HOLLOW_BRUSH, OUT_DEFAULT_PRECIS, PS_SOLID,
+    TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, KillTimer,
@@ -1099,6 +1100,8 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
     };
     let pen = unsafe { CreatePen(PS_SOLID, 3, COLORREF(0x0000C8FF)) };
     let old_pen = unsafe { SelectObject(mem, HGDIOBJ(pen.0)) };
+    let hollow = unsafe { GetStockObject(HOLLOW_BRUSH) };
+    let old_brush = unsafe { SelectObject(mem, hollow) };
     for shape in drawings {
         match shape {
             GuideShape::Circle { x, y, r } => unsafe {
@@ -1353,6 +1356,7 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
             Some(&blend),
             ULW_ALPHA,
         );
+        SelectObject(mem, old_brush);
         SelectObject(mem, old_pen);
         SelectObject(mem, old);
         let _ = DeleteObject(HGDIOBJ(pen.0));

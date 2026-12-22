@@ -1,7 +1,7 @@
 #![cfg(windows)]
 
 use saiva_core::{CoreError, SpeechSynth};
-use windows::Win32::Media::Speech::{ISpVoice, SpVoice};
+use windows::Win32::Media::Speech::{ISpVoice, SpVoice, SPRS_IS_SPEAKING, SPVOICESTATUS};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_ALL, COINIT_MULTITHREADED,
 };
@@ -54,6 +54,15 @@ impl SpeechSynth for SapiSpeech {
     }
 
     fn is_speaking(&self) -> bool {
+        if !self.speaking {
+            return false;
+        }
+        if let Some(voice) = &self.voice {
+            let mut status = SPVOICESTATUS::default();
+            if unsafe { voice.GetStatus(&mut status, std::ptr::null_mut()) }.is_ok() {
+                return status.dwRunningState == SPRS_IS_SPEAKING.0 as u32;
+            }
+        }
         self.speaking
     }
 }

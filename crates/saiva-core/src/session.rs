@@ -239,13 +239,20 @@ impl Session {
         }
     }
 
-    /// Instant barge-in: user speech interrupts playback and acting.
+    /// Instant barge-in: user speech interrupts playback and pauses any active action.
     pub fn barge_in(&mut self) {
-        if self.state != SessionState::Stopped {
-            self.voice_active = true;
-            self.yield_resume_at = None;
-            self.state = SessionState::Listening;
+        if self.state == SessionState::Stopped {
+            return;
         }
+        if self.state == SessionState::Acting {
+            self.pending_command = None;
+            self.gate.pending_confirm = None;
+            self.pause();
+            return;
+        }
+        self.voice_active = true;
+        self.yield_resume_at = None;
+        self.state = SessionState::Listening;
     }
 
     /// Explicit hard pause (HUD Stop/Pause button, IPC Pause, or voice "pause").
@@ -571,5 +578,19 @@ mod tests {
         s.clear_memory();
         assert!(s.memory.is_empty());
         assert!(s.format_memory_context().is_empty());
+    }
+
+    #[test]
+    fn barge_in_pauses_active_action_but_keeps_thinking_listening() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.state = SessionState::Acting;
+        s.barge_in();
+        assert_eq!(s.state, SessionState::Paused);
+        assert!(s.takeover.paused());
+
+        let mut s2 = Session::new(ExecutionMode::Drive);
+        s2.think();
+        s2.barge_in();
+        assert_eq!(s2.state, SessionState::Listening);
     }
 }

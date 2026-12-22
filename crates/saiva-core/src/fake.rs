@@ -96,6 +96,10 @@ impl AccessibilityTree for FakeAccessibility {
         self.nodes.iter().find(|n| n.id == id)
     }
 
+    fn cached_nodes(&self) -> &[AccessibilityNode] {
+        &self.nodes
+    }
+
     fn press(&mut self, id: u32) -> Result<(), CoreError> {
         let node = self
             .node(id)
