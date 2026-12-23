@@ -51,6 +51,8 @@ const IDC_MODEL_LBL: i32 = 1012;
 const IDC_BASE_LBL: i32 = 1013;
 const IDC_KEY_LBL: i32 = 1014;
 const IDC_HINT: i32 = 1015;
+const IDC_INSTR_LBL: i32 = 1016;
+const IDC_INSTR: i32 = 1017;
 
 const EM_SETPASSWORDCHAR: u32 = 0x00CC;
 const BM_GETCHECK: u32 = 0x00F0;
@@ -119,7 +121,7 @@ unsafe fn run_dialog() -> Result<SetupDialogResult, String> {
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             560,
-            420,
+            540,
             None,
             None,
             Some(HINSTANCE(instance.0)),
@@ -358,6 +360,23 @@ unsafe fn create_controls(hwnd: HWND) {
             child,
             IDC_HINT,
         );
+        let _ = create_child(
+            hwnd,
+            hinst,
+            w!("STATIC"),
+            w!("Custom instructions (cannot override safety / Confirm / privacy)"),
+            child,
+            IDC_INSTR_LBL,
+        );
+        let _ = create_child_ex(
+            hwnd,
+            hinst,
+            w!("EDIT"),
+            w!(""),
+            edit | WS_VSCROLL | WINDOW_STYLE(0x0004),
+            WS_EX_CLIENTEDGE,
+            IDC_INSTR,
+        );
         let _ = create_child(hwnd, hinst, w!("STATIC"), w!(""), child, IDC_STATUS);
         let _ = create_child(
             hwnd,
@@ -472,6 +491,11 @@ unsafe fn populate_from_state(hwnd: HWND) {
         fill_models(hwnd, &setup.provider, &setup.model);
         set_text(hwnd, IDC_BASEURL, &setup.base_url);
         set_text(hwnd, IDC_KEY, "");
+        set_text(
+            hwnd,
+            IDC_INSTR,
+            &saiva_brain::load_disk_config().custom_instructions,
+        );
         let hint = if setup.has_saved_key {
             "A saved API key is already stored. Leave the field blank to keep it, type a new key to replace it, or clear it."
         } else if setup.has_env_key {
@@ -663,6 +687,7 @@ unsafe fn on_save(hwnd: HWND) {
             base_url,
             api_key: typed.trim().to_string(),
             key_action,
+            custom_instructions: get_text(hwnd, IDC_INSTR),
         };
         wipe_secret(&mut typed);
         match save_llm_setup(&draft) {
@@ -727,7 +752,7 @@ unsafe fn layout(hwnd: HWND) {
             0,
             0,
             scale(560, dpi),
-            scale(430, dpi),
+            scale(540, dpi),
             SWP_NOMOVE | SWP_NOZORDER,
         );
         place(hwnd, IDC_PROVIDER_LBL, 20, 18, 120, 20, dpi);
@@ -740,11 +765,13 @@ unsafe fn layout(hwnd: HWND) {
         place(hwnd, IDC_KEY, 20, 176, 390, 26, dpi);
         place(hwnd, IDC_SHOW, 420, 178, 100, 22, dpi);
         place(hwnd, IDC_HINT, 20, 212, 500, 36, dpi);
-        place(hwnd, IDC_STATUS, 20, 252, 500, 36, dpi);
-        place(hwnd, IDC_TEST, 20, 300, 140, 30, dpi);
-        place(hwnd, IDC_CLEAR, 170, 300, 140, 30, dpi);
-        place(hwnd, IDC_SAVE, 320, 300, 90, 30, dpi);
-        place(hwnd, IDC_CANCEL, 420, 300, 100, 30, dpi);
+        place(hwnd, IDC_INSTR_LBL, 20, 250, 500, 20, dpi);
+        place(hwnd, IDC_INSTR, 20, 272, 500, 72, dpi);
+        place(hwnd, IDC_STATUS, 20, 352, 500, 36, dpi);
+        place(hwnd, IDC_TEST, 20, 400, 140, 30, dpi);
+        place(hwnd, IDC_CLEAR, 170, 400, 140, 30, dpi);
+        place(hwnd, IDC_SAVE, 320, 400, 90, 30, dpi);
+        place(hwnd, IDC_CANCEL, 420, 400, 100, 30, dpi);
         apply_font(hwnd, dpi);
     }
 }
@@ -804,6 +831,8 @@ unsafe fn apply_font(hwnd: HWND, dpi: u32) {
             IDC_MODEL_LBL,
             IDC_BASE_LBL,
             IDC_KEY_LBL,
+            IDC_INSTR_LBL,
+            IDC_INSTR,
         ] {
             if let Ok(ctrl) = GetDlgItem(Some(hwnd), id) {
                 SendMessageW(

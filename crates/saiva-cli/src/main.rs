@@ -96,6 +96,32 @@ enum Commands {
     },
     /// Open the native Windows dialog to choose an LLM provider and API key.
     Setup,
+    /// Show or update non-secret SaiVa configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Show or clear persistent local conversation memory.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the effective non-secret config.
+    Show,
+    /// Set custom planner instructions (bounded, sanitized).
+    SetInstructions { text: String },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Print persisted local memory (already redacted).
+    Show,
+    /// Delete the local memory file.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -331,6 +357,84 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             ),
             Err(err) => Err(err),
         },
+        Commands::Config { action } => dispatch_config(cli.json, action),
+        Commands::Memory { action } => dispatch_memory(cli.json, action),
+    }
+}
+
+fn dispatch_config(as_json: bool, action: ConfigCmd) -> Result<(), String> {
+    match action {
+        ConfigCmd::Show => {
+            let cfg = AppConfig::load_effective();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "brain": cfg.routing.brain,
+                        "speech": cfg.routing.speech,
+                        "local_only": cfg.voice.local_only,
+                        "wake_word": cfg.voice.wake_word,
+                        "wake_word_supported": AppConfig::wake_word_supported(),
+                        "wake_word_kws_model_ready": AppConfig::wake_word_kws_model_ready(),
+                        "wake_phrase": cfg.wake_phrase(),
+                        "custom_instructions": cfg.custom_instructions,
+                        "memory_enabled": cfg.memory.enabled,
+                        "memory_max_turns": cfg.memory.max_turns,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("brain: {}", cfg.routing.brain);
+                println!("speech: {}", cfg.routing.speech);
+                println!("local_only: {}", cfg.voice.local_only);
+                println!("wake_word: {}", cfg.voice.wake_word);
+                println!(
+                    "wake_word_supported: {} (local VAD+STT phrase mode; dedicated KWS model ready: {})",
+                    AppConfig::wake_word_supported(),
+                    AppConfig::wake_word_kws_model_ready()
+                );
+                println!("wake_phrase: {}", cfg.wake_phrase());
+                println!("memory.enabled: {}", cfg.memory.enabled);
+                println!("custom_instructions: {}", cfg.custom_instructions);
+            }
+            Ok(())
+        }
+        ConfigCmd::SetInstructions { text } => {
+            let path = AppConfig::default_config_path();
+            let mut cfg = if path.exists() {
+                AppConfig::load(&path).map_err(|e| e.to_string())?
+            } else {
+                AppConfig::default()
+            };
+            cfg.custom_instructions = saiva_core::sanitize_custom_instructions(&text);
+            saiva_brain::write_config_atomic(&path, &cfg).map_err(|e| e.to_string())?;
+            print_json_or(
+                as_json,
+                json!({"saved": true, "chars": cfg.custom_instructions.chars().count()}),
+                "saved custom instructions",
+            )
+        }
+    }
+}
+
+fn dispatch_memory(as_json: bool, action: MemoryCmd) -> Result<(), String> {
+    let path = saiva_core::memory_path(&runtime_dir());
+    match action {
+        MemoryCmd::Show => {
+            let file = saiva_core::load_memory(&path);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&file).unwrap());
+            } else if file.turns.is_empty() {
+                println!("memory is empty ({})", path.display());
+            } else {
+                print!("{}", saiva_core::format_persistent_context(&file));
+            }
+            Ok(())
+        }
+        MemoryCmd::Clear => {
+            saiva_core::clear_memory_file(&path)?;
+            print_json_or(as_json, json!({"cleared": true}), "cleared local memory")
+        }
     }
 }
 

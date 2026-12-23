@@ -3,9 +3,11 @@ use saiva_brain::{
     VoicePipeline, VoiceprintStore,
 };
 use saiva_core::{
-    execute_command, execute_confirmed, ActionFx, AppPolicyEngine, AuditEntry, AuditEventType,
-    AuditLogger, AuditOutcome, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig,
-    HudPill, Session, SessionState, TakeoverAction, ONBOARDING_PROMPT,
+    execute_command, execute_confirmed, format_persistent_context, load_memory, memory_path,
+    ActionFx, AppPolicyEngine, AuditEntry, AuditEventType, AuditLogger, AuditOutcome,
+    DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig, HudPill, PartialAction, Session,
+    SessionState, SpeculativeTurn, SteerSource, TakeoverAction, WakeDecision, WakePhraseGate,
+    ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;
@@ -23,6 +25,9 @@ pub struct Owner {
     /// Mic audio captured before this instant is treated as TTS echo / action
     /// noise and discarded instead of being fed to VoiceGate.
     mic_gate_until: Option<std::time::Instant>,
+    wake_gate: WakePhraseGate,
+    wake_enabled: bool,
+    speculative: SpeculativeTurn,
     _claim: DesktopClaim,
 }
 
@@ -56,6 +61,18 @@ impl Owner {
         let audit = AuditLogger::from_env(&rt_dir);
         let mut session = Session::with_runtime_controls(mode, policy, audit);
         session.gesture_config = GestureConfig::from_env();
+        session.custom_instructions = cfg.custom_instructions.clone();
+        session.memory_enabled = cfg.memory.enabled;
+        if cfg.memory.enabled {
+            let path = memory_path(&rt_dir);
+            let file = load_memory(&path);
+            let persisted = format_persistent_context(&file);
+            if !persisted.is_empty() {
+                for turn in file.turns {
+                    session.record_turn(turn);
+                }
+            }
+        }
         let mut backends = backends;
         backends.input.set_work_cancel(session.cancel.clone());
         backends.hud.set_work_cancel(session.cancel.clone());
@@ -71,6 +88,12 @@ impl Owner {
             voice,
             stt_language,
             mic_gate_until: None,
+            wake_gate: WakePhraseGate::new(
+                &cfg.wake_phrase(),
+                saiva_core::DEFAULT_WAKE_COOLDOWN_MS,
+            ),
+            wake_enabled: cfg.voice.wake_word,
+            speculative: SpeculativeTurn::default(),
             _claim: claim,
         };
         owner.sync_hud();
@@ -78,10 +101,14 @@ impl Owner {
             owner.begin_voice_onboarding();
         } else if !fixture_audio() && mode != ExecutionMode::DryRun {
             let cfg = AppConfig::load_effective();
-            if cfg.voice.wake_word && !AppConfig::wake_word_supported() {
-                tracing::warn!(
-                    "voice.wake_word is set, but SaiVa does not ship a keyword-spotting model; hands-free wake listening is unsupported. Use saiva listen or the tray toggle."
+            if cfg.voice.wake_word {
+                tracing::info!(
+                    "wake-word phrase mode is on (local VAD+STT). Dedicated KWS model ready: {}. Idle CPU is higher than with wake_word off.",
+                    AppConfig::wake_word_kws_model_ready()
                 );
+                owner.session.listen();
+                owner.session.wake_waiting = true;
+                owner.wake_gate.arm();
             } else {
                 // Skydive-style hands-free startup: enter continuous Listening immediately.
                 owner.session.listen();
@@ -136,6 +163,12 @@ impl Owner {
                     "mouse_speed": self.session.gesture_config.mouse_speed.as_str(),
                     "park_pointer": self.session.gesture_config.park_pointer,
                     "hotkey": self.session.gesture_config.hotkey,
+                    "wake_word": self.wake_enabled,
+                    "wake_word_supported": AppConfig::wake_word_supported(),
+                    "wake_word_kws_model_ready": AppConfig::wake_word_kws_model_ready(),
+                    "wake_phrase": self.wake_gate.phrase(),
+                    "memory_enabled": self.session.memory_enabled,
+                    "custom_instructions_set": !self.session.custom_instructions.is_empty(),
                     "voice_auth": self.voice.voice_auth_status(
                         VoiceprintStore::load(&voiceprint_store_path())
                             .map(|s| s.len())
@@ -189,6 +222,20 @@ impl Owner {
             IpcMethod::Resume => {
                 self.session.cancel.clear();
                 self.session.resume();
+                if let Some(prompt) = self.session.take_resume_prompt() {
+                    if self.session.state == SessionState::Confirming {
+                        // Resume never approves a pending Confirm card.
+                    } else {
+                        let _ = run_turn(
+                            &self.plan,
+                            &mut self.session,
+                            &mut self.backends,
+                            &prompt,
+                            None,
+                        )
+                        .await;
+                    }
+                }
                 self.session.listen();
                 if !fixture_audio() {
                     let _ = self.backends.audio.start_listen();
@@ -287,6 +334,20 @@ impl Owner {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
+                if matches!(
+                    self.session.state,
+                    SessionState::Thinking | SessionState::Acting | SessionState::Confirming
+                ) {
+                    let accept = self.session.offer_steer(&text, SteerSource::Cli);
+                    return IpcResponse::ok(
+                        req.id,
+                        json!({
+                            "steer": format!("{accept:?}"),
+                            "pending_confirm": self.session.gate.pending_confirm,
+                            "state": self.session.status(),
+                        }),
+                    );
+                }
                 if let Some(mode) = req.params.get("mode").and_then(|v| v.as_str()) {
                     if let Some(parsed) = ExecutionMode::parse(mode) {
                         self.session.mode = parsed;
@@ -616,6 +677,22 @@ impl Owner {
         }
         if self.session.poll_yield_resume(std::time::Instant::now()) && !fixture_audio() {
             let _ = self.backends.audio.start_listen();
+            if self.session.state != SessionState::Confirming {
+                if let Some(prompt) = self.session.take_resume_prompt() {
+                    let _ = run_turn(
+                        &self.plan,
+                        &mut self.session,
+                        &mut self.backends,
+                        &prompt,
+                        None,
+                    )
+                    .await;
+                    self.session.finish_turn();
+                }
+            }
+        }
+        if let Some(text) = saiva_windows::poll_quick_prompt() {
+            self.handle_quick_prompt_text(&text).await;
         }
         if self.backends.hud.poll_stop() {
             self.session.pause();
@@ -631,7 +708,7 @@ impl Owner {
             let _ = self.backends.speech.interrupt();
             self.sync_hud();
         }
-        if self.backends.hud.poll_toggle() || self.backends.hooks.poll_hotkey() {
+        if self.backends.hud.poll_toggle() {
             if matches!(
                 self.session.state,
                 SessionState::Paused | SessionState::Idle | SessionState::Stopped
@@ -647,6 +724,9 @@ impl Owner {
                 let _ = self.backends.audio.interrupt_playback();
             }
             self.sync_hud();
+        }
+        if self.backends.hooks.poll_hotkey() {
+            saiva_windows::request_quick_prompt();
         }
         if self.session.state == SessionState::Confirming {
             if let Some((decision, origin)) = self.backends.hud.poll_confirm() {
@@ -707,6 +787,59 @@ impl Owner {
         self.sync_hud();
     }
 
+    async fn handle_quick_prompt_text(&mut self, text: &str) {
+        let trimmed = text.trim();
+        if trimmed.is_empty() {
+            return;
+        }
+        if trimmed.eq_ignore_ascii_case("resume") {
+            self.session.cancel.clear();
+            self.session.resume();
+            if self.session.state != SessionState::Confirming {
+                if let Some(prompt) = self.session.take_resume_prompt() {
+                    let _ = run_turn(
+                        &self.plan,
+                        &mut self.session,
+                        &mut self.backends,
+                        &prompt,
+                        None,
+                    )
+                    .await;
+                }
+            }
+            self.session.listen();
+            self.sync_hud();
+            return;
+        }
+        if matches!(
+            self.session.state,
+            SessionState::Thinking
+                | SessionState::Acting
+                | SessionState::Paused
+                | SessionState::Confirming
+        ) {
+            let _ = self.session.offer_steer(trimmed, SteerSource::QuickPrompt);
+            let _ = self
+                .backends
+                .hud
+                .show_status("Queued steer. A pending Confirm card stays pending.");
+            return;
+        }
+        if let Err(err) = run_turn(
+            &self.plan,
+            &mut self.session,
+            &mut self.backends,
+            trimmed,
+            None,
+        )
+        .await
+        {
+            self.record_turn_error(trimmed, &err.to_string());
+        }
+        self.session.finish_turn();
+        self.sync_hud();
+    }
+
     /// Feed PCM captured from the live microphone through VoiceGate (VAD) and,
     /// once an utterance completes, through Voice Authorization (when enabled)
     /// before STT.
@@ -716,6 +849,28 @@ impl Owner {
             .voice
             .push_pcm(samples, &mut self.session, &mut self.backends)
         {
+            if let Some(partial) = push.speculative.as_deref() {
+                match self.speculative.note_partial(partial) {
+                    PartialAction::SafeReflex(saiva_core::SessionReflex::Stop) => {
+                        self.session.stop();
+                    }
+                    PartialAction::SafeReflex(saiva_core::SessionReflex::Pause) => {
+                        self.session.pause();
+                    }
+                    PartialAction::SafeCommand(cmd)
+                        if (!self.wake_enabled || !self.session.wake_waiting)
+                            && self.session.state != SessionState::Confirming =>
+                    {
+                        let _ = execute_command(
+                            &mut self.session,
+                            &mut self.backends,
+                            &cmd,
+                            saiva_protocol::Origin::LocalUser,
+                        );
+                    }
+                    _ => {}
+                }
+            }
             if let Some(pcm) = push.utterance {
                 // Live microphone utterances go through the exact same
                 // VoiceAuthMiddleware gate (pre-STT) as the IPC Voice path.
@@ -751,16 +906,47 @@ impl Owner {
                             self.session.complete_onboarding();
                             mark_onboarding_done();
                         }
-                        if let Err(err) = run_turn(
-                            &self.plan,
-                            &mut self.session,
-                            &mut self.backends,
-                            &text,
-                            None,
-                        )
-                        .await
-                        {
-                            self.record_turn_error(&text, &err.to_string());
+                        if self.wake_enabled && self.session.wake_waiting {
+                            match self.wake_gate.consider(&text, std::time::Instant::now()) {
+                                WakeDecision::Wake => {
+                                    self.session.wake_waiting = false;
+                                    let _ = self.backends.hud.show_status("Wake phrase heard.");
+                                }
+                                WakeDecision::Cooldown
+                                | WakeDecision::Ignore
+                                | WakeDecision::Disarmed => {
+                                    self.session.finish_turn();
+                                    self.sync_hud();
+                                    return;
+                                }
+                            }
+                        } else {
+                            let coalesced = self.speculative.finish(&text);
+                            if coalesced.speculative_already_applied {
+                                self.session.finish_turn();
+                                self.sync_hud();
+                                return;
+                            }
+                            if matches!(
+                                self.session.state,
+                                SessionState::Thinking | SessionState::Acting
+                            ) {
+                                let _ = self.session.offer_steer(&text, SteerSource::Voice);
+                            } else if let Err(err) = run_turn(
+                                &self.plan,
+                                &mut self.session,
+                                &mut self.backends,
+                                &coalesced.text,
+                                None,
+                            )
+                            .await
+                            {
+                                self.record_turn_error(&text, &err.to_string());
+                            }
+                            if self.wake_enabled {
+                                self.wake_gate.arm();
+                                self.session.wake_waiting = true;
+                            }
                         }
                         self.discard_audio_captured_during_turn();
                     }

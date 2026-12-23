@@ -1,8 +1,9 @@
 use futures_util::StreamExt;
 use saiva_core::{
-    execute_command, instant_command, is_cloud_provider, session_reflex, AuditEntry,
-    AuditEventType, AuditOutcome, CoreError, DesktopBackends, ExecOutcome, ExecReport,
-    ExecutionMode, PolicyDecisionKind, Session, SessionReflex, SessionState, TurnMemory,
+    execute_command, format_steer_block, format_user_preferences_block, instant_command,
+    is_cloud_provider, rest_keyframe_hint, session_reflex, AuditEntry, AuditEventType,
+    AuditOutcome, CoreError, DesktopBackends, ExecOutcome, ExecReport, ExecutionMode, LiveTarget,
+    PolicyDecisionKind, Session, SessionReflex, SessionState, SteerAccept, SteerSource, TurnMemory,
 };
 use saiva_protocol::{Command, Origin, ParseOutcome, StreamingLineParser};
 
@@ -88,12 +89,33 @@ pub async fn run_turn(
                 return Ok(log);
             }
         }
+        // A steer must not clear, reuse, or approve the pending Confirm card.
+        let _ = session.offer_steer(user_text, SteerSource::Voice);
         log.reports.push(ExecReport {
             outcome: ExecOutcome::WaitingConfirm,
             detail: "waiting for local Confirm".into(),
         });
         return Ok(log);
     }
+    if matches!(
+        session.state,
+        SessionState::Thinking | SessionState::Acting | SessionState::Paused
+    ) && session.task_goal.is_some()
+    {
+        match session.offer_steer(user_text, SteerSource::Cli) {
+            SteerAccept::Queued | SteerAccept::HeldForConfirm => {
+                log.skipped_llm = true;
+                log.reports.push(ExecReport {
+                    outcome: ExecOutcome::Spoken,
+                    detail: "queued mid-task steer".into(),
+                });
+                return Ok(log);
+            }
+            _ => {}
+        }
+    }
+    session.task_goal = Some(user_text.to_string());
+    session.live_screen.resume();
     session.observation = None;
     let (active_app, fg_title) = backends.accessibility.foreground_window();
     let active_window = fg_title.or_else(|| foreground_window_title(backends));
@@ -447,12 +469,29 @@ fn record_turn_memory(
             Some(clip(&parts.join("; "), 240))
         }
     });
-    session.record_turn(TurnMemory {
+    let turn = TurnMemory {
         user_text: clip(user_text.trim(), 200),
         active_window,
         actions,
         note,
-    });
+    };
+    session.record_turn(saiva_core::redact_turn(&turn));
+    persist_turn_if_enabled(session, &turn);
+}
+
+fn persist_turn_if_enabled(session: &Session, turn: &TurnMemory) {
+    if !session.memory_enabled {
+        return;
+    }
+    let runtime = std::env::var("SAIVA_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saiva-memory"));
+    let path = saiva_core::memory_path(&runtime);
+    let mut file = saiva_core::load_memory(&path);
+    saiva_core::push_turn(&mut file, turn.clone(), saiva_core::DEFAULT_MEMORY_TURNS);
+    let _ = saiva_core::save_memory_atomic(&path, &file);
 }
 
 /// Poll local Stop / Escape / hotkey / takeover hooks while an in-flight model
@@ -619,6 +658,19 @@ where
                 )
             };
         session.observation = observation.window.take();
+        let focused = session
+            .focused_id
+            .and_then(|id| backends.accessibility.node(id));
+        session.planned_target = Some(LiveTarget::from_parts(
+            step_app.clone(),
+            step_title.clone(),
+            focused,
+        ));
+        if let Some(jpeg) = observation.jpeg.as_deref() {
+            let _ = session
+                .live_screen
+                .consider(jpeg, 0, 0, std::time::Instant::now());
+        }
         let current_fp =
             observation_fingerprint(&observation, step_app.as_deref(), step_title.as_deref());
         if step > 1 && !last_step_clicks.is_empty() && last_fingerprint == Some(current_fp) {
@@ -635,7 +687,26 @@ where
             step_title.as_deref(),
             step_eval.decision.is_sensitive(),
         );
-        let prompt = step_prompt(user_text, step, &history, memory_context, &fg_hint);
+        if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
+            exit_reason = Some(format!(
+                "loop exited early before step {step}: session {:?}",
+                session.state
+            ));
+            break;
+        }
+        let steer_items = session.steers.peek_all();
+        let prompt = step_prompt(
+            user_text,
+            step,
+            &history,
+            memory_context,
+            &fg_hint,
+            &session.custom_instructions,
+            &steer_items,
+            &rest_keyframe_hint(&session.live_screen),
+        );
+        // Drain steers that were shown to this step so they are not repeated.
+        while session.steers.pop().is_some() {}
         let observe_ms = step_started.elapsed().as_millis();
         let (uia_ms, capture_ms) = (observation.uia_ms, observation.capture_ms);
         let jpeg_kb = observation.jpeg.as_ref().map_or(0, |j| j.len() / 1024);
@@ -750,20 +821,38 @@ pub fn foreground_app_hint(app: Option<&str>, title: Option<&str>, sensitive: bo
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_prompt(
     user_text: &str,
     step: usize,
     history: &[String],
     memory_context: &str,
     foreground_hint: &str,
+    custom_instructions: &str,
+    steers: &[saiva_core::SteerItem],
+    live_hint: &str,
 ) -> String {
     let mut prompt = String::new();
+    let prefs = format_user_preferences_block(custom_instructions);
+    if !prefs.is_empty() {
+        prompt.push_str(&prefs);
+        prompt.push_str("\n\n");
+    }
     if !memory_context.trim().is_empty() {
         prompt.push_str(memory_context.trim());
         prompt.push_str("\n\n");
     }
     if !foreground_hint.trim().is_empty() {
         prompt.push_str(foreground_hint.trim());
+        prompt.push('\n');
+    }
+    if !live_hint.trim().is_empty() {
+        prompt.push_str(live_hint.trim());
+        prompt.push('\n');
+    }
+    let steer_block = format_steer_block(steers);
+    if !steer_block.is_empty() {
+        prompt.push_str(&steer_block);
         prompt.push('\n');
     }
     prompt.push_str("Current user request: ");
@@ -1553,7 +1642,7 @@ mod tests {
         let hint = foreground_app_hint(Some("Grok Bot.exe"), Some("Grok Bot"), false);
         assert!(hint.contains("active_app=\"Grok Bot.exe\""), "{hint}");
         assert!(hint.contains("window_title=\"Grok Bot\""), "{hint}");
-        let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint);
+        let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint, "", &[], "");
         assert!(
             p.starts_with("Foreground app (OS-reported ground truth"),
             "{p}"
@@ -1576,16 +1665,19 @@ mod tests {
             &["Step 1 executed: press #12".into()],
             "",
             "",
+            "",
+            &[],
+            "",
         );
         assert!(p.contains("observation step 2"));
         assert!(p.contains("Step 1 executed: press #12"));
         assert_eq!(
-            step_prompt("hello", 1, &[], "", ""),
+            step_prompt("hello", 1, &[], "", "", "", &[], ""),
             "Current user request: hello"
         );
 
         let memory = "Recent session history (oldest to newest):\n1. User: \"Open Microsoft Edge\" | Actions: planned open \"Microsoft Edge\"";
-        let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "");
+        let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "", "", &[], "");
         assert!(p2.contains("Open Microsoft Edge"), "{p2}");
         assert!(
             p2.contains("Current user request: Open website outlook.com"),

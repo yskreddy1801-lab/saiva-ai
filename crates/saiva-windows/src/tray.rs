@@ -13,7 +13,19 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 
 pub const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
+
+fn submitted_resume() -> &'static std::sync::Mutex<Option<String>> {
+    static SLOT: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
+    &SLOT
+}
+
+/// Tray Resume posts the same text the quick-prompt uses.
+pub fn poll_tray_resume() -> Option<String> {
+    submitted_resume().lock().ok().and_then(|mut g| g.take())
+}
 const ID_CONFIGURE_LLM: usize = 1001;
+const ID_QUICK_PROMPT: usize = 1002;
+const ID_RESUME: usize = 1003;
 
 pub struct WindowsTray {
     hwnd: HWND,
@@ -40,6 +52,18 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = AppendMenuW(
             menu,
             MF_STRING,
+            ID_QUICK_PROMPT,
+            windows::core::w!("Quick prompt…"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_RESUME,
+            windows::core::w!("Resume paused task"),
+        );
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
             ID_CONFIGURE_LLM,
             windows::core::w!("Configure LLM Provider…"),
         );
@@ -59,6 +83,12 @@ unsafe fn show_tray_menu(hwnd: HWND) {
         let _ = DestroyMenu(menu);
         if cmd.0 as usize == ID_CONFIGURE_LLM {
             let _ = crate::setup_dialog::show_setup_dialog();
+        } else if cmd.0 as usize == ID_QUICK_PROMPT {
+            crate::quick_prompt::request_quick_prompt();
+        } else if cmd.0 as usize == ID_RESUME {
+            if let Ok(mut slot) = submitted_resume().lock() {
+                *slot = Some("resume".into());
+            }
         }
     }
 }

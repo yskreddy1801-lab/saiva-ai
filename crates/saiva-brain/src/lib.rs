@@ -41,6 +41,7 @@ pub use ort_runtime::{find_ort_dylib, route_engine};
 pub use provider::{build_openai_chat_body, planner_system_prompt, stream_brain};
 pub use roles::{Role, RoleBinding};
 pub use router::{local_decide_addressed, local_motor_center, local_verify_changed, RoutePlan};
+pub use saiva_core::MemoryConfig;
 pub use setup::{
     any_saved_provider_credential, apply_llm_setup_to_config, brain_missing_usable_key,
     chat_completions_url, credential_name_for, default_base_url, default_key_env,
