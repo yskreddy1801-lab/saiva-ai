@@ -105,7 +105,7 @@ Gemini notes:
 - Screenshot payloads use `image_url` data URIs. SaiVa omits OpenAI’s `detail` field for Gemini models.
 - Choosing a cloud planner does not turn off `voice.local_only`. Cloud STT stays opt-in. Default STT stays `parakeet:v3`.
 - Custom providers use `CUSTOM_API_KEY` or `saiva/custom`. They never inherit `OPENAI_API_KEY`.
-- `voice.wake_word` is stored, but SaiVa does not ship a keyword-spotting model. Enabling it keeps local-only STT and does not start a wake-word listener. Use `saiva listen` or the tray toggle.
+- `voice.wake_word` is off by default. Enabling it starts local VAD+STT wake-phrase listening (`voice.wake_phrase`, default `hey saiva`). This uses more idle CPU than a dedicated keyword-spotting model. No KWS ONNX weights are bundled.
 
 Secrets are stored as Windows Credential Manager generic credentials named `saiva/<provider>`. They are never written to `config.toml`. The setup dialog does not modify Windows User environment variables.
 
@@ -190,7 +190,7 @@ Spoken session reflexes that skip the LLM: `stop`, `pause`, `resume`, `confirm`,
 
 Risky actions raise a local Confirm card on the HUD. Only a physical click on the Confirm button (`Origin::LocalPhysical`) can approve it. MCP, ACP, and synthetic clicks cannot.
 
-Confirm is required when the resolved target label contains a destructive word such as `delete`, `remove`, `send`, `submit`, `purchase`, `buy`, `pay`, or `checkout`, and for risky key chords (`Delete`, `Alt+F4`, `Ctrl+W`, `Ctrl+Q`, `Ctrl+Enter`, `Alt+Enter`).
+Confirm is required when the resolved target label contains a destructive word such as `delete`, `remove`, `send`, `submit`, `purchase`, `buy`, `pay`, or `checkout`, including Telugu script (`తొలగించు`, `పంపు`, `చెల్లించు`) and common transliterations (`delete cheyyi`, `pay cheyyi`). Risky key chords (`Delete`, `Alt+F4`, `Ctrl+W`, `Ctrl+Q`, `Ctrl+Enter`, `Alt+Enter`) also Confirm. Immediately before each action, SaiVa re-reads the live foreground window, focused control, and payload; a shift onto a password box, terminal, UAC prompt, or checkout page escalates to Confirm.
 
 `#N` actions (`click #N`, `press #N`, `type #N`) resolve the numbered accessibility node before the safety check. If that node’s name or role changes before you approve, execution is dropped.
 
@@ -208,7 +208,9 @@ Spoken `confirm` is a session reflex, but it cannot approve the HUD card. Click 
 
 The floating pill and Guide overlay set `WDA_EXCLUDEFROMCAPTURE`, so they are excluded from screen capture used by the planner. Click the pill body to toggle pause / listen. When `SAIVA_VISUAL_CONTROLS=1`, a Stop chip on the pill hard-stops the session.
 
-Physical keyboard or mouse input pauses Drive. Press Esc twice within 1 second to hard-stop and release held keys.
+Physical keyboard or mouse input pauses Drive and snapshots the paused task (goal, last command, steer queue). Resume from the tray, quick-prompt (`resume`), hotkey path, or spoken `resume` re-captures the screen and continues. Resume never approves a pending Confirm card. Press Esc twice within 1 second to hard-stop and release held keys.
+
+REST vision planners receive a bounded adaptive keyframe stream (diff-gated, FPS-capped, paused on Stop/takeover). That is not continuous WebRTC/WebSocket live video.
 
 ## Voice authentication
 
@@ -237,7 +239,7 @@ A score at or above the threshold is accepted. Enrollment skips clips with less 
 
 ## Tray, HUD, hotkeys, and gestures
 
-The daemon adds a tray icon titled `SaiVa AI`. Right-click or double-click opens **Configure LLM Provider…**.
+The daemon adds a tray icon titled `SaiVa AI`. Right-click or double-click opens **Quick prompt…**, **Resume paused task**, and **Configure LLM Provider…**. The quick-prompt popup is a native Win32 window (skipped on headless/CI), capture-excluded, and can submit a new request or a mid-task steer. A pending Confirm card stays pending.
 
 HUD pill labels: `Idle`, `Listening`, `Thinking`, `Acting`, `Confirm`, `Paused`.
 
@@ -246,10 +248,10 @@ Optional controls (all default OFF except SoM overlay):
 | Variable | Default | Meaning |
 | --- | --- | --- |
 | `SAIVA_VISUAL_CONTROLS` | off | HUD action effects and Stop chip |
-| `SAIVA_GESTURES` | off | smooth pointer glides; enables the global hotkey |
+| `SAIVA_GESTURES` | **on** | smooth eased pointer motion; set `0` / `off` for instant moves |
 | `SAIVA_MOUSE_SPEED` | `normal` | `slow` / `normal` / `fast` |
 | `SAIVA_PARK_POINTER` | off | park the pointer after gestures |
-| `SAIVA_HOTKEY` | `ctrl+alt+space` when gestures are on | toggle pause / listen; `off` or `none` disables |
+| `SAIVA_HOTKEY` | `ctrl+alt+space` | opens the quick-prompt popup; `off` or `none` disables. If another app owns the combo, SaiVa logs a warning and continues |
 | `SAIVA_SOM_OVERLAY` | on | numbered Set-of-Mark boxes; set `0` to disable |
 
 Hotkey specs need at least one modifier (`ctrl`, `alt`, `shift`, `win`) plus a key such as `space`, `enter`, `tab`, `esc`, `f1`–`f12`, or a single letter/digit. Example: `ctrl+shift+s`.
@@ -284,7 +286,15 @@ saiva policy check --app notepad.exe --title Untitled
 saiva policy set "notepad" allow --match app
 saiva policy remove "notepad"
 saiva audit tail --limit 20
+saiva config show
+saiva config set-instructions "Prefer short spoken answers."
+saiva memory show
+saiva memory clear
 ```
+
+Custom instructions are stored in `config.toml`, bounded, and injected into planner prompts inside a user-preferences block that cannot override Confirm, password exclusion, or privacy rules.
+
+Persistent memory lives under the runtime dir (`%LOCALAPPDATA%\SaiVa\memory.json`, or `SAIVA_DATA_DIR`). Typed text and secrets are redacted before write. Set `memory.enabled = false` for ephemeral mode.
 
 App policy is off unless `SAIVA_APP_POLICY=1`. Audit logging is off unless `SAIVA_AUDIT_LOG=1`.
 
