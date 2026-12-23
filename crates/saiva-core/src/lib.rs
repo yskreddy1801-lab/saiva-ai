@@ -2,6 +2,7 @@
 
 mod audio;
 mod audit;
+mod cancel;
 mod capture_util;
 mod claim;
 mod cursor;
@@ -32,7 +33,8 @@ pub use audio::{
     MAX_PTT_SAMPLES,
 };
 pub use capture_util::{
-    composite_private, scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,
+    composite_private, jpeg_dimensions, map_image_coord_to_desktop, map_image_point_to_desktop,
+    scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,
 };
 pub use gesture::{
     ease_out_cubic, interpolate_path, parse_hotkey_spec, smooth_scroll_steps, GestureConfig,
@@ -48,6 +50,7 @@ pub use audit::{
     AuditEntry, AuditEventType, AuditLogger, AuditOutcome, AuditStatusSummary, ENV_AUDIT_LOG,
     ENV_AUDIT_LOG_PATH,
 };
+pub use cancel::WorkCancel;
 pub use claim::DesktopClaim;
 pub use cursor::{clip_tile, copy_bgra_block};
 pub use deadline::{uia_deadline_error, DeadlineError, DeadlineWorker};
@@ -70,7 +73,7 @@ pub use preflight::{
     evaluate_preflight, is_global_hotkey, PreflightTarget, WindowObservation, WindowProbe,
     BOUNDS_TOLERANCE_PX,
 };
-pub use safety::{is_risky, SafetyDecision, SafetyGate, CALM_GUARD_MS};
+pub use safety::{is_risky, remote_launch_target, SafetyDecision, SafetyGate, CALM_GUARD_MS};
 pub use session::{
     Session, SessionState, SessionStatus, TurnMemory, MAX_SESSION_MEMORY_TURNS, ONBOARDING_PROMPT,
 };

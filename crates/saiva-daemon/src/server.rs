@@ -18,20 +18,26 @@ fn local_poll_interval() -> tokio::time::Interval {
 }
 
 pub async fn run_daemon(mode: ExecutionMode) -> Result<(), DaemonError> {
-    let owner = std::sync::Arc::new(Mutex::new(Owner::start(mode)?));
+    saiva_windows::maybe_prompt_llm_setup_on_startup();
+    let started = Owner::start(mode)?;
+    let cancel = started.session.cancel.clone();
+    let owner = std::sync::Arc::new(Mutex::new(started));
     info!("SaiVa daemon listening on {}", endpoint());
     #[cfg(unix)]
     {
-        serve_unix(owner).await
+        serve_unix(owner, cancel).await
     }
     #[cfg(windows)]
     {
-        serve_pipe(owner).await
+        serve_pipe(owner, cancel).await
     }
 }
 
 #[cfg(unix)]
-async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonError> {
+async fn serve_unix(
+    owner: std::sync::Arc<Mutex<Owner>>,
+    cancel: saiva_core::WorkCancel,
+) -> Result<(), DaemonError> {
     use std::os::unix::fs::PermissionsExt;
     let dir = crate::paths::runtime_dir();
     std::fs::create_dir_all(&dir)?;
@@ -45,8 +51,9 @@ async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
             accepted = listener.accept() => {
                 let (stream, _) = accepted?;
                 let client = owner.clone();
+                let cancel = cancel.clone();
                 tokio::spawn(async move {
-                    let _ = handle_stream(stream, client).await;
+                    let _ = handle_stream(stream, client, cancel).await;
                 });
             }
             _ = tick.tick() => {
@@ -57,7 +64,10 @@ async fn serve_unix(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
 }
 
 #[cfg(windows)]
-async fn serve_pipe(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonError> {
+async fn serve_pipe(
+    owner: std::sync::Arc<Mutex<Owner>>,
+    cancel: saiva_core::WorkCancel,
+) -> Result<(), DaemonError> {
     let mut listener = crate::pipe::PipeListener::bind(&endpoint())?;
     let mut tick = local_poll_interval();
     loop {
@@ -65,8 +75,9 @@ async fn serve_pipe(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
             accepted = listener.accept() => {
                 let stream = accepted?;
                 let client = owner.clone();
+                let cancel = cancel.clone();
                 tokio::spawn(async move {
-                    let _ = handle_stream(stream, client).await;
+                    let _ = handle_stream(stream, client, cancel).await;
                 });
             }
             _ = tick.tick() => {
@@ -79,6 +90,7 @@ async fn serve_pipe(owner: std::sync::Arc<Mutex<Owner>>) -> Result<(), DaemonErr
 async fn handle_stream<S>(
     mut stream: S,
     owner: std::sync::Arc<Mutex<Owner>>,
+    cancel: saiva_core::WorkCancel,
 ) -> Result<(), DaemonError>
 where
     S: AsyncRead + AsyncWrite + Unpin,
@@ -89,6 +101,12 @@ where
             Err(_) => break,
         };
         let shutdown = req.method == IpcMethod::Shutdown;
+        if matches!(
+            req.method,
+            IpcMethod::Stop | IpcMethod::Pause | IpcMethod::Shutdown
+        ) {
+            cancel.request();
+        }
         let resp = owner.lock().await.handle(req).await;
         write_response(&mut stream, &resp).await?;
         if shutdown {

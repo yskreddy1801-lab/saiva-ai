@@ -7,6 +7,11 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub jpeg: Vec<u8>,
+    /// Pixel size of `jpeg` after any downscale. Zero means "same as width/height".
+    #[serde(default)]
+    pub jpeg_width: u32,
+    #[serde(default)]
+    pub jpeg_height: u32,
     pub private_mode: bool,
     /// Foreground window state at capture time, used by action preflight.
     #[serde(default)]
@@ -90,6 +95,12 @@ pub trait InputDriver: Send {
     fn drag(&mut self, x1: i32, y1: i32, x2: i32, y2: i32) -> Result<(), CoreError>;
     fn scroll(&mut self, x: i32, y: i32, dx: i32, dy: i32) -> Result<(), CoreError>;
     fn type_text(&mut self, text: &str) -> Result<(), CoreError>;
+    fn set_work_cancel(&mut self, cancel: crate::WorkCancel) {
+        let _ = cancel;
+    }
+    fn work_cancelled(&self) -> bool {
+        false
+    }
     fn press_keys(&mut self, keys: &[String]) -> Result<(), CoreError>;
     fn hold_key(&mut self, key: &str) -> Result<(), CoreError>;
     fn release_key(&mut self, key: &str) -> Result<(), CoreError>;
@@ -154,6 +165,9 @@ pub trait OverlayHud: Send {
     /// Returns `true` once when the user physically clicks the pill's Stop chip.
     fn poll_stop(&mut self) -> bool {
         false
+    }
+    fn set_work_cancel(&mut self, cancel: crate::WorkCancel) {
+        let _ = cancel;
     }
     fn draw_guide(&mut self, shape: &saiva_protocol::GuideShape) -> Result<(), CoreError>;
     fn clear_guide(&mut self) -> Result<(), CoreError>;

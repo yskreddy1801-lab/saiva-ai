@@ -9,6 +9,7 @@ repository.workspace = true
 authors.workspace = true
 
 [dependencies]
+saiva-brain = { workspace = true }
 saiva-core = { workspace = true }
 saiva-protocol = { workspace = true }
 thiserror = { workspace = true }

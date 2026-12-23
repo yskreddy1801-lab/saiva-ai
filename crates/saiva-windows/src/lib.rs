@@ -31,6 +31,8 @@ mod observe;
 #[cfg(windows)]
 mod private;
 #[cfg(windows)]
+mod setup_dialog;
+#[cfg(windows)]
 mod tray;
 #[cfg(windows)]
 mod tts;
@@ -70,4 +72,38 @@ fn native_backends() -> DesktopBackends {
 }
 
 #[cfg(windows)]
+pub use setup_dialog::{show_setup_dialog, SetupDialogResult};
+#[cfg(windows)]
 pub use tray::WindowsTray;
+
+/// Open the native LLM setup dialog. Non-Windows builds return a clear error.
+pub fn open_llm_setup_dialog() -> Result<bool, String> {
+    #[cfg(windows)]
+    {
+        match show_setup_dialog()? {
+            SetupDialogResult::Saved => Ok(true),
+            SetupDialogResult::Cancelled => Ok(false),
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Err("The LLM setup dialog is only available on Windows. Set the provider API key in the environment, or run SaiVa on Windows and use `saiva setup`.".into())
+    }
+}
+
+/// Prompt for LLM credentials on interactive daemon startup when needed.
+pub fn maybe_prompt_llm_setup_on_startup() {
+    #[cfg(windows)]
+    {
+        let interactive = saiva_brain::interactive_desktop_available();
+        let ctx = saiva_brain::live_setup_prompt_context(interactive);
+        if saiva_brain::should_prompt_llm_setup(&ctx) {
+            let _ = show_setup_dialog();
+        }
+    }
+}
+
+/// Consume the "setup saved" flag so a running daemon can reload routing.
+pub fn take_llm_setup_reload() -> bool {
+    saiva_brain::take_llm_setup_saved()
+}

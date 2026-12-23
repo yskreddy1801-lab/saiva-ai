@@ -61,6 +61,62 @@ pub fn composite_private(
     }
 }
 
+/// Read JPEG SOF0/SOF2 dimensions. Returns None when the buffer is not a JPEG.
+pub fn jpeg_dimensions(jpeg: &[u8]) -> Option<(u32, u32)> {
+    if jpeg.len() < 4 || jpeg[0] != 0xFF || jpeg[1] != 0xD8 {
+        return None;
+    }
+    let mut i = 2usize;
+    while i + 9 < jpeg.len() {
+        if jpeg[i] != 0xFF {
+            i += 1;
+            continue;
+        }
+        let marker = jpeg[i + 1];
+        if marker == 0xD8 || marker == 0xD9 || (0xD0..=0xD7).contains(&marker) {
+            i += 2;
+            continue;
+        }
+        if i + 3 >= jpeg.len() {
+            break;
+        }
+        let len = u16::from_be_bytes([jpeg[i + 2], jpeg[i + 3]]) as usize;
+        if matches!(marker, 0xC0..=0xC2) && i + 8 < jpeg.len() {
+            let height = u16::from_be_bytes([jpeg[i + 5], jpeg[i + 6]]) as u32;
+            let width = u16::from_be_bytes([jpeg[i + 7], jpeg[i + 8]]) as u32;
+            return Some((width, height));
+        }
+        if len < 2 {
+            break;
+        }
+        i += 2 + len;
+    }
+    None
+}
+
+/// Map a coordinate from a (possibly downscaled) screenshot back to physical
+/// desktop pixels. Identity when the image was not scaled.
+pub fn map_image_coord_to_desktop(value: i32, image_extent: u32, desktop_extent: u32) -> i32 {
+    if image_extent == 0 || desktop_extent == 0 || image_extent == desktop_extent {
+        return value;
+    }
+    ((value as i64 * desktop_extent as i64) / image_extent as i64) as i32
+}
+
+pub fn map_image_point_to_desktop(
+    x: i32,
+    y: i32,
+    image_w: u32,
+    image_h: u32,
+    desktop_w: u32,
+    desktop_h: u32,
+) -> (i32, i32) {
+    (
+        map_image_coord_to_desktop(x, image_w, desktop_w),
+        map_image_coord_to_desktop(y, image_h, desktop_h),
+    )
+}
+
 /// Aspect-preserving bilinear scale so the long edge is at most `max_edge`.
 /// Keeps small UI text readable instead of dropping rows/columns like
 /// nearest-neighbor sampling.
@@ -143,6 +199,24 @@ mod tests {
         assert_eq!(&pixels[0..3], &[0, 0, 0]);
         let inside = (5 * 4) as usize;
         assert_eq!(&pixels[inside..inside + 3], &[255, 255, 255]);
+    }
+
+    #[test]
+    fn cua_image_coords_map_back_to_physical_desktop() {
+        for (dw, dh) in [(1920, 1080), (2560, 1440), (3440, 1440), (3840, 2160)] {
+            let (iw, ih, _) = scale_to_max_edge(&vec![0u8; (dw * dh * 4) as usize], dw, dh, 1920);
+            let (x, y) =
+                map_image_point_to_desktop((iw as i32) - 1, (ih as i32) - 1, iw, ih, dw, dh);
+            assert!(x > 0 && y > 0, "{dw}x{dh} -> {iw}x{ih} mapped {x},{y}");
+            if dw <= 1920 && dh <= 1920 {
+                assert_eq!((iw, ih), (dw, dh));
+                assert_eq!((x, y), ((iw as i32) - 1, (ih as i32) - 1));
+            } else {
+                assert!(iw <= 1920 && ih <= 1920);
+                assert!(x >= dw as i32 - 8, "{dw} mapped x={x}");
+            }
+        }
+        assert_eq!(map_image_coord_to_desktop(960, 1920, 3840), 1920);
     }
 
     #[test]

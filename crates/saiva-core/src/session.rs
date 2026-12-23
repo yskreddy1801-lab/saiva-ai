@@ -98,6 +98,8 @@ pub struct Session {
     pub policy: AppPolicyEngine,
     /// Opt-in local structured JSONL audit log (default OFF).
     pub audit: AuditLogger,
+    /// Shared with input / STT / HUD so Stop can interrupt in-flight work.
+    pub cancel: crate::WorkCancel,
 }
 
 impl Session {
@@ -123,6 +125,7 @@ impl Session {
             active_speaker: None,
             policy: AppPolicyEngine::disabled(),
             audit: AuditLogger::disabled(),
+            cancel: crate::WorkCancel::new(),
         }
     }
 
@@ -231,16 +234,19 @@ impl Session {
     }
 
     pub fn listen(&mut self) {
-        if self.state != SessionState::Stopped {
-            self.takeover.resume();
-            self.voice_active = true;
-            self.yield_resume_at = None;
-            self.state = SessionState::Listening;
-        }
+        // Listen is an explicit user action and may recover from Stopped.
+        self.cancel.clear();
+        self.takeover.resume();
+        self.voice_active = true;
+        self.yield_resume_at = None;
+        self.state = SessionState::Listening;
     }
 
     pub fn think(&mut self) {
-        if self.state != SessionState::Stopped && self.state != SessionState::Paused {
+        if !matches!(
+            self.state,
+            SessionState::Stopped | SessionState::Paused | SessionState::Confirming
+        ) {
             self.state = SessionState::Thinking;
         }
     }
@@ -265,6 +271,7 @@ impl Session {
     /// Disables hands-free auto-resume until the user explicitly resumes.
     pub fn pause(&mut self) {
         if self.state != SessionState::Stopped {
+            self.cancel.request();
             self.state = SessionState::Paused;
             self.voice_active = false;
             self.yield_resume_at = None;
@@ -275,7 +282,8 @@ impl Session {
     }
 
     pub fn resume(&mut self) {
-        if self.state == SessionState::Paused {
+        if matches!(self.state, SessionState::Paused | SessionState::Stopped) {
+            self.cancel.clear();
             self.takeover.resume();
             self.voice_active = true;
             self.yield_resume_at = None;
@@ -401,11 +409,13 @@ impl Session {
     }
 
     pub fn stop(&mut self) {
+        self.cancel.request();
         self.state = SessionState::Stopped;
         self.voice_active = false;
         self.yield_resume_at = None;
         self.gate.pending_confirm = None;
         self.pending_command = None;
+        self.pending_target = None;
     }
 }
 
@@ -522,6 +532,27 @@ mod tests {
         s2.state = SessionState::Confirming;
         s2.cancel_confirm();
         assert_eq!(s2.state, SessionState::Idle);
+    }
+
+    #[test]
+    fn resume_restores_listening_after_stop() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.listen();
+        s.stop();
+        assert_eq!(s.state, SessionState::Stopped);
+        assert!(s.cancel.is_requested());
+        s.resume();
+        assert_eq!(s.state, SessionState::Listening);
+        assert!(s.voice_active);
+        assert!(!s.cancel.is_requested());
+    }
+
+    #[test]
+    fn think_does_not_leave_confirming() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.state = SessionState::Confirming;
+        s.think();
+        assert_eq!(s.state, SessionState::Confirming);
     }
 
     #[test]

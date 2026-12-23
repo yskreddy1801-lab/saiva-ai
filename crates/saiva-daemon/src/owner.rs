@@ -45,14 +45,21 @@ impl Owner {
         let mut voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
             VoicePipeline::free_default()
         } else {
-            VoicePipeline::from_config(&cfg.voice, &default_model_dir())
-                .unwrap_or_else(|_| VoicePipeline::free_default())
+            VoicePipeline::from_config(&cfg.voice, &default_model_dir()).map_err(|err| {
+                DaemonError::Config(format!(
+                    "speech setup failed: {err}. Download the local model with `saiva models download parakeet:v3`, or set SAIVA_STT=fixture only for tests."
+                ))
+            })?
         };
         let rt_dir = runtime_dir();
         let policy = AppPolicyEngine::from_env(&rt_dir);
         let audit = AuditLogger::from_env(&rt_dir);
         let mut session = Session::with_runtime_controls(mode, policy, audit);
         session.gesture_config = GestureConfig::from_env();
+        let mut backends = backends;
+        backends.input.set_work_cancel(session.cancel.clone());
+        backends.hud.set_work_cancel(session.cancel.clone());
+        voice.cancel = session.cancel.clone();
         let store_path = voiceprint_store_path();
         if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &default_model_dir()) {
             voice.set_voice_auth(Some(auth));
@@ -70,8 +77,15 @@ impl Owner {
         if !onboarding_done() {
             owner.begin_voice_onboarding();
         } else if !fixture_audio() && mode != ExecutionMode::DryRun {
-            // Skydive-style hands-free startup: enter continuous Listening immediately.
-            owner.session.listen();
+            let cfg = AppConfig::load_effective();
+            if cfg.voice.wake_word && !AppConfig::wake_word_supported() {
+                tracing::warn!(
+                    "voice.wake_word is set, but SaiVa does not ship a keyword-spotting model; hands-free wake listening is unsupported. Use saiva listen or the tray toggle."
+                );
+            } else {
+                // Skydive-style hands-free startup: enter continuous Listening immediately.
+                owner.session.listen();
+            }
             owner.sync_hud();
         }
         // Fixture STT is the deterministic test/demo path: injected IPC voice PCM
@@ -132,6 +146,7 @@ impl Owner {
                 }),
             ),
             IpcMethod::Listen => {
+                self.session.cancel.clear();
                 self.session.listen();
                 let _ = self.backends.audio.start_listen();
                 self.sync_hud();
@@ -172,6 +187,7 @@ impl Owner {
                 )
             }
             IpcMethod::Resume => {
+                self.session.cancel.clear();
                 self.session.resume();
                 self.session.listen();
                 if !fixture_audio() {
@@ -567,7 +583,19 @@ impl Owner {
         }
     }
 
+    fn reload_plan_if_setup_saved(&mut self) {
+        if !saiva_windows::take_llm_setup_reload() {
+            return;
+        }
+        let cfg = AppConfig::load_effective();
+        self.stt_language = cfg.voice.stt_language.clone();
+        if let Ok(plan) = RoutePlan::from_config(&cfg) {
+            self.plan = plan;
+        }
+    }
+
     pub async fn poll_local(&mut self) {
+        self.reload_plan_if_setup_saved();
         for event in self.backends.hooks.poll() {
             match self.session.handle_hook_event(&event) {
                 TakeoverAction::Pause => {

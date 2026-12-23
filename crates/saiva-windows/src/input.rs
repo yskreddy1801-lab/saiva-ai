@@ -21,6 +21,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 pub struct WindowsInput {
     held: Vec<String>,
     pointer: (i32, i32),
+    cancel: saiva_core::WorkCancel,
 }
 
 impl WindowsInput {
@@ -28,6 +29,7 @@ impl WindowsInput {
         Self {
             held: Vec::new(),
             pointer: (0, 0),
+            cancel: saiva_core::WorkCancel::new(),
         }
     }
 }
@@ -77,8 +79,19 @@ impl InputDriver for WindowsInput {
         Ok(())
     }
 
+    fn set_work_cancel(&mut self, cancel: saiva_core::WorkCancel) {
+        self.cancel = cancel;
+    }
+
+    fn work_cancelled(&self) -> bool {
+        self.cancel.is_requested()
+    }
+
     fn type_text(&mut self, text: &str) -> Result<(), CoreError> {
         for ch in text.encode_utf16() {
+            if self.cancel.is_requested() {
+                return Err(CoreError::Stopped);
+            }
             send_unicode(ch, false)?;
             send_unicode(ch, true)?;
             // Win11 Notepad drops characters without pacing.

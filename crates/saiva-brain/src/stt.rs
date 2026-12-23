@@ -27,7 +27,9 @@ impl LocalAsr for FixtureAsr {
         if pcm16_16khz.is_empty() {
             return Ok(String::new());
         }
-        Ok("scroll down".into())
+        Err(BrainError::Provider(
+            "speech recognition is not configured; refusing to invent a command".into(),
+        ))
     }
 
     fn engine_id(&self) -> &str {
@@ -814,16 +816,37 @@ impl SttBackend {
         &mut self,
         pcm16_16khz: &[i16],
         policy: VoicePolicy,
+        cancel: &saiva_core::WorkCancel,
     ) -> Result<String, BrainError> {
         self.ensure_allowed(policy)?;
+        if cancel.is_requested() {
+            return Err(BrainError::Provider("transcription cancelled".into()));
+        }
+        let result = self.transcribe_pcm_inner(pcm16_16khz, policy, cancel).await;
+        if cancel.is_requested() {
+            return Err(BrainError::Provider("transcription cancelled".into()));
+        }
+        result
+    }
+
+    async fn transcribe_pcm_inner(
+        &mut self,
+        pcm16_16khz: &[i16],
+        _policy: VoicePolicy,
+        cancel: &saiva_core::WorkCancel,
+    ) -> Result<String, BrainError> {
         match self {
-            SttBackend::Local(asr) => asr.transcribe(pcm16_16khz),
+            SttBackend::Local(asr) => {
+                transcribe_local_cancellable(asr.as_mut(), pcm16_16khz, cancel).await
+            }
             SttBackend::LocalThenLoopback { local, loopback } => {
-                match local.transcribe(pcm16_16khz) {
+                match transcribe_local_cancellable(local.as_mut(), pcm16_16khz, cancel).await {
                     Ok(text) => Ok(text),
-                    Err(local_err) => match loopback
-                        .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
-                        .await
+                    Err(local_err) => match cancellable_http(
+                        loopback.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                        cancel,
+                    )
+                    .await
                     {
                         Ok(text) => Ok(text),
                         Err(loop_err) => Err(BrainError::Provider(format!(
@@ -833,14 +856,18 @@ impl SttBackend {
                 }
             }
             SttBackend::Loopback(client) => {
-                client
-                    .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
-                    .await
+                cancellable_http(
+                    client.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                    cancel,
+                )
+                .await
             }
             SttBackend::Groq(client) => {
-                client
-                    .transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000))
-                    .await
+                cancellable_http(
+                    client.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                    cancel,
+                )
+                .await
             }
             SttBackend::OpenAi(client) => {
                 if pcm16_16khz.len() < MIN_OPENAI_STT_SAMPLES || !heard_speech(pcm16_16khz) {
@@ -849,7 +876,7 @@ impl SttBackend {
                 let normalized = normalize_pcm_for_stt(pcm16_16khz);
                 let wav = pcm16_to_wav(&normalized, 16_000);
                 maybe_dump_debug_audio(&normalized, &wav);
-                client.transcribe_wav(&wav).await
+                cancellable_http(client.transcribe_wav(&wav), cancel).await
             }
             SttBackend::GeminiLive => Err(BrainError::Provider(
                 "Gemini Live is a duplex passthrough; use the Live session, not file STT".into(),
@@ -859,6 +886,37 @@ impl SttBackend {
             ))),
         }
     }
+}
+
+async fn wait_until_cancelled(cancel: saiva_core::WorkCancel) {
+    while !cancel.is_requested() {
+        tokio::time::sleep(std::time::Duration::from_millis(15)).await;
+    }
+}
+
+async fn cancellable_http<F>(fut: F, cancel: &saiva_core::WorkCancel) -> Result<String, BrainError>
+where
+    F: std::future::Future<Output = Result<String, BrainError>>,
+{
+    tokio::select! {
+        biased;
+        _ = wait_until_cancelled(cancel.clone()) => {
+            Err(BrainError::Provider("transcription cancelled".into()))
+        }
+        res = fut => res,
+    }
+}
+
+async fn transcribe_local_cancellable(
+    asr: &mut dyn LocalAsr,
+    pcm16_16khz: &[i16],
+    cancel: &saiva_core::WorkCancel,
+) -> Result<String, BrainError> {
+    tokio::task::yield_now().await;
+    if cancel.is_requested() {
+        return Err(BrainError::Provider("transcription cancelled".into()));
+    }
+    asr.transcribe(pcm16_16khz)
 }
 
 /// Choose the free-first STT path from config. Cloud adapters are optional.
@@ -1068,7 +1126,11 @@ mod tests {
     async fn short_utterances_skip_openai_stt() {
         let mut backend = SttBackend::OpenAi(OpenAiStt::new("sk-test", "whisper-1").unwrap());
         let text = backend
-            .transcribe_pcm(&[0; 1000], VoicePolicy::new(false, false))
+            .transcribe_pcm(
+                &[0; 1000],
+                VoicePolicy::new(false, false),
+                &saiva_core::WorkCancel::new(),
+            )
             .await
             .unwrap();
         assert_eq!(text, "");
@@ -1313,6 +1375,30 @@ mod tests {
                 "bilingual STT prompt must not contain command word: {term}"
             );
         }
+    }
+
+    #[test]
+    fn fixture_asr_does_not_invent_scroll_down_without_a_transcript() {
+        let mut asr = FixtureAsr::default();
+        let err = asr.transcribe(&[1, 2, 3, 4]).unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+        assert!(!err.to_string().contains("scroll down"));
+    }
+
+    #[test]
+    fn transcription_cancels_when_stop_is_requested() {
+        let cancel = saiva_core::WorkCancel::new();
+        cancel.request();
+        let mut stt = SttBackend::Local(Box::new(FixtureAsr {
+            transcript: "scroll down".into(),
+        }));
+        let err = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stt.transcribe_pcm(&[1, 2, 3, 4], VoicePolicy::new(false, true), &cancel))
+            .unwrap_err();
+        assert!(err.to_string().contains("cancelled"), "{err}");
     }
 
     #[test]

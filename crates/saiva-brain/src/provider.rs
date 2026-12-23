@@ -87,10 +87,21 @@ pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
 
 /// Build the user message content: plain text when there is no screenshot,
 /// or a multimodal array with the text plus a base64 JPEG image_url.
+/// Gemini's OpenAI-compat image example uses `image_url.url` data URIs and does
+/// not document OpenAI's `detail` field. Omit `detail` for Gemini models.
 pub fn user_message_content(
     prompt: &str,
     screenshot_hint: &str,
     jpeg: Option<&[u8]>,
+) -> serde_json::Value {
+    user_message_content_for_model(prompt, screenshot_hint, jpeg, None)
+}
+
+pub fn user_message_content_for_model(
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+    model: Option<&str>,
 ) -> serde_json::Value {
     let text = if screenshot_hint.trim().is_empty() {
         prompt.to_string()
@@ -101,13 +112,22 @@ pub fn user_message_content(
         Some(bytes) if !bytes.is_empty() => {
             use base64::Engine as _;
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let mut image_url = json!({"url": format!("data:image/jpeg;base64,{b64}")});
+            if !model.is_some_and(is_gemini_model) {
+                image_url["detail"] = json!(vision_detail_for_request(prompt));
+            }
             json!([
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": vision_detail_for_request(prompt)}}
+                {"type": "image_url", "image_url": image_url}
             ])
         }
         _ => json!(text),
     }
+}
+
+pub fn is_gemini_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gemini-") || m.starts_with("models/gemini-")
 }
 
 /// Build the OpenAI-compatible `/chat/completions` request payload.
@@ -147,7 +167,11 @@ pub fn build_openai_chat_body(
     screenshot_hint: &str,
     jpeg: Option<&[u8]>,
 ) -> serde_json::Value {
-    let user_content = user_message_content(prompt, screenshot_hint, jpeg);
+    let user_content = if is_gemini_model(model) {
+        user_message_content_for_model(prompt, screenshot_hint, jpeg, Some(model))
+    } else {
+        user_message_content(prompt, screenshot_hint, jpeg)
+    };
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -173,51 +197,51 @@ async fn openai_compat_stream(
     screenshot_hint: &str,
     jpeg: Option<Vec<u8>>,
 ) -> Result<BrainStream, BrainError> {
-    let key_env = match binding.provider() {
-        "openrouter" => "OPENROUTER_API_KEY",
-        "groq" => "GROQ_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        "ollama" => "",
-        _ => "OPENAI_API_KEY",
-    };
-    let base = match binding.provider() {
-        "openrouter" => "https://openrouter.ai/api/v1",
-        "groq" => "https://api.groq.com/openai/v1",
-        "deepseek" => "https://api.deepseek.com",
-        "ollama" => "http://127.0.0.1:11434/v1",
-        _ => "https://api.openai.com/v1",
-    };
-    let api_key = if key_env.is_empty() {
+    let app = crate::config::AppConfig::load_effective();
+    let provider = binding.provider();
+    let key_env = crate::setup::default_key_env(provider);
+    let base = crate::setup::resolve_base_url(provider, &app);
+    if base.is_empty() {
+        return Err(BrainError::Provider(format!(
+            "{provider} base_url is not set; run saiva setup or edit config.toml"
+        )));
+    }
+    let mut api_key = if key_env.is_empty() {
         String::new()
     } else {
-        std::env::var(key_env).unwrap_or_default()
+        crate::setup::resolve_runtime_api_key(provider, &app).unwrap_or_default()
     };
     if !key_env.is_empty() && api_key.trim().is_empty() {
         return Err(BrainError::Provider(format!(
-            "{key_env} is not set; set it in your environment or run Launch-SaiVa.ps1"
+            "{key_env} is not set; set it in your environment, save it with saiva setup, or run Launch-SaiVa.ps1"
         )));
     }
     let model = if binding.model().is_empty() {
-        "gpt-4o-mini"
+        crate::setup::preset_by_id(provider)
+            .map(|p| p.default_model)
+            .unwrap_or("gpt-6-luna")
     } else {
         binding.model()
     };
     let client = http_client()?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let url = format!("{base}/chat/completions");
-    let api_key = api_key.trim().to_string();
+    let url = crate::setup::chat_completions_url(&base);
+    let trimmed = api_key.trim().to_string();
+    crate::setup::wipe_secret(&mut api_key);
     let resp = crate::http::send_with_retry(|| {
         let mut req = client
             .post(&url)
             .timeout(crate::http::PLANNER_TIMEOUT)
             .json(&body);
-        if !api_key.is_empty() {
-            req = req.bearer_auth(&api_key);
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(&trimmed);
         }
         req
     })
     .await
     .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
+    let mut trimmed = trimmed;
+    crate::setup::wipe_secret(&mut trimmed);
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
@@ -269,6 +293,14 @@ fn extract_error_message(body: &str) -> String {
         if let Some(msg) = v["error"]["message"].as_str() {
             return msg.to_string();
         }
+        if let Some(msg) = v["message"].as_str() {
+            return msg.to_string();
+        }
+        if let Some(first) = v.as_array().and_then(|arr| arr.first()) {
+            if let Some(msg) = first["error"]["message"].as_str() {
+                return msg.to_string();
+            }
+        }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -299,6 +331,19 @@ fn parse_sse_line(line: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
         if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
             return delta.to_string();
+        }
+        // Some OpenAI-compat servers, including Gemini, may emit content as
+        // an array of typed parts instead of a bare string.
+        if let Some(parts) = v["choices"][0]["delta"]["content"].as_array() {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    out.push_str(text);
+                } else if let Some(text) = part["text"].as_str() {
+                    out.push_str(text);
+                }
+            }
+            return out;
         }
     }
     String::new()
@@ -788,7 +833,7 @@ pub async fn stream_brain_observed_with_cua_state(
         "openai" if use_cua_from_env() => {
             openai_cua_stream_with_state(binding, prompt, screenshot_hint, jpeg, cua_state).await
         }
-        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
+        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" | "gemini" | "custom" => {
             openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
         }
         other => Err(BrainError::UnknownBinding(other.into())),
@@ -828,10 +873,12 @@ async fn openai_cua_stream_with_state(
     jpeg: Option<Vec<u8>>,
     cua_state: &mut CuaTurnState,
 ) -> Result<BrainStream, BrainError> {
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+    let app = crate::config::AppConfig::load_effective();
+    let mut api_key = crate::setup::resolve_runtime_api_key("openai", &app).unwrap_or_default();
     if api_key.trim().is_empty() {
+        crate::setup::wipe_secret(&mut api_key);
         return Err(BrainError::Provider(
-            "OPENAI_API_KEY is not set; set it in your environment or run Launch-SaiVa.ps1".into(),
+            "OPENAI_API_KEY is not set; set it in your environment, save it with saiva setup, or run Launch-SaiVa.ps1".into(),
         ));
     }
     let model = if binding.model().is_empty() {
@@ -897,13 +944,109 @@ async fn openai_cua_stream_with_state(
         *cua_state = CuaTurnState::default();
     }
 
-    let lines = translate_cua_response_to_dsl(&parsed);
+    let mut lines = translate_cua_response_to_dsl(&parsed);
+    remap_cua_lines_to_desktop(&mut lines, jpeg_bytes, screenshot_hint);
+    crate::setup::wipe_secret(&mut api_key);
     Ok(Box::pin(stream::iter(lines.into_iter().map(Ok))))
+}
+
+fn parse_screen_size(hint: &str) -> Option<(u32, u32)> {
+    let marker = "Screen size:";
+    let rest = hint.split(marker).nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let (w, h) = token.split_once('x')?;
+    let w = w.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    let h = h.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    Some((w, h))
+}
+
+/// OpenAI computer-use sees the (possibly downscaled) JPEG. Map image-space
+/// coordinates back to physical desktop pixels before SaiVa executes them.
+pub fn remap_cua_lines_to_desktop(lines: &mut [String], jpeg: Option<&[u8]>, hint: &str) {
+    let Some((desktop_w, desktop_h)) = parse_screen_size(hint) else {
+        return;
+    };
+    let Some(jpeg) = jpeg else {
+        return;
+    };
+    let Some((image_w, image_h)) = saiva_core::jpeg_dimensions(jpeg) else {
+        return;
+    };
+    if image_w == 0 || image_h == 0 || (image_w == desktop_w && image_h == desktop_h) {
+        return;
+    }
+    for line in lines.iter_mut() {
+        *line = remap_cua_line(line, image_w, image_h, desktop_w, desktop_h);
+    }
+}
+
+fn remap_cua_line(
+    line: &str,
+    image_w: u32,
+    image_h: u32,
+    desktop_w: u32,
+    desktop_h: u32,
+) -> String {
+    let trimmed = line.trim_end_matches('\n');
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() {
+        return line.to_string();
+    }
+    let map = |x: &str, y: &str| -> Option<(i32, i32)> {
+        let x = x.parse().ok()?;
+        let y = y.parse().ok()?;
+        Some(saiva_core::map_image_point_to_desktop(
+            x, y, image_w, image_h, desktop_w, desktop_h,
+        ))
+    };
+    let rewritten = match parts[0] {
+        "click" | "right_click" | "double_click" | "double" | "move" | "hover"
+            if parts.len() >= 3 =>
+        {
+            map(parts[1], parts[2]).map(|(x, y)| {
+                let rest = if parts.len() > 3 {
+                    format!(" {}", parts[3..].join(" "))
+                } else {
+                    String::new()
+                };
+                format!("{} {x} {y}{rest}", parts[0])
+            })
+        }
+        "scroll" if parts.len() >= 5 => map(parts[1], parts[2])
+            .map(|(x, y)| format!("scroll {x} {y} {} {}", parts[3], parts[4])),
+        "drag" if parts.len() >= 5 => {
+            let a = map(parts[1], parts[2]);
+            let b = map(parts[3], parts[4]);
+            match (a, b) {
+                (Some((x1, y1)), Some((x2, y2))) => Some(format!("drag {x1} {y1} {x2} {y2}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match rewritten {
+        Some(s) if line.ends_with('\n') => format!("{s}\n"),
+        Some(s) => s,
+        None => line.to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cua_lines_remap_from_scaled_jpeg_space() {
+        // Minimal JPEG with SOF0 1920x1080.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        jpeg.extend_from_slice(&1080u16.to_be_bytes());
+        jpeg.extend_from_slice(&1920u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        let mut lines = vec!["click 960 540\n".into(), "scroll 100 200 0 -3\n".into()];
+        remap_cua_lines_to_desktop(&mut lines, Some(&jpeg), "Screen size: 3840x2160 pixels.");
+        assert_eq!(lines[0], "click 1920 1080\n");
+        assert_eq!(lines[1], "scroll 200 400 0 -3\n");
+    }
 
     #[test]
     fn sse_buffer_handles_split_chunks() {
@@ -1017,6 +1160,47 @@ mod tests {
     fn extracts_openai_error_message() {
         let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
         assert_eq!(extract_error_message(body), "Incorrect API key provided");
+        let gemini =
+            r#"{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}"#;
+        assert_eq!(extract_error_message(gemini), "API key not valid");
+        let rpc = r#"{"message":"Missing or invalid Authorization header."}"#;
+        assert_eq!(
+            extract_error_message(rpc),
+            "Missing or invalid Authorization header."
+        );
+    }
+
+    #[test]
+    fn gemini_chat_body_keeps_data_uri_and_omits_openai_only_fields() {
+        assert!(!is_reasoning_model("gemini-3.8-flash"));
+        assert!(is_gemini_model("gemini-3.8-flash"));
+        assert!(is_gemini_model("models/gemini-3.8-flash"));
+        let body = build_openai_chat_body(
+            "gemini-3.8-flash",
+            "Current user request: click Send",
+            "Screen size: 1920x1080 pixels.",
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        );
+        assert_eq!(body["model"], "gemini-3.8-flash");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("max_tokens").is_none());
+        let image = &body["messages"][1]["content"][1]["image_url"];
+        assert!(image["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert!(image.get("detail").is_none());
+    }
+
+    #[test]
+    fn sse_parser_accepts_gemini_content_part_arrays_and_empty_trailers() {
+        let mut buf = String::new();
+        buf.push_str("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\\n\"}]}}]}\n");
+        assert_eq!(drain_complete_sse_lines(&mut buf), "say \"hi\"\n");
+        buf.push_str("data: \n\ndata: [DONE]\n");
+        assert_eq!(drain_complete_sse_lines(&mut buf), "");
     }
 
     #[test]

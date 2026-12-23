@@ -32,7 +32,7 @@ impl SafetyGate {
             };
         }
         if let Some(node) = focused {
-            if node.is_password
+            if (node.is_password || password_like_node(node))
                 && matches!(
                     cmd,
                     Command::Type { .. }
@@ -174,15 +174,22 @@ pub fn is_risky(cmd: &Command, focused: Option<&AccessibilityNode>) -> bool {
     }
     match cmd {
         Command::Press { keys } => risky_chord(keys),
+        Command::Hold { key } => destructive_hold(key),
         Command::Type { text } | Command::TypeElement { text, .. } => {
             shell_like(text) || text.contains('\n') || text.contains('\r')
         }
-        Command::Open { target } => destructive_label(target),
+        Command::Open { target } => destructive_label(target) || remote_launch_target(target),
         Command::PressElement { .. } => {
             focused.map(|n| destructive_label(&n.name)).unwrap_or(false)
         }
         _ => false,
     }
+}
+
+fn password_like_node(node: &AccessibilityNode) -> bool {
+    let name = node.name.to_ascii_lowercase();
+    let role = node.role.to_ascii_lowercase();
+    role.contains("password") || name.contains("password") || name.contains("passwd")
 }
 
 fn hard_deny(cmd: &Command) -> bool {
@@ -203,9 +210,28 @@ fn risky_chord(keys: &[String]) -> bool {
     let lower: Vec<String> = keys.iter().map(|k| k.to_ascii_lowercase()).collect();
     let has = |k: &str| lower.iter().any(|x| x == k);
     has("delete")
-        || has("enter") && (has("ctrl") || has("alt"))
+        || has("enter")
+        || has("return")
         || has("alt") && has("f4")
         || has("ctrl") && (has("w") || has("q"))
+}
+
+fn destructive_hold(key: &str) -> bool {
+    matches!(
+        key.trim().to_ascii_lowercase().as_str(),
+        "delete" | "del" | "backspace" | "back"
+    )
+}
+
+/// UNC / remote launch targets can run code from another machine.
+pub fn remote_launch_target(target: &str) -> bool {
+    let t = target.trim().trim_matches('"');
+    let lower = t.to_ascii_lowercase();
+    lower.starts_with("\\\\")
+        || lower.starts_with("//")
+        || lower.starts_with("file://")
+        || lower.contains("\\??\\unc\\")
+        || lower.starts_with("\\\\?\\unc\\")
 }
 
 fn destructive_label(label: &str) -> bool {
@@ -428,6 +454,66 @@ mod tests {
             decide(&click_id(99), 3),
             SafetyDecision::Confirm { .. }
         ));
+    }
+
+    #[test]
+    fn enter_hold_delete_and_unc_open_require_confirm() {
+        let gate = SafetyGate::default();
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Press {
+                    keys: vec!["enter".into()]
+                },
+                ExecutionMode::Drive,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Hold {
+                    key: "delete".into()
+                },
+                ExecutionMode::Drive,
+                Origin::LocalUser,
+                None
+            ),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Open {
+                    target: r"\\fileserver\share\tool.exe".into()
+                },
+                ExecutionMode::Drive,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert_eq!(
+            gate.evaluate(
+                &Command::Press {
+                    keys: vec!["tab".into()]
+                },
+                ExecutionMode::Drive,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Allow
+        );
+        assert_eq!(
+            gate.evaluate(
+                &Command::Open {
+                    target: "notepad".into()
+                },
+                ExecutionMode::Drive,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Allow
+        );
     }
 
     #[test]

@@ -82,6 +82,7 @@ struct HudInner {
     confirm_anchor: Option<(i32, i32, String)>,
     timer_active: bool,
     painted: Option<(bool, Instant)>,
+    cancel: saiva_core::WorkCancel,
 }
 
 pub struct WindowsHud {
@@ -328,6 +329,10 @@ impl OverlayHud for WindowsHud {
         std::mem::take(&mut self.inner.lock().unwrap().stop_requested)
     }
 
+    fn set_work_cancel(&mut self, cancel: saiva_core::WorkCancel) {
+        self.inner.lock().unwrap().cancel = cancel;
+    }
+
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {
         self.inner.lock().unwrap().drawings.push(shape.clone());
         let confirm = self.inner.lock().unwrap().pending.is_some();
@@ -432,6 +437,9 @@ unsafe fn pump(hwnd: HWND, overlay: HWND, inner: &Arc<Mutex<HudInner>>, tray: &W
         if msg.message == WM_LBUTTONDOWN {
             handle_click(hwnd, msg.lParam, inner);
         }
+        if msg.message == crate::tray::TRAY_CALLBACK_MSG {
+            crate::tray::handle_tray_callback(hwnd, msg.lParam);
+        }
         if msg.message == WM_TIMER && msg.wParam.0 == FX_TIMER_ID {
             repaint_fx = true;
         }
@@ -484,7 +492,10 @@ fn handle_click(hwnd: HWND, lparam: LPARAM, inner: &Arc<Mutex<HudInner>>) {
         }
     } else if extra != saiva_protocol::SYNTHETIC_INPUT_MARKER {
         match pill_bar_hit(x, y, state.visual_controls) {
-            PillHit::Stop => state.stop_requested = true,
+            PillHit::Stop => {
+                state.stop_requested = true;
+                state.cancel.request();
+            }
             PillHit::Toggle => state.toggle_requested = true,
             PillHit::Miss => {}
         }

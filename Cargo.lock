@@ -1613,6 +1613,7 @@ dependencies = [
 name = "saiva-windows"
 version = "0.1.0"
 dependencies = [
+ "saiva-brain",
  "saiva-core",
  "saiva-protocol",
  "thiserror",

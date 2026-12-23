@@ -158,6 +158,79 @@ async fn password_field_element_actions_are_refused() {
 }
 
 #[tokio::test]
+async fn new_request_cannot_bypass_pending_confirm() {
+    let mut h = Harness::start();
+    let held = h.act("press #3").await;
+    assert_eq!(held["waiting_confirm"], true);
+    assert_eq!(h.owner.session.state, SessionState::Confirming);
+
+    let run = h
+        .owner
+        .handle(IpcRequest::new(
+            "run-enter",
+            IpcMethod::Run,
+            json!({ "text": "press enter" }),
+        ))
+        .await;
+    assert!(run.ok, "{run:?}");
+    assert!(
+        h.actions.lock().unwrap().is_empty(),
+        "a new request must not run a risky action while Confirm is pending"
+    );
+    assert_eq!(h.owner.session.state, SessionState::Confirming);
+    assert!(h.owner.session.gate.pending_confirm.is_some());
+
+    let second = h.act("press enter").await;
+    assert_eq!(second["waiting_confirm"], true);
+    assert!(h.actions.lock().unwrap().is_empty());
+    assert_eq!(h.owner.session.state, SessionState::Confirming);
+}
+
+#[tokio::test]
+async fn stop_then_resume_restores_listening() {
+    let mut h = Harness::start();
+    h.owner
+        .handle(IpcRequest::new("listen", IpcMethod::Listen, json!({})))
+        .await;
+    h.owner.session.cancel.request();
+    let stop = h
+        .owner
+        .handle(IpcRequest::new("stop", IpcMethod::Stop, json!({})))
+        .await;
+    assert!(stop.ok, "{stop:?}");
+    assert_eq!(h.owner.session.state, SessionState::Stopped);
+
+    let resume = h
+        .owner
+        .handle(IpcRequest::new("resume", IpcMethod::Resume, json!({})))
+        .await;
+    assert!(resume.ok, "{resume:?}");
+    assert_eq!(h.owner.session.state, SessionState::Listening);
+    assert!(h.owner.session.voice_active);
+    assert!(!h.owner.session.cancel.is_requested());
+}
+
+#[tokio::test]
+async fn enter_hold_delete_and_unc_open_wait_for_confirm() {
+    let mut h = Harness::start();
+    for command in [
+        "press enter",
+        "hold delete",
+        r#"open "\\fileserver\share\tool.exe""#,
+        "open //fileserver/share/tool.exe",
+    ] {
+        let body = h.act(command).await;
+        assert_eq!(body["waiting_confirm"], true, "{command}: {body:?}");
+        assert_eq!(h.owner.session.state, SessionState::Confirming);
+        assert!(h.actions.lock().unwrap().is_empty(), "{command}");
+        h.owner.session.cancel_confirm();
+    }
+
+    let benign = h.act("press tab").await;
+    assert_eq!(benign["waiting_confirm"], false);
+}
+
+#[tokio::test]
 async fn non_physical_confirm_cannot_approve_pending_action() {
     let mut h = Harness::start();
     h.act("press #3").await;

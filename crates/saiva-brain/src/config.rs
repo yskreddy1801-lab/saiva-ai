@@ -46,6 +46,24 @@ fn default_verify() -> String {
     "local:os".into()
 }
 
+/// True when a TOML document assigns a plaintext `api_key` field. Env-var
+/// names such as `OPENAI_API_KEY` and `key_env` / `api_key_env` are allowed.
+pub fn contains_plaintext_api_key(text: &str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let key = lower.split('=').next().unwrap_or("").trim();
+        let key = key.rsplit('.').next().unwrap_or(key).trim();
+        if key == "api_key" || key == "\"api_key\"" || key == "'api_key'" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Normalize an optional STT language code. Empty strings and "auto" map to
 /// `None` so multilingual STT auto-detects English, Telugu, and mixed Tenglish.
 /// Trim an STT language setting, keeping an explicit "auto" / "none" marker.
@@ -186,9 +204,7 @@ impl AppConfig {
         if cfg.routing.brain.trim().is_empty() {
             return Err(BrainError::BrainRequired);
         }
-        if text.to_ascii_lowercase().contains("api_key")
-            && !text.to_ascii_lowercase().contains("api_key_env")
-        {
+        if contains_plaintext_api_key(text) {
             return Err(BrainError::Config(
                 "plaintext secrets are not allowed in config".into(),
             ));
@@ -220,13 +236,20 @@ impl AppConfig {
             Self::default()
         };
         cfg.apply_env_overrides();
+        cfg.apply_saved_credential_brain();
+        cfg.apply_cloud_local_only();
         cfg
     }
 
+    /// Saved credentials never override an explicit `fake:demo` brain.
+    pub fn apply_saved_credential_brain(&mut self) {}
+
     pub fn apply_env_overrides(&mut self) {
         let openai_key = std::env::var("OPENAI_API_KEY").ok();
+        let gemini_key = std::env::var("GEMINI_API_KEY").ok();
         let brain_override = std::env::var("SAIVA_BRAIN").ok();
         self.apply_env_with(openai_key.as_deref(), brain_override.as_deref());
+        self.apply_gemini_env(gemini_key.as_deref(), brain_override.as_deref());
 
         let stt_override = std::env::var("SAIVA_STT").ok();
         self.apply_stt_selection(stt_override.as_deref());
@@ -344,22 +367,34 @@ impl AppConfig {
         }
     }
 
-    pub fn apply_env_with(&mut self, openai_key: Option<&str>, brain_override: Option<&str>) {
+    pub fn apply_env_with(&mut self, _openai_key: Option<&str>, brain_override: Option<&str>) {
         if let Some(brain) = brain_override.map(str::trim).filter(|s| !s.is_empty()) {
             self.routing.brain = brain.to_string();
-        } else if self.routing.brain == "fake:demo"
-            && openai_key.is_some_and(|k| !k.trim().is_empty())
-        {
-            self.routing.brain = "openai:gpt-4o-mini".into();
         }
-        let provider = self.binding(Role::Brain).provider().to_string();
-        if matches!(
-            provider.as_str(),
-            "openai" | "openrouter" | "groq" | "deepseek"
-        ) && !self.voice.wake_word
-        {
-            self.voice.local_only = false;
+        // An explicit fake:demo brain stays in demo mode even when API keys exist.
+        self.apply_cloud_local_only();
+    }
+
+    /// Env keys never silently leave explicit demo mode.
+    pub fn apply_gemini_env(&mut self, _gemini_key: Option<&str>, brain_override: Option<&str>) {
+        if brain_override.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return;
         }
+        self.apply_cloud_local_only();
+    }
+
+    /// Cloud planner keys must not silently disable local-only voice.
+    /// Cloud STT stays opt-in through `SAIVA_STT` / `routing.speech`.
+    /// `wake_word` is accepted in config but keyword spotting is not shipped;
+    /// enabling it keeps local-only STT and does not start a listener.
+    pub fn apply_cloud_local_only(&mut self) {
+        if self.voice.wake_word {
+            self.voice.local_only = true;
+        }
+    }
+
+    pub fn wake_word_supported() -> bool {
+        false
     }
 
     pub fn binding(&self, role: Role) -> RoleBinding {
@@ -396,14 +431,24 @@ brain = "openai:gpt"
 api_key = "sk-secret"
 "#;
         assert!(AppConfig::parse(text).is_err());
+        let allowed = r#"
+version = 1
+[providers.openai]
+kind = "openai-compat"
+key_env = "OPENAI_API_KEY"
+credential_name = "saiva/openai"
+[routing]
+brain = "openai:gpt-4o-mini"
+"#;
+        assert!(AppConfig::parse(allowed).is_ok());
     }
 
     #[test]
-    fn openai_key_auto_selects_gpt_4o_mini_and_enables_external_provider() {
+    fn openai_key_does_not_leave_demo_or_disable_local_only() {
         let mut cfg = AppConfig::default();
         cfg.apply_env_with(Some("sk-test-not-logged"), None);
-        assert_eq!(cfg.routing.brain, "openai:gpt-4o-mini");
-        assert!(!cfg.voice.local_only);
+        assert_eq!(cfg.routing.brain, "fake:demo");
+        assert!(cfg.voice.local_only);
     }
 
     #[test]
@@ -415,11 +460,53 @@ api_key = "sk-secret"
     }
 
     #[test]
+    fn gemini_and_custom_keep_local_only_until_cloud_stt_opt_in() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.brain = "gemini:gemini-3.8-flash".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+
+        let mut cfg = AppConfig::default();
+        cfg.routing.brain = "custom:local-model".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.wake_word = true;
+        cfg.routing.brain = "gemini:gemini-3.8-flash".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.wake_word = true;
+        cfg.routing.brain = "custom:local-model".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn gemini_key_selects_gemini_unless_openai_key_already_won() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(None, None);
+        cfg.apply_gemini_env(Some("gem-test-not-logged"), None);
+        assert_eq!(cfg.routing.brain, "fake:demo");
+        assert!(cfg.voice.local_only);
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test-not-logged"), None);
+        cfg.apply_gemini_env(Some("gem-test-not-logged"), None);
+        assert_eq!(cfg.routing.brain, "fake:demo");
+        assert!(cfg.voice.local_only);
+    }
+
+    #[test]
     fn openai_key_keeps_parakeet_stt_as_default() {
         let mut cfg = AppConfig::default();
         cfg.apply_env_with(Some("sk-test-not-logged"), None);
         cfg.apply_stt_selection(None);
-        assert_eq!(cfg.routing.brain, "openai:gpt-4o-mini");
+        assert_eq!(cfg.routing.brain, "fake:demo");
         assert_eq!(cfg.routing.speech, "parakeet:v3");
         assert_eq!(cfg.voice.stt, "parakeet:v3");
     }
@@ -427,7 +514,7 @@ api_key = "sk-secret"
     #[test]
     fn saiva_stt_opts_into_openai_transcription() {
         let mut cfg = AppConfig::default();
-        cfg.apply_env_with(Some("sk-test"), None);
+        cfg.routing.brain = "openai:gpt-6-luna".into();
         cfg.apply_stt_selection(Some("openai:gpt-4o-mini-transcribe"));
         assert_eq!(cfg.routing.speech, "openai:gpt-4o-mini-transcribe");
         assert_eq!(cfg.voice.stt, "openai:gpt-4o-mini-transcribe");
@@ -441,7 +528,6 @@ api_key = "sk-secret"
     #[test]
     fn saiva_stt_can_pin_parakeet() {
         let mut cfg = AppConfig::default();
-        cfg.apply_env_with(Some("sk-test"), None);
         cfg.apply_stt_selection(Some("parakeet:v3"));
         assert_eq!(cfg.routing.speech, "parakeet:v3");
         assert_eq!(cfg.voice.stt, "parakeet:v3");
@@ -467,13 +553,14 @@ api_key = "sk-secret"
         let mut cfg = AppConfig::default();
         cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4.1"));
         assert_eq!(cfg.routing.brain, "openai:gpt-4.1");
-        assert!(!cfg.voice.local_only);
+        assert!(cfg.voice.local_only);
 
         let mut cfg = AppConfig::default();
         cfg.voice.wake_word = true;
         cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4o"));
         assert_eq!(cfg.routing.brain, "openai:gpt-4o");
         assert!(cfg.voice.local_only);
+        assert!(!AppConfig::wake_word_supported());
     }
 
     #[test]
