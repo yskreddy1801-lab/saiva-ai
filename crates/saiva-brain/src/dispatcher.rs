@@ -70,9 +70,31 @@ pub async fn run_turn(
     if !local_decide_addressed(user_text) {
         return Ok(log);
     }
-    if session.state != SessionState::Confirming {
-        session.observation = None;
+    if session.state == SessionState::Confirming {
+        if let Some(reflex) = session_reflex(user_text) {
+            if matches!(
+                reflex,
+                SessionReflex::Stop
+                    | SessionReflex::Pause
+                    | SessionReflex::Confirm
+                    | SessionReflex::Cancel
+            ) {
+                log.skipped_llm = true;
+                let note = apply_session_reflex(session, reflex);
+                log.reports.push(ExecReport {
+                    outcome: ExecOutcome::Spoken,
+                    detail: note,
+                });
+                return Ok(log);
+            }
+        }
+        log.reports.push(ExecReport {
+            outcome: ExecOutcome::WaitingConfirm,
+            detail: "waiting for local Confirm".into(),
+        });
+        return Ok(log);
     }
+    session.observation = None;
     let (active_app, fg_title) = backends.accessibility.foreground_window();
     let active_window = fg_title.or_else(|| foreground_window_title(backends));
     let policy_eval = session
@@ -296,10 +318,8 @@ fn apply_session_reflex(session: &mut Session, reflex: SessionReflex) -> String 
             "Paused.".into()
         }
         SessionReflex::Resume => {
-            if session.state != SessionState::Stopped {
-                session.resume();
-                session.listen();
-            }
+            session.resume();
+            session.listen();
             "Resumed listening.".into()
         }
         SessionReflex::Confirm => {
@@ -1238,15 +1258,22 @@ mod tests {
             "click 100 100\ntype \"hello\"\npress enter\ndone\n",
         )
         .await;
-        assert!(result.done && !result.failed, "{result:?}");
-        assert_eq!(log.reports.len(), 4);
+        assert!(result.interrupted, "{result:?}");
+        assert_eq!(
+            log.reports.last().map(|r| &r.outcome),
+            Some(&ExecOutcome::WaitingConfirm)
+        );
         let input = input.lock().unwrap().join("|");
         let at = |s: &str| {
             input
                 .find(s)
                 .unwrap_or_else(|| panic!("{s} missing: {input}"))
         };
-        assert!(at("click 100 100") < at("type hello") && at("type hello") < at("press enter"));
+        assert!(at("click 100 100") < at("type hello"));
+        assert!(
+            !input.contains("press enter"),
+            "Enter must wait for Confirm: {input}"
+        );
     }
 
     #[tokio::test]
@@ -1371,7 +1398,7 @@ mod tests {
 
     #[tokio::test]
     async fn closed_window_still_blocks_inside_clicks_typing_and_window_keys() {
-        for line in ["click 100 100\n", "type \"hello\"\n", "press enter\n"] {
+        for line in ["click 100 100\n", "type \"hello\"\n", "press tab\n"] {
             let (fake, mut session) = closed_window_fake();
             let input = fake.input.log.clone();
             let (result, _) = run_batch(fake, &mut session, line).await;

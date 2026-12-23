@@ -39,6 +39,7 @@ pub struct VoicePipeline {
     pub stt: SttBackend,
     pub speculative: Option<String>,
     pub voice_auth: Option<VoiceAuthMiddleware>,
+    pub cancel: saiva_core::WorkCancel,
 }
 
 impl VoicePipeline {
@@ -51,6 +52,7 @@ impl VoicePipeline {
             })),
             speculative: None,
             voice_auth: None,
+            cancel: saiva_core::WorkCancel::new(),
         }
     }
 
@@ -64,6 +66,7 @@ impl VoicePipeline {
             stt: stt_from_config(voice, model_dir)?,
             speculative: None,
             voice_auth: None,
+            cancel: saiva_core::WorkCancel::new(),
         })
     }
 
@@ -140,7 +143,9 @@ impl VoicePipeline {
     }
 
     pub async fn transcribe_utterance(&mut self, pcm: &[i16]) -> Result<String, BrainError> {
-        self.stt.transcribe_pcm(pcm, self.policy).await
+        self.stt
+            .transcribe_pcm(pcm, self.policy, &self.cancel)
+            .await
     }
 
     /// Gate `pcm` through `VoiceAuthMiddleware` (if enabled) BEFORE calling STT.
@@ -167,7 +172,10 @@ impl VoicePipeline {
                     via,
                     duration_ms,
                 } => {
-                    let text = self.stt.transcribe_pcm(pcm, self.policy).await?;
+                    let text = self
+                        .stt
+                        .transcribe_pcm(pcm, self.policy, &self.cancel)
+                        .await?;
                     Ok(AuthorizedTranscript::Authorized {
                         text,
                         speaker: Some(speaker),
@@ -181,7 +189,10 @@ impl VoicePipeline {
                 }
             }
         } else {
-            let text = self.stt.transcribe_pcm(pcm, self.policy).await?;
+            let text = self
+                .stt
+                .transcribe_pcm(pcm, self.policy, &self.cancel)
+                .await?;
             Ok(AuthorizedTranscript::Authorized {
                 text,
                 speaker: None,

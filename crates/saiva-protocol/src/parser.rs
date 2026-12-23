@@ -572,8 +572,13 @@ fn tokenize(s: &str) -> Result<Vec<String>, ProtocolError> {
     while let Some(c) = chars.next() {
         if let Some(q) = in_quote {
             if c == '\\' {
-                if let Some(next) = chars.next() {
-                    cur.push(next);
+                // Keep UNC / Windows path backslashes. Only unescape quotes and
+                // a doubled backslash so `\\server\share\tool.exe` stays intact.
+                match chars.peek().copied() {
+                    Some('"' | '\'') => {
+                        cur.push(chars.next().unwrap());
+                    }
+                    _ => cur.push('\\'),
                 }
             } else if c == q {
                 in_quote = None;
@@ -680,6 +685,12 @@ mod tests {
             cmd(r#"open "Notepad""#),
             Command::Open {
                 target: "Notepad".into()
+            }
+        );
+        assert_eq!(
+            cmd(r#"open "\\fileserver\share\tool.exe""#),
+            Command::Open {
+                target: r"\\fileserver\share\tool.exe".into()
             }
         );
         assert_eq!(cmd("done"), Command::Done { summary: None });

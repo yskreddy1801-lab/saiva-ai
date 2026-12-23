@@ -172,6 +172,7 @@ pub struct FakeInput {
     pub held: Vec<String>,
     pub pointer: (i32, i32),
     pub typed_delay_ms: u64,
+    pub cancel: crate::WorkCancel,
 }
 
 impl FakeInput {
@@ -203,8 +204,28 @@ impl InputDriver for FakeInput {
         Ok(())
     }
 
+    fn set_work_cancel(&mut self, cancel: crate::WorkCancel) {
+        self.cancel = cancel;
+    }
+
+    fn work_cancelled(&self) -> bool {
+        self.cancel.is_requested()
+    }
+
     fn type_text(&mut self, text: &str) -> Result<(), CoreError> {
-        self.typed_delay_ms = 15;
+        let mut typed = String::new();
+        for ch in text.chars() {
+            if self.cancel.is_requested() {
+                if !typed.is_empty() {
+                    self.push(format!("type {typed}"));
+                }
+                return Err(CoreError::Stopped);
+            }
+            typed.push(ch);
+            if self.typed_delay_ms > 0 {
+                std::thread::sleep(std::time::Duration::from_millis(self.typed_delay_ms));
+            }
+        }
         self.push(format!("type {text}"));
         Ok(())
     }
@@ -298,6 +319,7 @@ pub struct FakeHudInner {
     pub cue: Option<(i32, i32, String)>,
     pub fx: Vec<crate::ActionFx>,
     pub stop_requested: bool,
+    pub cancel: crate::WorkCancel,
 }
 
 impl FakeHud {
@@ -360,6 +382,10 @@ impl OverlayHud for FakeHud {
 
     fn poll_stop(&mut self) -> bool {
         std::mem::take(&mut self.inner.lock().unwrap().stop_requested)
+    }
+
+    fn set_work_cancel(&mut self, cancel: crate::WorkCancel) {
+        self.inner.lock().unwrap().cancel = cancel;
     }
 
     fn exclude_from_capture(&self) -> bool {

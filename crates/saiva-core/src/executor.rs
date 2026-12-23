@@ -82,6 +82,8 @@ fn execute_with_decision(
     } else {
         cmd
     };
+    backends.input.set_work_cancel(session.cancel.clone());
+    backends.hud.set_work_cancel(session.cancel.clone());
     poll_takeover(session, backends)?;
     if session.state == SessionState::Stopped {
         return Err(CoreError::Stopped);
@@ -165,26 +167,40 @@ fn execute_with_decision(
             });
         }
         SafetyDecision::Confirm { reason } => {
-            if session.gate.pending_confirm.is_none() {
-                session.gate.pending_confirm = Some(cmd.summary());
-                session.pending_command = Some(cmd.clone());
-                session.pending_target = element_identity(backends, cmd);
-                session.state = SessionState::Confirming;
-                backends.hud.show_pill(session.hud_pill())?;
-                if session.gesture_config.visual_controls {
-                    if let Some((x, y)) = cmd.target_coords() {
-                        backends.hud.show_action_fx(&ActionFx::ConfirmAnchor {
-                            x,
-                            y,
-                            label: cmd.summary(),
-                        })?;
+            // A pending Confirm is never implicit approval. A new request must
+            // not reuse, replace, or skip the card that is already waiting.
+            if decision.is_none() {
+                if session.gate.pending_confirm.is_none() {
+                    session.gate.pending_confirm = Some(cmd.summary());
+                    session.pending_command = Some(cmd.clone());
+                    session.pending_target = element_identity(backends, cmd);
+                    session.state = SessionState::Confirming;
+                    backends.hud.show_pill(session.hud_pill())?;
+                    if session.gesture_config.visual_controls {
+                        if let Some((x, y)) = cmd.target_coords() {
+                            backends.hud.show_action_fx(&ActionFx::ConfirmAnchor {
+                                x,
+                                y,
+                                label: cmd.summary(),
+                            })?;
+                        }
                     }
+                    backends.hud.request_confirm(&cmd.summary())?;
+                    return Ok(ExecReport {
+                        outcome: ExecOutcome::WaitingConfirm,
+                        detail: reason,
+                    });
                 }
-                backends.hud.request_confirm(&cmd.summary())?;
-                return Ok(ExecReport {
-                    outcome: ExecOutcome::WaitingConfirm,
-                    detail: reason,
-                });
+                if session.pending_command.as_ref() != Some(cmd) {
+                    session.state = SessionState::Confirming;
+                    return Ok(ExecReport {
+                        outcome: ExecOutcome::WaitingConfirm,
+                        detail: reason,
+                    });
+                }
+                // Same pending command: fall through so a physical HUD click
+                // can approve this exact action. A leftover pending flag is
+                // never treated as approval by itself.
             }
         }
         SafetyDecision::Allow => {}
@@ -215,7 +231,8 @@ fn execute_with_decision(
                     }
                 }
                 _ => {
-                    session.pending_command = None;
+                    // Keep the pending Confirm. A non-physical origin must not
+                    // clear the card or let a later action skip it.
                     if session.gesture_config.visual_controls {
                         backends.hud.show_action_fx(&ActionFx::Clear)?;
                     }
@@ -544,6 +561,9 @@ fn act(
                 backends.hud.show_action_fx(&ActionFx::Type {
                     label: "Typing…".into(),
                 })?;
+            }
+            if session.cancel.is_requested() {
+                return Err(CoreError::Stopped);
             }
             backends.input.type_text(text)?;
         }
@@ -1111,6 +1131,59 @@ mod tests {
         assert!(log.iter().any(|l| l.starts_with("mouse_down ")));
         // Mouse button MUST be released on mid-drag abort.
         assert!(log.iter().any(|l| l.starts_with("mouse_up ")));
+    }
+
+    #[test]
+    fn pending_confirm_is_not_reused_as_approval_for_a_later_risky_action() {
+        let fake = FakeDesktop::default();
+        let actions = fake.accessibility.actions.clone();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let first = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::PressElement { id: 3 },
+            Origin::Model,
+        )
+        .unwrap();
+        assert_eq!(first.outcome, ExecOutcome::WaitingConfirm);
+        session.think();
+        assert_eq!(session.state, SessionState::Confirming);
+        let second = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Press {
+                keys: vec!["enter".into()],
+            },
+            Origin::Model,
+        )
+        .unwrap();
+        assert_eq!(second.outcome, ExecOutcome::WaitingConfirm);
+        assert!(actions.lock().unwrap().is_empty());
+        assert_eq!(
+            session.pending_command,
+            Some(Command::PressElement { id: 3 })
+        );
+    }
+
+    #[test]
+    fn type_text_stops_when_work_cancel_is_requested() {
+        let fake = FakeDesktop::default();
+        let log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.cancel.request();
+        let err = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Type {
+                text: "hello world".into(),
+            },
+            Origin::LocalUser,
+        )
+        .unwrap_err();
+        assert!(matches!(err, CoreError::Stopped));
+        assert!(log.lock().unwrap().is_empty());
     }
 
     #[test]

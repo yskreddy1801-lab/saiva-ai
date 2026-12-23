@@ -53,6 +53,10 @@ impl Owner {
         let audit = AuditLogger::from_env(&rt_dir);
         let mut session = Session::with_runtime_controls(mode, policy, audit);
         session.gesture_config = GestureConfig::from_env();
+        let mut backends = backends;
+        backends.input.set_work_cancel(session.cancel.clone());
+        backends.hud.set_work_cancel(session.cancel.clone());
+        voice.cancel = session.cancel.clone();
         let store_path = voiceprint_store_path();
         if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &default_model_dir()) {
             voice.set_voice_auth(Some(auth));
@@ -132,6 +136,7 @@ impl Owner {
                 }),
             ),
             IpcMethod::Listen => {
+                self.session.cancel.clear();
                 self.session.listen();
                 let _ = self.backends.audio.start_listen();
                 self.sync_hud();
@@ -172,6 +177,7 @@ impl Owner {
                 )
             }
             IpcMethod::Resume => {
+                self.session.cancel.clear();
                 self.session.resume();
                 self.session.listen();
                 if !fixture_audio() {
