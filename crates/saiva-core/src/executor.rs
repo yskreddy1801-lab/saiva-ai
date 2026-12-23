@@ -225,11 +225,13 @@ fn execute_with_decision(
         SafetyDecision::Allow => {}
     }
 
+    let mut physically_approved = decision.is_some();
     if session.state == SessionState::Confirming {
         let decision = decision.or_else(|| backends.hud.poll_confirm());
         if let Some((decision, confirm_origin)) = decision {
             match (decision, confirm_origin.can_approve_confirm()) {
                 (ConfirmDecision::ApprovedPhysical, true) => {
+                    physically_approved = true;
                     if session.pending_target != element_identity(backends, cmd) {
                         session.cancel_confirm();
                         if session.gesture_config.visual_controls {
@@ -265,6 +267,67 @@ fn execute_with_decision(
                 outcome: ExecOutcome::WaitingConfirm,
                 detail: "waiting for local Confirm".into(),
             });
+        }
+    }
+
+    // Fresh live check immediately before dispatch. A target shift onto a
+    // password box, terminal, UAC prompt, banking/checkout page, or
+    // destructive dialog escalates even if plan-time looked safe.
+    if cmd.acts_on_desktop() && session.mode != ExecutionMode::DryRun {
+        let (live_app, live_title) = backends.accessibility.foreground_window();
+        let live_focused = session
+            .focused_id
+            .and_then(|id| backends.accessibility.node(id).cloned())
+            .or_else(|| target_node.clone());
+        let live =
+            crate::live_safety::LiveTarget::from_parts(live_app, live_title, live_focused.as_ref());
+        match crate::live_safety::live_safety_check(
+            cmd,
+            session.planned_target.as_ref(),
+            &live,
+            live_focused.as_ref().or(target_node.as_ref()),
+        ) {
+            SafetyDecision::Deny { reason } => {
+                if reason.contains("password") {
+                    return Err(CoreError::PasswordExcluded);
+                }
+                return Ok(ExecReport {
+                    outcome: ExecOutcome::Denied,
+                    detail: reason,
+                });
+            }
+            SafetyDecision::Confirm { reason } => {
+                let shifted = session
+                    .planned_target
+                    .as_ref()
+                    .map(|planned| planned.fingerprint() != live.fingerprint())
+                    .unwrap_or(false);
+                // A physical Confirm already approved this exact risky action.
+                // Re-ask only when the live target itself shifted.
+                if physically_approved && !shifted {
+                    // keep going
+                } else {
+                    if session.gate.pending_confirm.is_none() {
+                        session.gate.pending_confirm = Some(cmd.summary());
+                        session.pending_command = Some(cmd.clone());
+                        session.pending_target = element_identity(backends, cmd);
+                        session.state = SessionState::Confirming;
+                        backends.hud.show_pill(session.hud_pill())?;
+                        backends.hud.request_confirm(&cmd.summary())?;
+                    } else if session.pending_command.as_ref() != Some(cmd) {
+                        session.state = SessionState::Confirming;
+                    }
+                    return Ok(ExecReport {
+                        outcome: ExecOutcome::WaitingConfirm,
+                        detail: reason,
+                    });
+                }
+            }
+            SafetyDecision::Allow => {
+                if session.planned_target.is_none() {
+                    session.planned_target = Some(live);
+                }
+            }
         }
     }
 
@@ -318,6 +381,9 @@ fn execute_with_decision(
     if session.state != SessionState::Stopped && session.state != SessionState::Paused {
         session.state = SessionState::Idle;
         backends.hud.show_pill(session.hud_pill())?;
+    }
+    if session.state != SessionState::Confirming {
+        session.planned_target = None;
     }
     Ok(report)
 }
@@ -1383,5 +1449,37 @@ mod tests {
             !log.iter().any(|l| l.starts_with("click ")),
             "physical takeover mid-glide must abort before the click: {log:?}"
         );
+    }
+
+    #[test]
+    fn live_target_shift_to_checkout_escalates_to_confirm() {
+        let mut fake = FakeDesktop::default();
+        fake.accessibility.foreground_app = Some("msedge.exe".into());
+        fake.accessibility.foreground_title = Some("Checkout — Pay now".into());
+        let mut backends = fake.into_backends();
+        let mut session = Session::new(ExecutionMode::Drive);
+        session.planned_target = Some(crate::LiveTarget {
+            app: Some("notepad.exe".into()),
+            title: Some("Untitled".into()),
+            url_hint: Some("Untitled".into()),
+            focused_role: Some("edit".into()),
+            focused_name: Some("Text".into()),
+            focused_password: false,
+        });
+        let report = execute_command(
+            &mut session,
+            &mut backends,
+            &Command::Click {
+                x: 20,
+                y: 20,
+                button: MouseButton::Left,
+                count: 1,
+            },
+            Origin::LocalUser,
+        )
+        .unwrap();
+        assert_eq!(report.outcome, ExecOutcome::WaitingConfirm);
+        assert_eq!(session.state, SessionState::Confirming);
+        assert!(session.gate.pending_confirm.is_some());
     }
 }

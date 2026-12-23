@@ -168,20 +168,29 @@ pub fn target_node_for_command<'a>(
 
 pub fn is_risky(cmd: &Command, focused: Option<&AccessibilityNode>) -> bool {
     if let Some(node) = focused {
-        if destructive_label(&node.name) {
+        if crate::risk::destructive_label(&node.name) {
             return true;
         }
     }
-    match cmd {
+    let ctx = crate::risk::RiskContext {
+        node: focused,
+        ..crate::risk::RiskContext::default()
+    };
+    matches!(
+        crate::risk::classify_risk(cmd, &ctx),
+        crate::risk::RiskVerdict::Confirm { .. } | crate::risk::RiskVerdict::Deny { .. }
+    ) || match cmd {
         Command::Press { keys } => risky_chord(keys),
         Command::Hold { key } => destructive_hold(key),
         Command::Type { text } | Command::TypeElement { text, .. } => {
             shell_like(text) || text.contains('\n') || text.contains('\r')
         }
-        Command::Open { target } => destructive_label(target) || remote_launch_target(target),
-        Command::PressElement { .. } => {
-            focused.map(|n| destructive_label(&n.name)).unwrap_or(false)
+        Command::Open { target } => {
+            crate::risk::destructive_label(target) || remote_launch_target(target)
         }
+        Command::PressElement { .. } => focused
+            .map(|n| crate::risk::destructive_label(&n.name))
+            .unwrap_or(false),
         _ => false,
     }
 }
@@ -232,20 +241,6 @@ pub fn remote_launch_target(target: &str) -> bool {
         || lower.starts_with("file://")
         || lower.contains("\\??\\unc\\")
         || lower.starts_with("\\\\?\\unc\\")
-}
-
-fn destructive_label(label: &str) -> bool {
-    let lower = label.to_lowercase();
-    [
-        "delete", "remove", "erase", "send", "submit", "purchase", "buy", "pay", "checkout",
-        "publish", "grant", "revoke", "password",
-    ]
-    .iter()
-    .any(|w| {
-        lower
-            .split(|c: char| !c.is_alphanumeric())
-            .any(|tok| tok == *w)
-    })
 }
 
 fn shell_like(text: &str) -> bool {
