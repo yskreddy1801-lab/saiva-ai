@@ -12,7 +12,7 @@ It combines local-first speech-to-text, screen control, optional voice authentic
 - Free Windows TTS through SAPI, interrupted immediately when you speak
 - Five execution modes: `dry_run`, `background`, `drive`, `guide`, `confirm_all`
 - Local Confirm cards that only a physical HUD click can approve
-- Native Win32 LLM setup popup for OpenAI, OpenRouter, Groq, DeepSeek, or a custom OpenAI-compatible endpoint
+- Native Win32 LLM setup popup for OpenAI, OpenRouter, Groq, DeepSeek, Google Gemini, or a custom OpenAI-compatible endpoint
 - Optional voice authorization (`SAIVA_VOICE_AUTH=1`) with owner / guest / read-only roles
 
 ## Documentation
@@ -87,7 +87,10 @@ cargo build --release -p saiva-cli
 | OpenRouter | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
 | Groq | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
 | DeepSeek | `deepseek-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
+| Google Gemini | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `saiva/gemini` |
 | Custom OpenAI-compatible | `gpt-4o-mini` | required | `OPENAI_API_KEY` | `saiva/custom` |
+
+Gemini uses the OpenAI-compatible Gemini API (`/chat/completions` and `/models`) with `Authorization: Bearer`. `gemini-2.5-flash` is deprecated; the default is the current GA Flash vision model `gemini-3.8-flash`. Selecting `gemini` or `custom` sets `voice.local_only = false` unless wake-word mode is on.
 
 API keys are stored in Windows Credential Manager. `%USERPROFILE%\.saiva\config.toml` (or `SAIVA_CONFIG`) keeps only non-secret metadata. The setup popup does not write Windows User environment variables.
 

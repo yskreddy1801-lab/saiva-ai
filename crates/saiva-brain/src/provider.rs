@@ -87,10 +87,21 @@ pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
 
 /// Build the user message content: plain text when there is no screenshot,
 /// or a multimodal array with the text plus a base64 JPEG image_url.
+/// Gemini's OpenAI-compat image example uses `image_url.url` data URIs and does
+/// not document OpenAI's `detail` field. Omit `detail` for Gemini models.
 pub fn user_message_content(
     prompt: &str,
     screenshot_hint: &str,
     jpeg: Option<&[u8]>,
+) -> serde_json::Value {
+    user_message_content_for_model(prompt, screenshot_hint, jpeg, None)
+}
+
+pub fn user_message_content_for_model(
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+    model: Option<&str>,
 ) -> serde_json::Value {
     let text = if screenshot_hint.trim().is_empty() {
         prompt.to_string()
@@ -101,13 +112,22 @@ pub fn user_message_content(
         Some(bytes) if !bytes.is_empty() => {
             use base64::Engine as _;
             let b64 = base64::engine::general_purpose::STANDARD.encode(bytes);
+            let mut image_url = json!({"url": format!("data:image/jpeg;base64,{b64}")});
+            if !model.is_some_and(is_gemini_model) {
+                image_url["detail"] = json!(vision_detail_for_request(prompt));
+            }
             json!([
                 {"type": "text", "text": text},
-                {"type": "image_url", "image_url": {"url": format!("data:image/jpeg;base64,{b64}"), "detail": vision_detail_for_request(prompt)}}
+                {"type": "image_url", "image_url": image_url}
             ])
         }
         _ => json!(text),
     }
+}
+
+pub fn is_gemini_model(model: &str) -> bool {
+    let m = model.trim().to_ascii_lowercase();
+    m.starts_with("gemini-") || m.starts_with("models/gemini-")
 }
 
 /// Build the OpenAI-compatible `/chat/completions` request payload.
@@ -147,7 +167,11 @@ pub fn build_openai_chat_body(
     screenshot_hint: &str,
     jpeg: Option<&[u8]>,
 ) -> serde_json::Value {
-    let user_content = user_message_content(prompt, screenshot_hint, jpeg);
+    let user_content = if is_gemini_model(model) {
+        user_message_content_for_model(prompt, screenshot_hint, jpeg, Some(model))
+    } else {
+        user_message_content(prompt, screenshot_hint, jpeg)
+    };
     let mut body = json!({
         "model": model,
         "stream": true,
@@ -193,7 +217,9 @@ async fn openai_compat_stream(
         )));
     }
     let model = if binding.model().is_empty() {
-        "gpt-4o-mini"
+        crate::setup::preset_by_id(provider)
+            .map(|p| p.default_model)
+            .unwrap_or("gpt-4o-mini")
     } else {
         binding.model()
     };
@@ -267,6 +293,14 @@ fn extract_error_message(body: &str) -> String {
         if let Some(msg) = v["error"]["message"].as_str() {
             return msg.to_string();
         }
+        if let Some(msg) = v["message"].as_str() {
+            return msg.to_string();
+        }
+        if let Some(first) = v.as_array().and_then(|arr| arr.first()) {
+            if let Some(msg) = first["error"]["message"].as_str() {
+                return msg.to_string();
+            }
+        }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -297,6 +331,19 @@ fn parse_sse_line(line: &str) -> String {
     if let Ok(v) = serde_json::from_str::<serde_json::Value>(data) {
         if let Some(delta) = v["choices"][0]["delta"]["content"].as_str() {
             return delta.to_string();
+        }
+        // Some OpenAI-compat servers, including Gemini, may emit content as
+        // an array of typed parts instead of a bare string.
+        if let Some(parts) = v["choices"][0]["delta"]["content"].as_array() {
+            let mut out = String::new();
+            for part in parts {
+                if let Some(text) = part.as_str() {
+                    out.push_str(text);
+                } else if let Some(text) = part["text"].as_str() {
+                    out.push_str(text);
+                }
+            }
+            return out;
         }
     }
     String::new()
@@ -786,7 +833,7 @@ pub async fn stream_brain_observed_with_cua_state(
         "openai" if use_cua_from_env() => {
             openai_cua_stream_with_state(binding, prompt, screenshot_hint, jpeg, cua_state).await
         }
-        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" | "custom" => {
+        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" | "gemini" | "custom" => {
             openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
         }
         other => Err(BrainError::UnknownBinding(other.into())),
@@ -1018,6 +1065,47 @@ mod tests {
     fn extracts_openai_error_message() {
         let body = r#"{"error":{"message":"Incorrect API key provided"}}"#;
         assert_eq!(extract_error_message(body), "Incorrect API key provided");
+        let gemini =
+            r#"{"error":{"code":400,"message":"API key not valid","status":"INVALID_ARGUMENT"}}"#;
+        assert_eq!(extract_error_message(gemini), "API key not valid");
+        let rpc = r#"{"message":"Missing or invalid Authorization header."}"#;
+        assert_eq!(
+            extract_error_message(rpc),
+            "Missing or invalid Authorization header."
+        );
+    }
+
+    #[test]
+    fn gemini_chat_body_keeps_data_uri_and_omits_openai_only_fields() {
+        assert!(!is_reasoning_model("gemini-3.8-flash"));
+        assert!(is_gemini_model("gemini-3.8-flash"));
+        assert!(is_gemini_model("models/gemini-3.8-flash"));
+        let body = build_openai_chat_body(
+            "gemini-3.8-flash",
+            "Current user request: click Send",
+            "Screen size: 1920x1080 pixels.",
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        );
+        assert_eq!(body["model"], "gemini-3.8-flash");
+        assert_eq!(body["stream"], true);
+        assert!(body.get("max_completion_tokens").is_none());
+        assert!(body.get("reasoning_effort").is_none());
+        assert!(body.get("max_tokens").is_none());
+        let image = &body["messages"][1]["content"][1]["image_url"];
+        assert!(image["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,"));
+        assert!(image.get("detail").is_none());
+    }
+
+    #[test]
+    fn sse_parser_accepts_gemini_content_part_arrays_and_empty_trailers() {
+        let mut buf = String::new();
+        buf.push_str("data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"say \\\"hi\\\"\\n\"}]}}]}\n");
+        assert_eq!(drain_complete_sse_lines(&mut buf), "say \"hi\"\n");
+        buf.push_str("data: \n\ndata: [DONE]\n");
+        assert_eq!(drain_complete_sse_lines(&mut buf), "");
     }
 
     #[test]

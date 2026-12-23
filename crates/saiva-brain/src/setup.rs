@@ -70,6 +70,17 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
         allows_custom_base_url: true,
     },
     ProviderPreset {
+        id: "gemini",
+        label: "Google Gemini",
+        // gemini-2.5-flash was deprecated on 2026-12-01; 3.8 Flash is the
+        // current GA vision-capable Flash model on the Gemini API.
+        default_model: "gemini-3.8-flash",
+        default_base_url: "https://generativelanguage.googleapis.com/v1beta/openai",
+        key_env: "GEMINI_API_KEY",
+        requires_key: true,
+        allows_custom_base_url: true,
+    },
+    ProviderPreset {
         id: "custom",
         label: "Custom OpenAI-compatible",
         default_model: "gpt-4o-mini",
@@ -90,6 +101,7 @@ pub fn default_key_env(provider: &str) -> &'static str {
         "openrouter" => "OPENROUTER_API_KEY",
         "groq" => "GROQ_API_KEY",
         "deepseek" => "DEEPSEEK_API_KEY",
+        "gemini" => "GEMINI_API_KEY",
         "ollama" => "",
         "custom" => "OPENAI_API_KEY",
         _ => "OPENAI_API_KEY",
@@ -101,6 +113,7 @@ pub fn default_base_url(provider: &str) -> &'static str {
         "openrouter" => "https://openrouter.ai/api/v1",
         "groq" => "https://api.groq.com/openai/v1",
         "deepseek" => "https://api.deepseek.com",
+        "gemini" => "https://generativelanguage.googleapis.com/v1beta/openai",
         "ollama" => "http://127.0.0.1:11434/v1",
         "custom" => "",
         _ => "https://api.openai.com/v1",
@@ -359,15 +372,18 @@ pub fn is_automated_session() -> bool {
         || std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture")
 }
 
+pub const PROVIDER_ENV_KEYS: &[&str] = &[
+    "OPENAI_API_KEY",
+    "OPENROUTER_API_KEY",
+    "GROQ_API_KEY",
+    "DEEPSEEK_API_KEY",
+    "GEMINI_API_KEY",
+];
+
 pub fn any_provider_env_key_present() -> bool {
-    [
-        "OPENAI_API_KEY",
-        "OPENROUTER_API_KEY",
-        "GROQ_API_KEY",
-        "DEEPSEEK_API_KEY",
-    ]
-    .iter()
-    .any(|name| nonempty_env(name).is_some())
+    PROVIDER_ENV_KEYS
+        .iter()
+        .any(|name| nonempty_env(name).is_some())
 }
 
 pub fn any_saved_provider_credential() -> bool {
@@ -678,6 +694,16 @@ fn extract_error_message(body: &str) -> String {
         if let Some(msg) = v["error"]["message"].as_str() {
             return msg.to_string();
         }
+        // Gemini OpenAI-compat errors sometimes use google.rpc.Status
+        // (`message` / `error.status`) instead of OpenAI's nested object.
+        if let Some(msg) = v["message"].as_str() {
+            return msg.to_string();
+        }
+        if let Some(first) = v.as_array().and_then(|arr| arr.first()) {
+            if let Some(msg) = first["error"]["message"].as_str() {
+                return msg.to_string();
+            }
+        }
     }
     let trimmed = body.trim();
     if trimmed.is_empty() {
@@ -751,9 +777,27 @@ mod tests {
         let ids: Vec<_> = PROVIDER_PRESETS.iter().map(|p| p.id).collect();
         assert_eq!(
             ids,
-            vec!["openai", "openrouter", "groq", "deepseek", "custom"]
+            vec![
+                "openai",
+                "openrouter",
+                "groq",
+                "deepseek",
+                "gemini",
+                "custom"
+            ]
         );
         assert_eq!(preset_by_id("openai").unwrap().default_model, "gpt-4o-mini");
+        let gemini = preset_by_id("gemini").unwrap();
+        assert_eq!(gemini.label, "Google Gemini");
+        assert_eq!(gemini.default_model, "gemini-3.8-flash");
+        assert_eq!(
+            gemini.default_base_url,
+            "https://generativelanguage.googleapis.com/v1beta/openai"
+        );
+        assert_eq!(gemini.key_env, "GEMINI_API_KEY");
+        assert_eq!(credential_name_for("gemini"), "saiva/gemini");
+        assert_eq!(default_key_env("gemini"), "GEMINI_API_KEY");
+        assert!(PROVIDER_ENV_KEYS.contains(&"GEMINI_API_KEY"));
         assert_eq!(
             preset_by_id("OpenRouter").unwrap().default_base_url,
             "https://openrouter.ai/api/v1"
@@ -815,6 +859,45 @@ mod tests {
     }
 
     #[test]
+    fn gemini_env_key_wins_over_saved_credential() {
+        let key = resolve_api_key_with(
+            "gemini",
+            None,
+            env_map(&[("GEMINI_API_KEY", "gem-env")]),
+            cred_map(&[("saiva/gemini", "gem-stored")]),
+        );
+        assert_eq!(key.as_deref(), Some("gem-env"));
+    }
+
+    #[test]
+    fn gemini_credential_used_when_env_missing() {
+        let key = resolve_api_key_with(
+            "gemini",
+            None,
+            env_map(&[]),
+            cred_map(&[("saiva/gemini", "gem-stored")]),
+        );
+        assert_eq!(key.as_deref(), Some("gem-stored"));
+    }
+
+    #[test]
+    fn gemini_openai_compat_urls_append_chat_and_models() {
+        let base = default_base_url("gemini");
+        assert_eq!(
+            chat_completions_url(base),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+        assert_eq!(
+            models_url(base),
+            "https://generativelanguage.googleapis.com/v1beta/openai/models"
+        );
+        assert_eq!(
+            chat_completions_url("https://generativelanguage.googleapis.com/v1beta/openai/"),
+            "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+        );
+    }
+
+    #[test]
     fn default_openai_env_still_resolves_without_provider_table() {
         let key = resolve_api_key_with(
             "openai",
@@ -867,6 +950,16 @@ mod tests {
         ctx.config_file_exists = true;
         ctx.disk_brain = "openai:gpt-4o-mini".into();
         assert!(should_prompt_llm_setup(&ctx));
+
+        let mut ctx = base.clone();
+        ctx.config_file_exists = true;
+        ctx.disk_brain = "gemini:gemini-3.8-flash".into();
+        assert!(should_prompt_llm_setup(&ctx));
+
+        let mut ctx = base.clone();
+        ctx.has_any_provider_env_key = true;
+        ctx.disk_brain = "gemini:gemini-3.8-flash".into();
+        assert!(!should_prompt_llm_setup(&ctx));
     }
 
     #[test]

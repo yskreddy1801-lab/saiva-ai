@@ -514,6 +514,12 @@ fn model_choices(provider: &str) -> Vec<&'static str> {
         ],
         "groq" => vec!["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
         "deepseek" => vec!["deepseek-chat", "deepseek-reasoner"],
+        "gemini" => vec![
+            "gemini-3.8-flash",
+            "gemini-3.5-flash-lite",
+            "gemini-helium",
+            "gemini-4-neon",
+        ],
         _ => vec!["gpt-4o-mini"],
     }
 }

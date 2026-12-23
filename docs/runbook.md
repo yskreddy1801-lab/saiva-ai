@@ -88,6 +88,7 @@ Boolean flags accept `1`, `true`, `yes`, or `on` unless noted.
 | `OPENROUTER_API_KEY` | unset | OpenRouter planner key |
 | `GROQ_API_KEY` | unset | Groq planner key; also used if Groq Whisper STT is selected |
 | `DEEPSEEK_API_KEY` | unset | DeepSeek planner key |
+| `GEMINI_API_KEY` | unset | Gemini planner key; auto-selects `gemini:gemini-3.8-flash` when brain is `fake:demo` and `OPENAI_API_KEY` is unset |
 | `SAIVA_NO_SETUP` | unset | Skip the first-run LLM setup popup |
 | `CI` | unset | Skip the first-run LLM setup popup |
 | `SAIVA_USE_CUA` | unset | Route `openai:<model>` through OpenAI Computer Use |
@@ -127,8 +128,8 @@ Boolean flags accept `1`, `true`, `yes`, or `on` unless noted.
 
 Planner key lookup order:
 
-1. Config `providers.<name>.key_env`, otherwise the provider default env var (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`)
-2. Config `providers.<name>.credential_name`, otherwise `saiva/<provider>`
+1. Config `providers.<name>.key_env`, otherwise the provider default env var (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`)
+2. Config `providers.<name>.credential_name`, otherwise `saiva/<provider>` (`saiva/gemini` for Gemini)
 3. Windows Credential Manager (Windows only)
 
 A non-empty environment variable always wins over a saved credential. If a user reports “setup saved a key but the old key is still used”, check the matching env var first.
@@ -136,7 +137,9 @@ A non-empty environment variable always wins over a saved credential. If a user 
 `AppConfig::load_effective` also:
 
 - switches `fake:demo` to `openai:gpt-4o-mini` when `OPENAI_API_KEY` is set and `SAIVA_BRAIN` is unset
-- if brain is still `fake:demo` and `SAIVA_BRAIN` is unset, selects the first saved credential among openai / openrouter / groq / deepseek
+- if brain is still `fake:demo`, `OPENAI_API_KEY` is unset, and `GEMINI_API_KEY` is set, selects `gemini:gemini-3.8-flash`
+- if brain is still `fake:demo` and `SAIVA_BRAIN` is unset, selects the first saved credential among openai / openrouter / groq / deepseek / gemini
+- sets `voice.local_only = false` for `openai`, `openrouter`, `groq`, `deepseek`, `gemini`, and `custom` unless `voice.wake_word` is true
 
 After a successful setup save, the daemon’s `poll_local` loop consumes a reload flag, reloads effective config, and rebuilds `RoutePlan`. An in-flight planner turn keeps the previous plan until that turn ends.
 
@@ -230,6 +233,8 @@ Default ONNX threshold is 0.27. Common causes: clips shorter than ~1.5 s, low `v
 ### STT or LLM timeouts / 429 / 5xx
 
 Planner and STT clients retry transient failures up to three times. Persistent 401 means the key is wrong or the env var is overriding the saved credential. Persistent timeouts usually mean network, proxy, or an unreachable custom `base_url`. Custom endpoints must implement OpenAI-compatible `/models` for **Test Connection** and `/chat/completions` for planning.
+
+Gemini uses `https://generativelanguage.googleapis.com/v1beta/openai` with Bearer auth. **Test Connection** calls `GET .../openai/models`. Gemini error bodies may use `error.message` or a top-level `message` (google.rpc.Status). If `GEMINI_API_KEY` is set, it overrides `saiva/gemini`.
 
 ### Missing `parakeet:v3` or `onnxruntime.dll`
 

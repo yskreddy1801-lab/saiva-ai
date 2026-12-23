@@ -59,8 +59,8 @@ The popup is skipped when any of these are true:
 - `SAIVA_STT=fixture`
 - `SAIVA_BRAIN=fake:demo`
 - `%USERPROFILE%\.saiva\config.toml` already exists and `routing.brain` is `fake:demo`
-- any of `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY` is set
-- a saved Credential Manager secret exists for `saiva/openai`, `saiva/openrouter`, `saiva/groq`, `saiva/deepseek`, or `saiva/custom`
+- any of `OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY` is set
+- a saved Credential Manager secret exists for `saiva/openai`, `saiva/openrouter`, `saiva/groq`, `saiva/deepseek`, `saiva/gemini`, or `saiva/custom`
 
 Re-open the dialog later:
 
@@ -73,7 +73,7 @@ On non-Windows targets, `saiva setup` prints that the dialog is Windows-only and
 
 | Control | Purpose |
 | --- | --- |
-| Provider | OpenAI, OpenRouter, Groq, DeepSeek, or Custom OpenAI-compatible |
+| Provider | OpenAI, OpenRouter, Groq, DeepSeek, Google Gemini, or Custom OpenAI-compatible |
 | Model | Editable combo with per-provider defaults |
 | Base URL | Optional for built-in providers; required for Custom |
 | API key | Masked password field |
@@ -93,9 +93,17 @@ Leave the key field blank to keep an already saved key. Type a new key to replac
 | OpenRouter | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
 | Groq | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
 | DeepSeek | `deepseek-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
+| Google Gemini | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `saiva/gemini` |
 | Custom | `gpt-4o-mini` | you must enter one | `OPENAI_API_KEY` | `saiva/custom` |
 
-The model combo also offers extra names such as `gpt-4o`, `gpt-4.1`, `gpt-5.4`, `deepseek-reasoner`, and `llama-3.1-8b-instant`. You can type any model id the endpoint accepts.
+The model combo also offers extra names such as `gpt-4o`, `gpt-4.1`, `gpt-5.4`, `deepseek-reasoner`, `llama-3.1-8b-instant`, `gemini-3.5-flash-lite`, `gemini-helium`, and `gemini-4-neon`. You can type any model id the endpoint accepts.
+
+Gemini notes:
+
+- Base URL is the OpenAI-compatible Gemini API. SaiVa calls `{base}/chat/completions` and `{base}/models` with `Authorization: Bearer <GEMINI_API_KEY>`.
+- `gemini-2.5-flash` is deprecated (shutdown routing began 1 Dec 2026). The default is `gemini-3.8-flash`.
+- Screenshot payloads use `image_url` data URIs. SaiVa omits OpenAI’s `detail` field for Gemini models.
+- Choosing Gemini or Custom sets `voice.local_only = false` unless `voice.wake_word` is true. Default STT stays `parakeet:v3`.
 
 Secrets are stored as Windows Credential Manager generic credentials named `saiva/<provider>`. They are never written to `config.toml`. The setup dialog does not modify Windows User environment variables.
 

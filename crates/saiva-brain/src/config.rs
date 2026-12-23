@@ -237,6 +237,7 @@ impl AppConfig {
         };
         cfg.apply_env_overrides();
         cfg.apply_saved_credential_brain();
+        cfg.apply_cloud_local_only();
         cfg
     }
 
@@ -257,6 +258,13 @@ impl AppConfig {
             if preset.id == "custom" {
                 continue;
             }
+            // Prefer openai when both openai and gemini credentials exist.
+            if preset.id == "gemini"
+                && crate::setup::read_os_credential(&crate::setup::credential_name_for("openai"))
+                    .is_some()
+            {
+                continue;
+            }
             if crate::setup::read_os_credential(&crate::setup::credential_name_for(preset.id))
                 .is_some()
             {
@@ -269,8 +277,10 @@ impl AppConfig {
 
     pub fn apply_env_overrides(&mut self) {
         let openai_key = std::env::var("OPENAI_API_KEY").ok();
+        let gemini_key = std::env::var("GEMINI_API_KEY").ok();
         let brain_override = std::env::var("SAIVA_BRAIN").ok();
         self.apply_env_with(openai_key.as_deref(), brain_override.as_deref());
+        self.apply_gemini_env(gemini_key.as_deref(), brain_override.as_deref());
 
         let stt_override = std::env::var("SAIVA_STT").ok();
         self.apply_stt_selection(stt_override.as_deref());
@@ -396,10 +406,31 @@ impl AppConfig {
         {
             self.routing.brain = "openai:gpt-4o-mini".into();
         }
+        self.apply_cloud_local_only();
+    }
+
+    /// If the brain is still the local demo and `GEMINI_API_KEY` is set, select
+    /// Gemini. `OPENAI_API_KEY` wins when both are set because `apply_env_with`
+    /// runs first. Explicit `SAIVA_BRAIN` is left untouched.
+    pub fn apply_gemini_env(&mut self, gemini_key: Option<&str>, brain_override: Option<&str>) {
+        if brain_override.map(str::trim).is_some_and(|s| !s.is_empty()) {
+            return;
+        }
+        if self.routing.brain == "fake:demo" && gemini_key.is_some_and(|k| !k.trim().is_empty()) {
+            let model = crate::setup::preset_by_id("gemini")
+                .map(|p| p.default_model)
+                .unwrap_or("gemini-3.8-flash");
+            self.routing.brain = format!("gemini:{model}");
+        }
+        self.apply_cloud_local_only();
+    }
+
+    /// Cloud planners need screenshot upload. Wake-word mode keeps local-only STT.
+    pub fn apply_cloud_local_only(&mut self) {
         let provider = self.binding(Role::Brain).provider().to_string();
         if matches!(
             provider.as_str(),
-            "openai" | "openrouter" | "groq" | "deepseek"
+            "openai" | "openrouter" | "groq" | "deepseek" | "gemini" | "custom"
         ) && !self.voice.wake_word
         {
             self.voice.local_only = false;
@@ -466,6 +497,47 @@ brain = "openai:gpt-4o-mini"
         cfg.apply_env_with(Some("   "), None);
         assert_eq!(cfg.routing.brain, "fake:demo");
         assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn gemini_and_custom_disable_local_only_unless_wake_word() {
+        let mut cfg = AppConfig::default();
+        cfg.routing.brain = "gemini:gemini-3.8-flash".into();
+        cfg.apply_cloud_local_only();
+        assert!(!cfg.voice.local_only);
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+
+        let mut cfg = AppConfig::default();
+        cfg.routing.brain = "custom:local-model".into();
+        cfg.apply_cloud_local_only();
+        assert!(!cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.wake_word = true;
+        cfg.routing.brain = "gemini:gemini-3.8-flash".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+
+        let mut cfg = AppConfig::default();
+        cfg.voice.wake_word = true;
+        cfg.routing.brain = "custom:local-model".into();
+        cfg.apply_cloud_local_only();
+        assert!(cfg.voice.local_only);
+    }
+
+    #[test]
+    fn gemini_key_selects_gemini_unless_openai_key_already_won() {
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(None, None);
+        cfg.apply_gemini_env(Some("gem-test-not-logged"), None);
+        assert_eq!(cfg.routing.brain, "gemini:gemini-3.8-flash");
+        assert!(!cfg.voice.local_only);
+        assert_eq!(cfg.routing.speech, "parakeet:v3");
+
+        let mut cfg = AppConfig::default();
+        cfg.apply_env_with(Some("sk-test-not-logged"), None);
+        cfg.apply_gemini_env(Some("gem-test-not-logged"), None);
+        assert_eq!(cfg.routing.brain, "openai:gpt-4o-mini");
     }
 
     #[test]
