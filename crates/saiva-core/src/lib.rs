@@ -33,7 +33,8 @@ pub use audio::{
     MAX_PTT_SAMPLES,
 };
 pub use capture_util::{
-    composite_private, scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,
+    composite_private, jpeg_dimensions, map_image_coord_to_desktop, map_image_point_to_desktop,
+    scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,
 };
 pub use gesture::{
     ease_out_cubic, interpolate_path, parse_hotkey_spec, smooth_scroll_steps, GestureConfig,

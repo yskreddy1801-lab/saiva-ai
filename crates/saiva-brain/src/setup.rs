@@ -36,7 +36,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "openai",
         label: "OpenAI",
-        default_model: "gpt-4o-mini",
+        default_model: "gpt-6-luna",
         default_base_url: "https://api.openai.com/v1",
         key_env: "OPENAI_API_KEY",
         requires_key: true,
@@ -45,7 +45,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "openrouter",
         label: "OpenRouter",
-        default_model: "openai/gpt-4o-mini",
+        default_model: "openai/gpt-6-luna",
         default_base_url: "https://openrouter.ai/api/v1",
         key_env: "OPENROUTER_API_KEY",
         requires_key: true,
@@ -54,7 +54,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "groq",
         label: "Groq",
-        default_model: "llama-3.3-70b-versatile",
+        default_model: "openai/gpt-oss-120b",
         default_base_url: "https://api.groq.com/openai/v1",
         key_env: "GROQ_API_KEY",
         requires_key: true,
@@ -63,7 +63,7 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "deepseek",
         label: "DeepSeek",
-        default_model: "deepseek-chat",
+        default_model: "deepseek-flash",
         default_base_url: "https://api.deepseek.com",
         key_env: "DEEPSEEK_API_KEY",
         requires_key: true,
@@ -83,9 +83,9 @@ pub const PROVIDER_PRESETS: &[ProviderPreset] = &[
     ProviderPreset {
         id: "custom",
         label: "Custom OpenAI-compatible",
-        default_model: "gpt-4o-mini",
+        default_model: "gpt-6-luna",
         default_base_url: "",
-        key_env: "OPENAI_API_KEY",
+        key_env: "CUSTOM_API_KEY",
         requires_key: true,
         allows_custom_base_url: true,
     },
@@ -103,7 +103,7 @@ pub fn default_key_env(provider: &str) -> &'static str {
         "deepseek" => "DEEPSEEK_API_KEY",
         "gemini" => "GEMINI_API_KEY",
         "ollama" => "",
-        "custom" => "OPENAI_API_KEY",
+        "custom" => "CUSTOM_API_KEY",
         _ => "OPENAI_API_KEY",
     }
 }
@@ -372,12 +372,35 @@ pub fn is_automated_session() -> bool {
         || std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture")
 }
 
+/// True when a setup dialog can be shown without hanging a headless session.
+pub fn interactive_desktop_from(session_name: Option<&str>, automated: bool) -> bool {
+    if automated {
+        return false;
+    }
+    !session_name
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("services")
+                || name.eq_ignore_ascii_case("service")
+                || name.eq_ignore_ascii_case("0")
+        })
+}
+
+pub fn interactive_desktop_available() -> bool {
+    interactive_desktop_from(
+        std::env::var("SESSIONNAME").ok().as_deref(),
+        is_automated_session(),
+    )
+}
+
 pub const PROVIDER_ENV_KEYS: &[&str] = &[
     "OPENAI_API_KEY",
     "OPENROUTER_API_KEY",
     "GROQ_API_KEY",
     "DEEPSEEK_API_KEY",
     "GEMINI_API_KEY",
+    "CUSTOM_API_KEY",
 ];
 
 pub fn any_provider_env_key_present() -> bool {
@@ -786,7 +809,20 @@ mod tests {
                 "custom"
             ]
         );
-        assert_eq!(preset_by_id("openai").unwrap().default_model, "gpt-4o-mini");
+        assert_eq!(preset_by_id("openai").unwrap().default_model, "gpt-6-luna");
+        assert_eq!(
+            preset_by_id("openrouter").unwrap().default_model,
+            "openai/gpt-6-luna"
+        );
+        assert_eq!(
+            preset_by_id("groq").unwrap().default_model,
+            "openai/gpt-oss-120b"
+        );
+        assert_eq!(
+            preset_by_id("deepseek").unwrap().default_model,
+            "deepseek-flash"
+        );
+        assert_eq!(preset_by_id("custom").unwrap().key_env, "CUSTOM_API_KEY");
         let gemini = preset_by_id("gemini").unwrap();
         assert_eq!(gemini.label, "Google Gemini");
         assert_eq!(gemini.default_model, "gemini-3.8-flash");
@@ -963,6 +999,48 @@ mod tests {
     }
 
     #[test]
+    fn custom_provider_never_inherits_openai_api_key() {
+        let key = resolve_api_key_with(
+            "custom",
+            None,
+            env_map(&[("OPENAI_API_KEY", "sk-openai-must-not-leak")]),
+            cred_map(&[]),
+        );
+        assert!(key.is_none());
+        let key = resolve_api_key_with(
+            "custom",
+            None,
+            env_map(&[
+                ("OPENAI_API_KEY", "sk-openai-must-not-leak"),
+                ("CUSTOM_API_KEY", "custom-secret"),
+            ]),
+            cred_map(&[]),
+        );
+        assert_eq!(key.as_deref(), Some("custom-secret"));
+        assert_eq!(default_key_env("custom"), "CUSTOM_API_KEY");
+    }
+
+    #[test]
+    fn setup_dialog_skips_headless_and_automated_sessions() {
+        assert!(!interactive_desktop_from(Some("Console"), true));
+        assert!(!interactive_desktop_from(Some("Services"), false));
+        assert!(interactive_desktop_from(Some("Console"), false));
+        let mut ctx = SetupPromptContext {
+            interactive_startup: false,
+            automated: false,
+            config_file_exists: false,
+            disk_brain: "fake:demo".into(),
+            env_brain_override: None,
+            has_any_provider_env_key: false,
+            has_saved_credential: false,
+        };
+        assert!(!should_prompt_llm_setup(&ctx));
+        ctx.interactive_startup = true;
+        ctx.automated = true;
+        assert!(!should_prompt_llm_setup(&ctx));
+    }
+
+    #[test]
     fn save_preserves_voice_speech_and_memlayer_and_rejects_plaintext() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.toml");
@@ -997,7 +1075,7 @@ actor_id = "saikiran"
         std::fs::write(&path, original).unwrap();
         let draft = LlmSetupDraft {
             provider: "groq".into(),
-            model: "llama-3.3-70b-versatile".into(),
+            model: "openai/gpt-oss-120b".into(),
             base_url: "https://api.groq.com/openai/v1".into(),
             api_key: String::new(),
             key_action: KeySaveAction::Keep,
@@ -1010,7 +1088,7 @@ actor_id = "saikiran"
         assert!(!saved.to_ascii_lowercase().contains("api_key ="));
         assert!(!saved.contains("sk-"));
         let loaded = AppConfig::load(&path).unwrap();
-        assert_eq!(loaded.routing.brain, "groq:llama-3.3-70b-versatile");
+        assert_eq!(loaded.routing.brain, "groq:openai/gpt-oss-120b");
         assert_eq!(loaded.routing.speech, "parakeet:v3");
         assert_eq!(loaded.voice.stt, "parakeet:v3");
         assert_eq!(loaded.voice.stt_language.as_deref(), Some("te"));
@@ -1031,8 +1109,8 @@ actor_id = "saikiran"
         assert!(loaded.providers.contains_key("openai"));
 
         let poisoned = saved.replace(
-            "brain = \"groq:llama-3.3-70b-versatile\"",
-            "brain = \"groq:llama-3.3-70b-versatile\"\napi_key = \"sk-secret\"",
+            "brain = \"groq:openai/gpt-oss-120b\"",
+            "brain = \"groq:openai/gpt-oss-120b\"\napi_key = \"sk-secret\"",
         );
         assert!(AppConfig::parse(&poisoned).is_err());
     }

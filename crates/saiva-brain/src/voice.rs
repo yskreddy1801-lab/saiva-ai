@@ -48,7 +48,8 @@ impl VoicePipeline {
             gate: VoiceGate::new(),
             policy: VoicePolicy::new(false, true),
             stt: SttBackend::Local(Box::new(FixtureAsr {
-                transcript: String::new(),
+                // Explicit fixture/demo path used by tests and SAIVA_STT=fixture.
+                transcript: "scroll down".into(),
             })),
             speculative: None,
             voice_auth: None,

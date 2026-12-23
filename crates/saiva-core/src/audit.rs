@@ -232,22 +232,10 @@ fn count_non_empty_lines(path: &Path) -> u64 {
 /// Scrub a `Command` for safe audit logging.
 /// Never logs plaintext text typed into sensitive/password windows, and scrubs
 /// secret patterns from all commands.
-pub fn scrub_command(cmd: &Command, sensitive_window: bool) -> String {
+pub fn scrub_command(cmd: &Command, _sensitive_window: bool) -> String {
     match cmd {
-        Command::Type { text } => {
-            if sensitive_window {
-                "type [REDACTED]".to_string()
-            } else {
-                format!("type {:?}", scrub_secrets(text))
-            }
-        }
-        Command::TypeElement { id, text } => {
-            if sensitive_window {
-                format!("type #{id} [REDACTED]")
-            } else {
-                format!("type #{id} {:?}", scrub_secrets(text))
-            }
-        }
+        Command::Type { text: _ } => "type [REDACTED]".to_string(),
+        Command::TypeElement { id, text: _ } => format!("type #{id} [REDACTED]"),
         other => scrub_secrets(&other.summary()),
     }
 }
@@ -524,7 +512,16 @@ mod tests {
                 },
                 false
             ),
-            r#"type "hello [REDACTED_SECRET]""#
+            "type [REDACTED]"
+        );
+        assert_eq!(
+            scrub_command(
+                &Command::Type {
+                    text: "hunter2".into()
+                },
+                false
+            ),
+            "type [REDACTED]"
         );
     }
 }

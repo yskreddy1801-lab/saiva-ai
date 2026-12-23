@@ -83,14 +83,14 @@ cargo build --release -p saiva-cli
 
 | Provider | Default model | Default base URL | Key env var | Credential name |
 | --- | --- | --- | --- | --- |
-| OpenAI | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `saiva/openai` |
-| OpenRouter | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
-| Groq | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
-| DeepSeek | `deepseek-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
+| OpenAI | `gpt-6-luna` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `saiva/openai` |
+| OpenRouter | `openai/gpt-6-luna` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
+| Groq | `openai/gpt-oss-120b` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
+| DeepSeek | `deepseek-flash` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
 | Google Gemini | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `saiva/gemini` |
-| Custom OpenAI-compatible | `gpt-4o-mini` | required | `OPENAI_API_KEY` | `saiva/custom` |
+| Custom OpenAI-compatible | `gpt-6-luna` | required | `CUSTOM_API_KEY` | `saiva/custom` |
 
-Gemini uses the OpenAI-compatible Gemini API (`/chat/completions` and `/models`) with `Authorization: Bearer`. `gemini-2.5-flash` is deprecated; the default is the current GA Flash vision model `gemini-3.8-flash`. Selecting `gemini` or `custom` sets `voice.local_only = false` unless wake-word mode is on.
+Gemini uses the OpenAI-compatible Gemini API (`/chat/completions` and `/models`) with `Authorization: Bearer`. `gemini-2.5-flash` is deprecated; the default is the current GA Flash vision model `gemini-3.8-flash`. A custom provider never inherits `OPENAI_API_KEY`. Saving a planner key does not leave `fake:demo` and does not turn off `voice.local_only`. Cloud STT stays opt-in. `voice.wake_word` is stored but keyword spotting is not shipped; use `saiva listen` or the tray toggle.
 
 API keys are stored in Windows Credential Manager. `%USERPROFILE%\.saiva\config.toml` (or `SAIVA_CONFIG`) keeps only non-secret metadata. The setup popup does not write Windows User environment variables.
 

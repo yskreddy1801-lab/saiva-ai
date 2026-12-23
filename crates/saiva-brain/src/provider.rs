@@ -219,7 +219,7 @@ async fn openai_compat_stream(
     let model = if binding.model().is_empty() {
         crate::setup::preset_by_id(provider)
             .map(|p| p.default_model)
-            .unwrap_or("gpt-4o-mini")
+            .unwrap_or("gpt-6-luna")
     } else {
         binding.model()
     };
@@ -944,14 +944,109 @@ async fn openai_cua_stream_with_state(
         *cua_state = CuaTurnState::default();
     }
 
-    let lines = translate_cua_response_to_dsl(&parsed);
+    let mut lines = translate_cua_response_to_dsl(&parsed);
+    remap_cua_lines_to_desktop(&mut lines, jpeg_bytes, screenshot_hint);
     crate::setup::wipe_secret(&mut api_key);
     Ok(Box::pin(stream::iter(lines.into_iter().map(Ok))))
+}
+
+fn parse_screen_size(hint: &str) -> Option<(u32, u32)> {
+    let marker = "Screen size:";
+    let rest = hint.split(marker).nth(1)?;
+    let token = rest.split_whitespace().next()?;
+    let (w, h) = token.split_once('x')?;
+    let w = w.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    let h = h.trim_matches(|c: char| !c.is_ascii_digit()).parse().ok()?;
+    Some((w, h))
+}
+
+/// OpenAI computer-use sees the (possibly downscaled) JPEG. Map image-space
+/// coordinates back to physical desktop pixels before SaiVa executes them.
+pub fn remap_cua_lines_to_desktop(lines: &mut [String], jpeg: Option<&[u8]>, hint: &str) {
+    let Some((desktop_w, desktop_h)) = parse_screen_size(hint) else {
+        return;
+    };
+    let Some(jpeg) = jpeg else {
+        return;
+    };
+    let Some((image_w, image_h)) = saiva_core::jpeg_dimensions(jpeg) else {
+        return;
+    };
+    if image_w == 0 || image_h == 0 || (image_w == desktop_w && image_h == desktop_h) {
+        return;
+    }
+    for line in lines.iter_mut() {
+        *line = remap_cua_line(line, image_w, image_h, desktop_w, desktop_h);
+    }
+}
+
+fn remap_cua_line(
+    line: &str,
+    image_w: u32,
+    image_h: u32,
+    desktop_w: u32,
+    desktop_h: u32,
+) -> String {
+    let trimmed = line.trim_end_matches('\n');
+    let parts: Vec<&str> = trimmed.split_whitespace().collect();
+    if parts.is_empty() {
+        return line.to_string();
+    }
+    let map = |x: &str, y: &str| -> Option<(i32, i32)> {
+        let x = x.parse().ok()?;
+        let y = y.parse().ok()?;
+        Some(saiva_core::map_image_point_to_desktop(
+            x, y, image_w, image_h, desktop_w, desktop_h,
+        ))
+    };
+    let rewritten = match parts[0] {
+        "click" | "right_click" | "double_click" | "double" | "move" | "hover"
+            if parts.len() >= 3 =>
+        {
+            map(parts[1], parts[2]).map(|(x, y)| {
+                let rest = if parts.len() > 3 {
+                    format!(" {}", parts[3..].join(" "))
+                } else {
+                    String::new()
+                };
+                format!("{} {x} {y}{rest}", parts[0])
+            })
+        }
+        "scroll" if parts.len() >= 5 => map(parts[1], parts[2])
+            .map(|(x, y)| format!("scroll {x} {y} {} {}", parts[3], parts[4])),
+        "drag" if parts.len() >= 5 => {
+            let a = map(parts[1], parts[2]);
+            let b = map(parts[3], parts[4]);
+            match (a, b) {
+                (Some((x1, y1)), Some((x2, y2))) => Some(format!("drag {x1} {y1} {x2} {y2}")),
+                _ => None,
+            }
+        }
+        _ => None,
+    };
+    match rewritten {
+        Some(s) if line.ends_with('\n') => format!("{s}\n"),
+        Some(s) => s,
+        None => line.to_string(),
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cua_lines_remap_from_scaled_jpeg_space() {
+        // Minimal JPEG with SOF0 1920x1080.
+        let mut jpeg = vec![0xFF, 0xD8, 0xFF, 0xC0, 0x00, 0x11, 0x08];
+        jpeg.extend_from_slice(&1080u16.to_be_bytes());
+        jpeg.extend_from_slice(&1920u16.to_be_bytes());
+        jpeg.extend_from_slice(&[0x03, 0x01, 0x22, 0x00, 0x02, 0x11, 0x01, 0x03, 0x11, 0x01]);
+        let mut lines = vec!["click 960 540\n".into(), "scroll 100 200 0 -3\n".into()];
+        remap_cua_lines_to_desktop(&mut lines, Some(&jpeg), "Screen size: 3840x2160 pixels.");
+        assert_eq!(lines[0], "click 1920 1080\n");
+        assert_eq!(lines[1], "scroll 200 400 0 -3\n");
+    }
 
     #[test]
     fn sse_buffer_handles_split_chunks() {

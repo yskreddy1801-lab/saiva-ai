@@ -115,7 +115,7 @@ unsafe fn run_dialog() -> Result<SetupDialogResult, String> {
             WINDOW_EX_STYLE::default(),
             CLASS_NAME,
             w!("Configure LLM Provider"),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX,
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             560,
@@ -136,6 +136,9 @@ unsafe fn run_dialog() -> Result<SetupDialogResult, String> {
         let _ = ShowWindow(hwnd, SW_SHOW);
         let _ = UpdateWindow(hwnd);
         let _ = SetForegroundWindow(hwnd);
+        if !windows::Win32::UI::WindowsAndMessaging::IsWindowVisible(hwnd).as_bool() {
+            let _ = ShowWindow(hwnd, SW_SHOW);
+        }
 
         let mut msg = MSG::default();
         while GetMessageW(&mut msg, None, 0, 0).as_bool() {
@@ -500,27 +503,21 @@ unsafe fn fill_models(hwnd: HWND, provider: &str, current: &str) {
 
 fn model_choices(provider: &str) -> Vec<&'static str> {
     match provider {
-        "openai" => vec![
-            "gpt-4o-mini",
-            "gpt-4o",
-            "gpt-4.1-mini",
-            "gpt-4.1",
-            "gpt-5.4",
-        ],
+        "openai" => vec!["gpt-6-luna", "gpt-4o", "gpt-4.1-mini", "gpt-4.1", "gpt-5.4"],
         "openrouter" => vec![
-            "openai/gpt-4o-mini",
+            "openai/gpt-6-luna",
             "openai/gpt-4o",
             "anthropic/claude-3.5-sonnet",
         ],
-        "groq" => vec!["llama-3.3-70b-versatile", "llama-3.1-8b-instant"],
-        "deepseek" => vec!["deepseek-chat", "deepseek-reasoner"],
+        "groq" => vec!["openai/gpt-oss-120b", "qwen/qwen3.6-27b"],
+        "deepseek" => vec!["deepseek-flash", "deepseek-reasoner"],
         "gemini" => vec![
             "gemini-3.8-flash",
             "gemini-3.5-flash-lite",
             "gemini-helium",
             "gemini-4-neon",
         ],
-        _ => vec!["gpt-4o-mini"],
+        _ => vec!["gpt-6-luna"],
     }
 }
 

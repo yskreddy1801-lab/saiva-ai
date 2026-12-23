@@ -120,8 +120,14 @@ fn execute_with_decision(
     )
     .cloned();
     let sensitive_window = policy_eval.decision.is_sensitive()
-        || focused.as_ref().map(|n| n.is_password).unwrap_or(false)
-        || target_node.as_ref().map(|n| n.is_password).unwrap_or(false);
+        || focused.as_ref().map(node_is_secret).unwrap_or(false)
+        || target_node.as_ref().map(node_is_secret).unwrap_or(false)
+        || (matches!(cmd, Command::Type { .. } | Command::TypeElement { .. })
+            && backends
+                .accessibility
+                .cached_nodes()
+                .iter()
+                .any(node_is_secret));
 
     if policy_eval.decision == PolicyDecisionKind::Block && cmd.acts_on_desktop() {
         let rule_pat = policy_eval
@@ -159,6 +165,19 @@ fn execute_with_decision(
                 return Err(CoreError::GuideRefusesAct);
             }
             if reason.contains("password") {
+                if session.audit.is_enabled() {
+                    let _ = session.audit.record(AuditEntry::sanitized(
+                        AuditEventType::Command,
+                        active_app.clone(),
+                        active_title.clone(),
+                        session.speaker_audit_label(),
+                        None,
+                        Some(scrub_command(cmd, true)),
+                        policy_eval.decision,
+                        AuditOutcome::Denied,
+                        Some("password fields are excluded"),
+                    ));
+                }
                 return Err(CoreError::PasswordExcluded);
             }
             return Ok(ExecReport {
@@ -253,7 +272,10 @@ fn execute_with_decision(
     session.last_command = Some(cmd.summary());
     session.bump();
     backends.hud.show_pill(session.hud_pill())?;
-    tracing::debug!(command = %cmd.summary(), "dispatch");
+    tracing::debug!(
+        command = %scrub_command(cmd, sensitive_window),
+        "dispatch"
+    );
 
     let report = preflight(session, backends, cmd)
         .and_then(|()| dispatch(session, backends, cmd))
@@ -298,6 +320,20 @@ fn execute_with_decision(
         backends.hud.show_pill(session.hud_pill())?;
     }
     Ok(report)
+}
+
+fn node_is_secret(node: &crate::AccessibilityNode) -> bool {
+    if node.is_password {
+        return true;
+    }
+    let name = node.name.to_ascii_lowercase();
+    let role = node.role.to_ascii_lowercase();
+    role.contains("password")
+        || name.contains("password")
+        || name.contains("passwd")
+        || name
+            .split(|c: char| !c.is_alphanumeric())
+            .any(|tok| matches!(tok, "pin" | "otp" | "secret" | "passcode"))
 }
 
 fn poll_takeover(session: &mut Session, backends: &mut DesktopBackends) -> Result<(), CoreError> {

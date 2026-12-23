@@ -32,7 +32,7 @@ impl SafetyGate {
             };
         }
         if let Some(node) = focused {
-            if node.is_password
+            if (node.is_password || password_like_node(node))
                 && matches!(
                     cmd,
                     Command::Type { .. }
@@ -184,6 +184,12 @@ pub fn is_risky(cmd: &Command, focused: Option<&AccessibilityNode>) -> bool {
         }
         _ => false,
     }
+}
+
+fn password_like_node(node: &AccessibilityNode) -> bool {
+    let name = node.name.to_ascii_lowercase();
+    let role = node.role.to_ascii_lowercase();
+    role.contains("password") || name.contains("password") || name.contains("passwd")
 }
 
 fn hard_deny(cmd: &Command) -> bool {

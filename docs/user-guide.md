@@ -89,12 +89,12 @@ Leave the key field blank to keep an already saved key. Type a new key to replac
 
 | Provider | Default model | Default base URL | Env var | Credential Manager name |
 | --- | --- | --- | --- | --- |
-| OpenAI | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `saiva/openai` |
-| OpenRouter | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
-| Groq | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
-| DeepSeek | `deepseek-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
+| OpenAI | `gpt-6-luna` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `saiva/openai` |
+| OpenRouter | `openai/gpt-6-luna` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
+| Groq | `openai/gpt-oss-120b` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
+| DeepSeek | `deepseek-flash` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
 | Google Gemini | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `saiva/gemini` |
-| Custom | `gpt-4o-mini` | you must enter one | `OPENAI_API_KEY` | `saiva/custom` |
+| Custom | `gpt-6-luna` | you must enter one | `CUSTOM_API_KEY` | `saiva/custom` |
 
 The model combo also offers extra names such as `gpt-4o`, `gpt-4.1`, `gpt-5.4`, `deepseek-reasoner`, `llama-3.1-8b-instant`, `gemini-3.5-flash-lite`, `gemini-helium`, and `gemini-4-neon`. You can type any model id the endpoint accepts.
 
@@ -103,7 +103,9 @@ Gemini notes:
 - Base URL is the OpenAI-compatible Gemini API. SaiVa calls `{base}/chat/completions` and `{base}/models` with `Authorization: Bearer <GEMINI_API_KEY>`.
 - `gemini-2.5-flash` is deprecated (shutdown routing began 1 Dec 2026). The default is `gemini-3.8-flash`.
 - Screenshot payloads use `image_url` data URIs. SaiVa omits OpenAI’s `detail` field for Gemini models.
-- Choosing Gemini or Custom sets `voice.local_only = false` unless `voice.wake_word` is true. Default STT stays `parakeet:v3`.
+- Choosing a cloud planner does not turn off `voice.local_only`. Cloud STT stays opt-in. Default STT stays `parakeet:v3`.
+- Custom providers use `CUSTOM_API_KEY` or `saiva/custom`. They never inherit `OPENAI_API_KEY`.
+- `voice.wake_word` is stored, but SaiVa does not ship a keyword-spotting model. Enabling it keeps local-only STT and does not start a wake-word listener. Use `saiva listen` or the tray toggle.
 
 Secrets are stored as Windows Credential Manager generic credentials named `saiva/<provider>`. They are never written to `config.toml`. The setup dialog does not modify Windows User environment variables.
 

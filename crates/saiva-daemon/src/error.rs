@@ -10,4 +10,6 @@ pub enum DaemonError {
     Ipc(String),
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    #[error("{0}")]
+    Config(String),
 }

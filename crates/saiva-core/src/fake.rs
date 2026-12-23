@@ -30,6 +30,8 @@ impl ScreenCapture for FakeCapture {
             width: 64,
             height: 48,
             jpeg: vec![0xFF, 0xD8, 0xFF, 0xD9],
+            jpeg_width: 64,
+            jpeg_height: 48,
             private_mode: self.private_target.is_some(),
             observation: self.window.lock().unwrap().as_ref().map(|w| w.0.clone()),
         })

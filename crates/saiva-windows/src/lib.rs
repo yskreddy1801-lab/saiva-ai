@@ -95,7 +95,8 @@ pub fn open_llm_setup_dialog() -> Result<bool, String> {
 pub fn maybe_prompt_llm_setup_on_startup() {
     #[cfg(windows)]
     {
-        let ctx = saiva_brain::live_setup_prompt_context(true);
+        let interactive = saiva_brain::interactive_desktop_available();
+        let ctx = saiva_brain::live_setup_prompt_context(interactive);
         if saiva_brain::should_prompt_llm_setup(&ctx) {
             let _ = show_setup_dialog();
         }

@@ -44,14 +44,14 @@ pub use router::{local_decide_addressed, local_motor_center, local_verify_change
 pub use setup::{
     any_saved_provider_credential, apply_llm_setup_to_config, brain_missing_usable_key,
     chat_completions_url, credential_name_for, default_base_url, default_key_env,
-    delete_os_credential, is_automated_session, key_for_connection_test, live_setup_prompt_context,
-    load_disk_config, load_setup_state, mark_llm_setup_saved, models_url, preset_by_id,
-    provider_requires_key, read_os_credential, resolve_api_key_with, resolve_base_url,
-    resolve_runtime_api_key, save_llm_setup, save_llm_setup_to, setup_save_report,
-    should_prompt_llm_setup, take_llm_setup_saved, test_provider_connection,
-    test_provider_connection_blocking, wipe_secret, write_config_atomic, write_os_credential,
-    ConnectionTestRequest, KeySaveAction, LlmSetupDraft, LlmSetupState, ProviderPreset,
-    SetupPromptContext, SetupSaveReport, PROVIDER_PRESETS,
+    delete_os_credential, interactive_desktop_available, interactive_desktop_from,
+    is_automated_session, key_for_connection_test, live_setup_prompt_context, load_disk_config,
+    load_setup_state, mark_llm_setup_saved, models_url, preset_by_id, provider_requires_key,
+    read_os_credential, resolve_api_key_with, resolve_base_url, resolve_runtime_api_key,
+    save_llm_setup, save_llm_setup_to, setup_save_report, should_prompt_llm_setup,
+    take_llm_setup_saved, test_provider_connection, test_provider_connection_blocking, wipe_secret,
+    write_config_atomic, write_os_credential, ConnectionTestRequest, KeySaveAction, LlmSetupDraft,
+    LlmSetupState, ProviderPreset, SetupPromptContext, SetupSaveReport, PROVIDER_PRESETS,
 };
 pub use stt::{
     is_loopback_url, pcm16_to_wav, stt_from_config, FixtureAsr, GroqWhisper, LocalAsr, LoopbackStt,

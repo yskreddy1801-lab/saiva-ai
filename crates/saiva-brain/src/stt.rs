@@ -27,7 +27,9 @@ impl LocalAsr for FixtureAsr {
         if pcm16_16khz.is_empty() {
             return Ok(String::new());
         }
-        Ok("scroll down".into())
+        Err(BrainError::Provider(
+            "speech recognition is not configured; refusing to invent a command".into(),
+        ))
     }
 
     fn engine_id(&self) -> &str {
@@ -1373,6 +1375,14 @@ mod tests {
                 "bilingual STT prompt must not contain command word: {term}"
             );
         }
+    }
+
+    #[test]
+    fn fixture_asr_does_not_invent_scroll_down_without_a_transcript() {
+        let mut asr = FixtureAsr::default();
+        let err = asr.transcribe(&[1, 2, 3, 4]).unwrap_err();
+        assert!(err.to_string().contains("not configured"), "{err}");
+        assert!(!err.to_string().contains("scroll down"));
     }
 
     #[test]

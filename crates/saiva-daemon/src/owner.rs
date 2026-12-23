@@ -45,8 +45,11 @@ impl Owner {
         let mut voice = if std::env::var("SAIVA_STT").ok().as_deref() == Some("fixture") {
             VoicePipeline::free_default()
         } else {
-            VoicePipeline::from_config(&cfg.voice, &default_model_dir())
-                .unwrap_or_else(|_| VoicePipeline::free_default())
+            VoicePipeline::from_config(&cfg.voice, &default_model_dir()).map_err(|err| {
+                DaemonError::Config(format!(
+                    "speech setup failed: {err}. Download the local model with `saiva models download parakeet:v3`, or set SAIVA_STT=fixture only for tests."
+                ))
+            })?
         };
         let rt_dir = runtime_dir();
         let policy = AppPolicyEngine::from_env(&rt_dir);
@@ -74,8 +77,15 @@ impl Owner {
         if !onboarding_done() {
             owner.begin_voice_onboarding();
         } else if !fixture_audio() && mode != ExecutionMode::DryRun {
-            // Skydive-style hands-free startup: enter continuous Listening immediately.
-            owner.session.listen();
+            let cfg = AppConfig::load_effective();
+            if cfg.voice.wake_word && !AppConfig::wake_word_supported() {
+                tracing::warn!(
+                    "voice.wake_word is set, but SaiVa does not ship a keyword-spotting model; hands-free wake listening is unsupported. Use saiva listen or the tray toggle."
+                );
+            } else {
+                // Skydive-style hands-free startup: enter continuous Listening immediately.
+                owner.session.listen();
+            }
             owner.sync_hud();
         }
         // Fixture STT is the deterministic test/demo path: injected IPC voice PCM

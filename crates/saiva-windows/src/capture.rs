@@ -168,6 +168,8 @@ fn finish_frame(
         width: width.max(0) as u32,
         height: height.max(0) as u32,
         jpeg,
+        jpeg_width: nw,
+        jpeg_height: nh,
         private_mode: private.is_some(),
         observation: None,
     })

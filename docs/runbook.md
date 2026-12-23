@@ -79,16 +79,17 @@ Boolean flags accept `1`, `true`, `yes`, or `on` unless noted.
 | `SAIVA_CONFIG` | `%USERPROFILE%\.saiva\config.toml` | Config file path |
 | `SAIVA_MODEL_DIR` | `%USERPROFILE%\.saiva\models` | Local STT model directory |
 | `SAIVA_RUNTIME_DIR` | `%LOCALAPPDATA%\SaiVa` on Windows | Runtime / lock / voiceprints / audit |
-| `SAIVA_BRAIN` | unset | Override `routing.brain` (for example `openai:gpt-4o-mini` or `fake:demo`) |
+| `SAIVA_BRAIN` | unset | Override `routing.brain` (for example `openai:gpt-6-luna` or `fake:demo`) |
 | `SAIVA_STT` | unset → `parakeet:v3` | Override speech engine; `fixture` selects the test ASR path |
 | `SAIVA_STT_LANGUAGE` | unset | OpenAI STT language; unset / `auto` / `none` / `multi` / `multilingual` omits the field |
 | `SAIVA_STT_LANG` | unset | Alias if `SAIVA_STT_LANGUAGE` is empty |
 | `SAIVA_STT_PROMPT` | unset | Custom STT vocabulary prompt |
-| `OPENAI_API_KEY` | unset | OpenAI / custom / CUA key; also auto-selects `openai:gpt-4o-mini` when brain is `fake:demo` |
+| `OPENAI_API_KEY` | unset | OpenAI / CUA key. Does not leave `fake:demo` and is never sent to a custom base URL |
+| `CUSTOM_API_KEY` | unset | Custom OpenAI-compatible planner key |
 | `OPENROUTER_API_KEY` | unset | OpenRouter planner key |
 | `GROQ_API_KEY` | unset | Groq planner key; also used if Groq Whisper STT is selected |
 | `DEEPSEEK_API_KEY` | unset | DeepSeek planner key |
-| `GEMINI_API_KEY` | unset | Gemini planner key; auto-selects `gemini:gemini-3.8-flash` when brain is `fake:demo` and `OPENAI_API_KEY` is unset |
+| `GEMINI_API_KEY` | unset | Gemini planner key. Does not leave `fake:demo` |
 | `SAIVA_NO_SETUP` | unset | Skip the first-run LLM setup popup |
 | `CI` | unset | Skip the first-run LLM setup popup |
 | `SAIVA_USE_CUA` | unset | Route `openai:<model>` through OpenAI Computer Use |
@@ -128,7 +129,7 @@ Boolean flags accept `1`, `true`, `yes`, or `on` unless noted.
 
 Planner key lookup order:
 
-1. Config `providers.<name>.key_env`, otherwise the provider default env var (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`)
+1. Config `providers.<name>.key_env`, otherwise the provider default env var (`OPENAI_API_KEY`, `OPENROUTER_API_KEY`, `GROQ_API_KEY`, `DEEPSEEK_API_KEY`, `GEMINI_API_KEY`, `CUSTOM_API_KEY`)
 2. Config `providers.<name>.credential_name`, otherwise `saiva/<provider>` (`saiva/gemini` for Gemini)
 3. Windows Credential Manager (Windows only)
 
@@ -136,10 +137,9 @@ A non-empty environment variable always wins over a saved credential. If a user 
 
 `AppConfig::load_effective` also:
 
-- switches `fake:demo` to `openai:gpt-4o-mini` when `OPENAI_API_KEY` is set and `SAIVA_BRAIN` is unset
-- if brain is still `fake:demo`, `OPENAI_API_KEY` is unset, and `GEMINI_API_KEY` is set, selects `gemini:gemini-3.8-flash`
-- if brain is still `fake:demo` and `SAIVA_BRAIN` is unset, selects the first saved credential among openai / openrouter / groq / deepseek / gemini
-- sets `voice.local_only = false` for `openai`, `openrouter`, `groq`, `deepseek`, `gemini`, and `custom` unless `voice.wake_word` is true
+- leaves `fake:demo` unchanged even when API keys or saved credentials exist
+- keeps `voice.local_only = true` unless the user opts into cloud STT (`SAIVA_STT` / `routing.speech`)
+- treats `voice.wake_word = true` as unsupported until a keyword-spotting model ships; local-only STT stays on
 
 After a successful setup save, the daemon’s `poll_local` loop consumes a reload flag, reloads effective config, and rebuilds `RoutePlan`. An in-flight planner turn keeps the previous plan until that turn ends.
 

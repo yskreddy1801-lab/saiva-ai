@@ -7,6 +7,11 @@ pub struct CapturedFrame {
     pub width: u32,
     pub height: u32,
     pub jpeg: Vec<u8>,
+    /// Pixel size of `jpeg` after any downscale. Zero means "same as width/height".
+    #[serde(default)]
+    pub jpeg_width: u32,
+    #[serde(default)]
+    pub jpeg_height: u32,
     pub private_mode: bool,
     /// Foreground window state at capture time, used by action preflight.
     #[serde(default)]
