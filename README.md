@@ -1,8 +1,8 @@
 # SaiVa AI
 
-Pure-Rust Windows desktop voice and screen agent. One native binary, `saiva`. No Python runtime.
+SaiVa is a pure-Rust Windows desktop voice AI assistant. One native binary, `saiva`. No Python runtime.
 
-SaiVa follows DeskDive’s resident-daemon structure and aims at an OpenAI Skydive-like voice-first desktop assistant: a minimal floating HUD pill, visual target cues, instant barge-in, local Confirm cards, and free speech-to-text by default. It keeps freefall’s Windows desktop superpowers: private per-app capture, UI Automation `#N` targeting, Background / Drive / Guide modes, and streaming line-by-line command execution.
+It combines local-first speech-to-text, screen control, optional voice authentication, safety Confirm cards, and a native Windows LLM setup popup. The default voice path uses free local STT (`parakeet:v3`) and does not require a paid API key. Cloud planners are optional.
 
 ## What you get
 
@@ -10,12 +10,63 @@ SaiVa follows DeskDive’s resident-daemon structure and aims at an OpenAI Skydi
 - Voice-first HUD pill: `Idle` / `Listening` / `Thinking` / `Acting` / `Confirm` / `Paused`
 - Free local STT by default (`parakeet:v3`), with optional loopback `whisper.cpp` / `faster-whisper`
 - Free Windows TTS through SAPI, interrupted immediately when you speak
-- Five execution modes: dry-run, Background, Drive, Guide, Confirm-all
+- Five execution modes: `dry_run`, `background`, `drive`, `guide`, `confirm_all`
 - Local Confirm cards that only a physical HUD click can approve
+- Native Win32 LLM setup popup for OpenAI, OpenRouter, Groq, DeepSeek, or a custom OpenAI-compatible endpoint
+- Optional voice authorization (`SAIVA_VOICE_AUTH=1`) with owner / guest / read-only roles
+
+## Documentation
+
+| Document | Audience |
+| --- | --- |
+| [docs/user-guide.md](docs/user-guide.md) | People installing and using SaiVa on Windows 11 |
+| [docs/runbook.md](docs/runbook.md) | Operators and developers: build, CI, paths, env vars, troubleshooting |
+| [docs/production-readiness.md](docs/production-readiness.md) | Hardening already in-tree and remaining public-GA prerequisites |
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | State machine, IPC, safety invariants, Windows API choices |
+
+## Prerequisites
+
+Windows 11 is the supported desktop target. Linux builds compile against fakes for development and CI.
+
+- Windows 11
+- Microphone access when Windows prompts
+- For local STT: `saiva models download parakeet:v3` and a loadable `onnxruntime.dll` (`ORT_DYLIB_PATH`, next to `saiva.exe`, or under `%USERPROFILE%\.saiva\runtime`)
+- Optional cloud planner key, entered in the setup popup or via the provider environment variable
+
+To build from source:
+
+- Rust stable with the MSVC toolchain (`stable-x86_64-pc-windows-msvc`)
+- Visual Studio Build Tools with the C++ workload
 
 ## Quick start
 
-Linux / development:
+### Packaged Windows install
+
+From an extracted release ZIP:
+
+```powershell
+powershell -File .\Install-SaiVa.ps1 -StartMenuShortcut
+& "$env:LOCALAPPDATA\SaiVa\saiva.exe" models download parakeet:v3
+powershell -File "$env:LOCALAPPDATA\SaiVa\Launch-SaiVa.ps1"
+```
+
+On first interactive daemon start, if no usable LLM provider or API key is configured, SaiVa opens the native **Configure LLM Provider** popup. You can reopen it later from the tray menu (**Configure LLM Provider…**) or with `saiva setup`.
+
+### Build from source (Windows 11, PowerShell)
+
+```powershell
+rustup default stable-x86_64-pc-windows-msvc
+cargo build --release -p saiva-cli
+Copy-Item C:\path\to\onnxruntime.dll .\target\release\onnxruntime.dll
+# or: $env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"
+.\target\release\saiva.exe models download parakeet:v3
+.\target\release\saiva.exe setup
+.\target\release\saiva.exe daemon --mode drive
+.\target\release\saiva.exe status --json
+.\target\release\saiva.exe listen
+```
+
+### Linux / development
 
 ```bash
 cargo build --release -p saiva-cli
@@ -26,40 +77,29 @@ cargo build --release -p saiva-cli
 ./target/release/saiva run --text "scroll down"
 ```
 
-Windows 11 (PowerShell), from a checkout of this repo:
+`saiva setup` is Windows-only. On other targets it exits with a clear error.
 
-```powershell
-# 1. Install Rust stable (MSVC) and Visual Studio Build Tools with the C++ workload.
-# 2. Download the official ONNX Runtime CPU package and keep onnxruntime.dll:
-#    https://github.com/microsoft/onnxruntime/releases
-rustup default stable-x86_64-pc-windows-msvc
-cargo build --release -p saiva-cli
-Copy-Item C:\path\to\onnxruntime.dll .\target\release\onnxruntime.dll
-# or: $env:ORT_DYLIB_PATH = "C:\path\to\onnxruntime.dll"
-.\target\release\saiva.exe models download parakeet:v3
-.\target\release\saiva.exe daemon --mode drive
-.\target\release\saiva.exe status --json
-.\target\release\saiva.exe listen
-```
+## Supported LLM providers
 
-The daemon opens a layered HUD pill, starts continuous WASAPI capture, and uses Windows.Graphics.Capture plus UI Automation. Allow microphone access if Windows prompts. If `parakeet:v3` is not downloaded yet, transcription reports `saiva models download parakeet:v3` and then tries loopback STT on `127.0.0.1` / `::1`.
+| Provider | Default model | Default base URL | Key env var | Credential name |
+| --- | --- | --- | --- | --- |
+| OpenAI | `gpt-4o-mini` | `https://api.openai.com/v1` | `OPENAI_API_KEY` | `saiva/openai` |
+| OpenRouter | `openai/gpt-4o-mini` | `https://openrouter.ai/api/v1` | `OPENROUTER_API_KEY` | `saiva/openrouter` |
+| Groq | `llama-3.3-70b-versatile` | `https://api.groq.com/openai/v1` | `GROQ_API_KEY` | `saiva/groq` |
+| DeepSeek | `deepseek-chat` | `https://api.deepseek.com` | `DEEPSEEK_API_KEY` | `saiva/deepseek` |
+| Custom OpenAI-compatible | `gpt-4o-mini` | required | `OPENAI_API_KEY` | `saiva/custom` |
 
-Native STT needs the downloaded SHA-256-verified model files and a loadable ONNX Runtime library. If the model is missing, SaiVa asks you to run `saiva models download` and then tries loopback STT on `127.0.0.1` / `::1`.
+API keys are stored in Windows Credential Manager. `%USERPROFILE%\.saiva\config.toml` (or `SAIVA_CONFIG`) keeps only non-secret metadata. The setup popup does not write Windows User environment variables.
 
-On first daemon start, SaiVa speaks a local onboarding prompt and enters **Listening**. No paid API key is required for the default voice path.
+Default STT remains `parakeet:v3` even when a planner key is present. OpenAI transcription is opt-in through `SAIVA_STT` or `routing.speech` / `voice.stt`.
 
-On Windows, run `saiva setup` (or choose **Configure LLM Provider…** from the tray) to pick OpenAI, OpenRouter, Groq, DeepSeek, or a custom OpenAI-compatible endpoint. The API key is stored in Windows Credential Manager; `~/.saiva/config.toml` keeps only non-secret metadata.
+## First-run behavior
 
-Optional loopback STT (whisper.cpp or faster-whisper on the same machine):
+On first daemon start, SaiVa speaks a local onboarding prompt and waits for speech:
 
-```toml
-[voice]
-local_only = true
-stt = "whisper-local"
-loopback_url = "http://127.0.0.1:8178/v1"
-```
+> SaiVa is ready. Speak a command — try “scroll down”. Voice stays local by default; no paid API key is required.
 
-The loopback client accepts only `127.0.0.1` and `::1`, refuses redirects and proxies, and needs no key.
+The LLM setup popup is skipped when `CI` or `SAIVA_NO_SETUP` is set, when `SAIVA_STT=fixture`, when `SAIVA_BRAIN=fake:demo`, when config already contains an explicit `fake:demo` brain, or when a provider env var or saved credential already exists.
 
 ## Workspace
 
@@ -67,20 +107,19 @@ The loopback client accepts only `127.0.0.1` and `::1`, refuses redirects and pr
 | --- | --- |
 | `saiva-protocol` | Command grammar, streaming parser, IPC envelopes |
 | `saiva-core` | Session, HUD pill, VoiceGate, safety, execution modes |
-| `saiva-brain` | Five-role router, free-first STT, streaming dispatcher |
-| `saiva-windows` | Win32/WinRT backends (fakes on Linux) |
+| `saiva-brain` | Five-role router, free-first STT, streaming dispatcher, LLM setup logic |
+| `saiva-windows` | Win32/WinRT backends (fakes on Linux), tray, Credential Manager, setup dialog |
 | `saiva-daemon` | Resident owner, DesktopClaim, named-pipe / Unix IPC |
-| `saiva-cli` | `saiva` binary: daemon, run, TUI, MCP, ACP, models |
-
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, IPC protocol, safety invariants, and Windows API choices. Production packaging, remaining GA prerequisites, and the live verification checklist are in [docs/production-readiness.md](docs/production-readiness.md).
+| `saiva-cli` | `saiva` binary: daemon, run, setup, TUI, MCP, ACP, models, voice |
 
 ## Safety
 
 - Only `Origin::LocalPhysical` can approve a Confirm card
 - Password fields are excluded from the accessibility tree
 - Private capture fails closed if the target app window is missing
-- Physical keyboard/mouse input pauses Drive; Esc twice hard-stops and releases held keys
+- Physical keyboard/mouse input pauses Drive; Esc twice within 1 second hard-stops and releases held keys
 - Wake-word mode forces local-only STT and refuses cloud transcription
+- HUD windows use `WDA_EXCLUDEFROMCAPTURE`
 
 ## License
 
