@@ -12,7 +12,7 @@ use crate::policy::PolicyDecisionKind;
 use crate::safety::{SafetyDecision, CALM_GUARD_MS};
 use crate::session::{Session, SessionState};
 use crate::takeover::{TakeoverAction, TakeoverEvent};
-use crate::traits::DesktopBackends;
+use crate::traits::{ConfirmDecision, DesktopBackends};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ExecOutcome {
@@ -36,6 +36,41 @@ pub fn execute_command(
     backends: &mut DesktopBackends,
     cmd: &Command,
     origin: Origin,
+) -> Result<ExecReport, CoreError> {
+    execute_with_decision(session, backends, cmd, origin, None)
+}
+
+/// Run the pending command when the caller has already taken the Confirm
+/// decision off the HUD (`poll_confirm` hands it out only once).
+pub fn execute_confirmed(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    cmd: &Command,
+    decision: (ConfirmDecision, Origin),
+) -> Result<ExecReport, CoreError> {
+    execute_with_decision(session, backends, cmd, decision.1, Some(decision))
+}
+
+/// Name and role of the element a `#N` action points at.
+fn element_identity(backends: &DesktopBackends, cmd: &Command) -> Option<(String, String)> {
+    let (Command::ClickElement { id, .. }
+    | Command::PressElement { id }
+    | Command::TypeElement { id, .. }) = cmd
+    else {
+        return None;
+    };
+    backends
+        .accessibility
+        .node(*id)
+        .map(|n| (n.name.clone(), n.role.clone()))
+}
+
+fn execute_with_decision(
+    session: &mut Session,
+    backends: &mut DesktopBackends,
+    cmd: &Command,
+    origin: Origin,
+    decision: Option<(ConfirmDecision, Origin)>,
 ) -> Result<ExecReport, CoreError> {
     // Defensive: drop ASR sentence punctuation from open targets ("notepad.").
     let cleaned_open;
@@ -63,6 +98,16 @@ pub fn execute_command(
     let policy_eval = session
         .policy
         .evaluate(active_app.as_deref(), active_title.as_deref());
+    // `press #N` / `type #N` act on a freshly walked tree, so walk it before the
+    // safety check: `#N` must name the same node for the check and the action.
+    if policy_eval.decision != PolicyDecisionKind::Block
+        && matches!(
+            cmd,
+            Command::PressElement { .. } | Command::TypeElement { .. }
+        )
+    {
+        let _ = backends.accessibility.refresh();
+    }
     let focused = session
         .focused_id
         .and_then(|id| backends.accessibility.node(id).cloned());
@@ -126,6 +171,7 @@ pub fn execute_command(
             if session.gate.pending_confirm.is_none() {
                 session.gate.pending_confirm = Some(cmd.summary());
                 session.pending_command = Some(cmd.clone());
+                session.pending_target = element_identity(backends, cmd);
                 session.state = SessionState::Confirming;
                 backends.hud.show_pill(session.hud_pill())?;
                 if session.gesture_config.visual_controls {
@@ -148,9 +194,19 @@ pub fn execute_command(
     }
 
     if session.state == SessionState::Confirming {
-        if let Some((decision, confirm_origin)) = backends.hud.poll_confirm() {
+        let decision = decision.or_else(|| backends.hud.poll_confirm());
+        if let Some((decision, confirm_origin)) = decision {
             match (decision, confirm_origin.can_approve_confirm()) {
-                (crate::ConfirmDecision::ApprovedPhysical, true) => {
+                (ConfirmDecision::ApprovedPhysical, true) => {
+                    if session.pending_target != element_identity(backends, cmd) {
+                        session.cancel_confirm();
+                        if session.gesture_config.visual_controls {
+                            backends.hud.show_action_fx(&ActionFx::Clear)?;
+                        }
+                        return Err(CoreError::Backend(
+                            "element changed since Confirm; nothing was done".into(),
+                        ));
+                    }
                     session
                         .gate
                         .approve(confirm_origin)
@@ -617,7 +673,10 @@ fn act(
             });
         }
         Command::PressElement { id } => {
-            let _ = backends.accessibility.refresh();
+            // Never let the backend re-walk and act on a node safety has not seen.
+            if backends.accessibility.node(*id).is_none() {
+                return Err(CoreError::MissingElement(*id));
+            }
             backends.accessibility.press(*id)?;
         }
         Command::TypeElement { id, text } => {
@@ -626,7 +685,9 @@ fn act(
                     label: "Typing…".into(),
                 })?;
             }
-            let _ = backends.accessibility.refresh();
+            if backends.accessibility.node(*id).is_none() {
+                return Err(CoreError::MissingElement(*id));
+            }
             backends.accessibility.set_value(*id, text)?;
         }
         Command::FocusElement { id } => {

@@ -50,7 +50,7 @@ pub use uia_rank::{
     READBACK_CONFIRMED, READBACK_MISMATCH, READBACK_PASSWORD,
 };
 pub use error::CoreError;
-pub use executor::{execute_command, ExecOutcome, ExecReport};
+pub use executor::{execute_command, execute_confirmed, ExecOutcome, ExecReport};
 pub use fake::{
     FakeAccessibility, FakeAudio, FakeCapture, FakeCredentials, FakeDesktop, FakeHud, FakeInput,
     FakeTakeover,

@@ -3,7 +3,8 @@ use saiva_brain::{
     VoicePipeline, VoiceprintStore,
 };
 use saiva_core::{
-    execute_command, ActionFx, AppPolicyEngine, AuditEntry, AuditEventType, AuditLogger,
+    execute_command, execute_confirmed, ActionFx, AppPolicyEngine, AuditEntry, AuditEventType,
+    AuditLogger,
     AuditOutcome, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig, HudPill, Session,
     SessionState, TakeoverAction, ONBOARDING_PROMPT,
 };
@@ -617,12 +618,18 @@ impl Owner {
                     && origin.can_approve_confirm()
                 {
                     if let Some(cmd) = self.session.pending_command.clone() {
-                        let _ = execute_command(
+                        if let Err(err) = execute_confirmed(
                             &mut self.session,
                             &mut self.backends,
                             &cmd,
-                            Origin::LocalPhysical,
-                        );
+                            (decision, origin),
+                        ) {
+                            let _ = self.backends.hud.show_status(&err.to_string());
+                        }
+                    }
+                    // A refused or failed run must not leave the pill stuck on Confirm.
+                    if self.session.state == SessionState::Confirming {
+                        self.session.cancel_confirm();
                     }
                     self.session.finish_turn();
                 } else {

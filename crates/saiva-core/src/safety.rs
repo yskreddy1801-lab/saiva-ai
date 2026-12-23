@@ -32,7 +32,14 @@ impl SafetyGate {
             };
         }
         if let Some(node) = focused {
-            if node.is_password && matches!(cmd, Command::Type { .. } | Command::TypeElement { .. })
+            if node.is_password
+                && matches!(
+                    cmd,
+                    Command::Type { .. }
+                        | Command::TypeElement { .. }
+                        | Command::ClickElement { .. }
+                        | Command::PressElement { .. }
+                )
             {
                 return SafetyDecision::Deny {
                     reason: "password fields are excluded".into(),
@@ -141,14 +148,20 @@ pub fn hit_test_node(nodes: &[AccessibilityNode], x: i32, y: i32) -> Option<&Acc
 }
 
 /// Resolve the UIA node most relevant to `cmd` for safety/risky-action checks.
-/// For coordinate clicks, hit-test `nodes` at `(x, y)` first and fall back to `focused`.
+/// Coordinate clicks hit-test `nodes` at `(x, y)`; `#N` actions look up node `N`.
+/// Both fall back to `focused` when nothing matches.
 pub fn target_node_for_command<'a>(
     cmd: &Command,
     focused: Option<&'a AccessibilityNode>,
     nodes: &'a [AccessibilityNode],
 ) -> Option<&'a AccessibilityNode> {
     match cmd {
-        Command::Click { x, y, .. } => hit_test_node(nodes, *x, *y).or(focused),
+        Command::Click { x, y, .. } | Command::Double { x, y } => {
+            hit_test_node(nodes, *x, *y).or(focused)
+        }
+        Command::ClickElement { id, .. }
+        | Command::PressElement { id }
+        | Command::TypeElement { id, .. } => nodes.iter().find(|n| n.id == *id).or(focused),
         _ => focused,
     }
 }
@@ -337,5 +350,106 @@ mod tests {
             gate.evaluate(&click_cancel, ExecutionMode::Drive, Origin::Model, hit_safe),
             SafetyDecision::Allow
         );
+    }
+
+
+    fn named(id: u32, name: &str, is_password: bool) -> AccessibilityNode {
+        AccessibilityNode {
+            id,
+            name: name.into(),
+            role: "button".into(),
+            bounds: (0, 0, 10, 10),
+            is_password,
+            enabled: true,
+        }
+    }
+
+    fn element_nodes() -> Vec<AccessibilityNode> {
+        vec![
+            named(1, "Search", false),
+            named(2, "Secret", true),
+            named(3, "Delete", false),
+            named(4, "Send", false),
+            named(5, "Cancel", false),
+        ]
+    }
+
+    fn decide(cmd: &Command, focused_id: u32) -> SafetyDecision {
+        let nodes = element_nodes();
+        let focused = nodes.iter().find(|n| n.id == focused_id);
+        let target = target_node_for_command(cmd, focused, &nodes);
+        SafetyGate::default().evaluate(cmd, ExecutionMode::Drive, Origin::Model, target)
+    }
+
+    fn click_id(id: u32) -> Command {
+        Command::ClickElement {
+            id,
+            button: MouseButton::Left,
+            count: 1,
+        }
+    }
+
+    #[test]
+    fn click_element_on_destructive_label_confirms_when_focus_is_benign() {
+        assert!(matches!(
+            decide(&click_id(3), 1),
+            SafetyDecision::Confirm { .. }
+        ));
+    }
+
+    #[test]
+    fn press_element_on_destructive_label_confirms() {
+        assert!(matches!(
+            decide(&Command::PressElement { id: 4 }, 1),
+            SafetyDecision::Confirm { .. }
+        ));
+    }
+
+    #[test]
+    fn click_element_on_safe_button_ignores_destructive_or_password_focus() {
+        assert_eq!(decide(&click_id(1), 3), SafetyDecision::Allow);
+        assert_eq!(decide(&click_id(5), 2), SafetyDecision::Allow);
+    }
+
+    #[test]
+    fn type_element_on_password_node_is_denied_when_focus_is_not() {
+        let cmd = Command::TypeElement {
+            id: 2,
+            text: "x".into(),
+        };
+        assert!(matches!(decide(&cmd, 1), SafetyDecision::Deny { .. }));
+    }
+
+    #[test]
+    fn unknown_element_id_falls_back_to_focused() {
+        let nodes = element_nodes();
+        let hit = target_node_for_command(&click_id(99), Some(&nodes[2]), &nodes);
+        assert_eq!(hit.map(|n| n.id), Some(3));
+        assert!(matches!(
+            decide(&click_id(99), 3),
+            SafetyDecision::Confirm { .. }
+        ));
+    }
+
+    #[test]
+    fn guest_is_denied_click_element_on_destructive_label() {
+        let nodes = element_nodes();
+        let cmd = click_id(3);
+        let target = target_node_for_command(&cmd, Some(&nodes[0]), &nodes);
+        let guest = ActiveSpeaker {
+            id: "visitor".into(),
+            name: "visitor".into(),
+            role: SpeakerRole::Guest,
+        };
+        assert!(matches!(
+            SafetyGate::default().evaluate_with_speaker(
+                &cmd,
+                ExecutionMode::Drive,
+                Origin::Model,
+                target,
+                Some(&guest),
+            ),
+            SafetyDecision::Deny { .. }
+        ));
     }
 }

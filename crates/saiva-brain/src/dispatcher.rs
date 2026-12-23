@@ -1250,6 +1250,23 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn batch_stops_on_destructive_element_click() {
+        let fake = saiva_core::FakeDesktop::default();
+        let input = fake.input.log.clone();
+        let mut session = Session::new(ExecutionMode::Drive);
+        let (result, log) = run_batch(
+            fake,
+            &mut session,
+            "click #3\ntype \"hello\"\npress enter\n",
+        )
+        .await;
+        assert!(result.interrupted, "{result:?}");
+        assert_eq!(log.reports.len(), 1);
+        assert_eq!(log.reports[0].outcome, ExecOutcome::WaitingConfirm);
+        assert!(input.lock().unwrap().is_empty());
+    }
+
+    #[tokio::test]
     async fn batch_halts_when_readback_does_not_show_the_text() {
         let mut fake = saiva_core::FakeDesktop::default();
         fake.accessibility.field_value = Some(saiva_core::FieldValue::Text("other".into()));

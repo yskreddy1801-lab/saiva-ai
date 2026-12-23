@@ -80,6 +80,8 @@ pub struct Session {
     pub onboarding: bool,
     pub last_transcript: Option<String>,
     pub pending_command: Option<saiva_protocol::Command>,
+    /// Name and role of the `#N` element the user was asked to Confirm.
+    pub pending_target: Option<(String, String)>,
     /// Window state the current plan was made against (see action preflight).
     pub observation: Option<crate::WindowObservation>,
     pub memory: VecDeque<TurnMemory>,
@@ -112,6 +114,7 @@ impl Session {
             onboarding: false,
             last_transcript: None,
             pending_command: None,
+            pending_target: None,
             observation: None,
             memory: VecDeque::new(),
             voice_active: false,

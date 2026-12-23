@@ -224,6 +224,7 @@ fn click_element_resolves_to_exact_uia_center_and_blocks_password() {
             bounds: (400, 300, 200, 32),
         },
     ];
+    let hud = fake.hud_handle.clone();
     let (mut backends, log) = backends_from(fake);
     let mut session = Session::new(ExecutionMode::Drive);
 
@@ -232,6 +233,10 @@ fn click_element_resolves_to_exact_uia_center_and_blocks_password() {
         button: MouseButton::Left,
         count: 1,
     };
+    let held = execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
+    assert_eq!(held.outcome, ExecOutcome::WaitingConfirm);
+    assert!(log.lock().unwrap().is_empty());
+    hud.approve_physical();
     let rep = execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
     assert_eq!(rep.outcome, ExecOutcome::Executed);
     assert!(rep.detail.contains("(1042,198)"), "got: {}", rep.detail);
@@ -245,4 +250,46 @@ fn click_element_resolves_to_exact_uia_center_and_blocks_password() {
     };
     let err = execute_command(&mut session, &mut backends, &pw_cmd, Origin::Model).unwrap_err();
     assert!(matches!(err, CoreError::PasswordExcluded));
+}
+
+#[test]
+fn taken_confirm_decision_runs_the_pending_element_press() {
+    let fake = FakeDesktop::default();
+    let actions = fake.accessibility.actions.clone();
+    let mut backends = fake.into_backends();
+    let mut session = Session::new(ExecutionMode::Drive);
+    let cmd = Command::PressElement { id: 3 };
+    let held = execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
+    assert_eq!(held.outcome, ExecOutcome::WaitingConfirm);
+    assert!(actions.lock().unwrap().is_empty());
+
+    let pending = session.pending_command.clone().unwrap();
+    let decision = (
+        saiva_core::ConfirmDecision::ApprovedPhysical,
+        Origin::LocalPhysical,
+    );
+    let done = saiva_core::execute_confirmed(&mut session, &mut backends, &pending, decision);
+    assert_eq!(done.unwrap().outcome, ExecOutcome::Executed);
+    assert_eq!(actions.lock().unwrap().as_slice(), ["press #3"]);
+}
+
+#[test]
+fn confirm_is_dropped_when_the_element_behind_the_id_changes() {
+    let mut backends = FakeDesktop::default().into_backends();
+    let mut session = Session::new(ExecutionMode::Drive);
+    let cmd = Command::PressElement { id: 3 };
+    execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
+
+    let mut changed = FakeDesktop::default().accessibility;
+    changed.nodes[2].name = "Delete account".into();
+    let actions = changed.actions.clone();
+    backends.accessibility = Box::new(changed);
+    let decision = (
+        saiva_core::ConfirmDecision::ApprovedPhysical,
+        Origin::LocalPhysical,
+    );
+    let res = saiva_core::execute_confirmed(&mut session, &mut backends, &cmd, decision);
+    assert!(res.is_err());
+    assert!(session.pending_command.is_none());
+    assert!(actions.lock().unwrap().is_empty());
 }
