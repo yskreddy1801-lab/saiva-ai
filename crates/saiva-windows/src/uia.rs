@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 
 use saiva_core::{
     index_visible_nodes, is_interactive_som_role, rank_and_prune, require_actionable_node,
-    AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker, FieldValue, RankSignals,
-    UiaPattern, MAX_RANKED_UIA_NODES,
+    uia_deadline_error, AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker,
+    FieldValue, RankSignals, UiaPattern, MAX_RANKED_UIA_NODES,
 };
 use windows::core::BOOL;
 use windows::core::BSTR;
@@ -52,6 +52,9 @@ const UIA_BUDGET: Duration = Duration::from_millis(600);
 /// Hard limit on a tree walk; a hung app must not stall the voice loop.
 const WALK_DEADLINE: Duration = Duration::from_millis(1300);
 const READBACK_DEADLINE: Duration = Duration::from_millis(400);
+/// Direct COM actions (`press` / `set_value` / `focus`) share the walk worker
+/// so a hung target cannot stall the executor. Same pile-up rules as walks.
+const ACTION_DEADLINE: Duration = Duration::from_millis(1500);
 
 /// UIA interface pointers created in the MTA may cross MTA threads.
 struct Agile<T>(T);
@@ -61,6 +64,9 @@ enum Job {
     Walk(isize),
     /// Value of an element, or of the focused element.
     Value(Option<Agile<IUIAutomationElement>>),
+    Press(Agile<IUIAutomationElement>),
+    SetValue(Agile<IUIAutomationElement>, String),
+    Focus(Agile<IUIAutomationElement>),
 }
 
 type Walked = (Vec<AccessibilityNode>, Agile<Vec<IUIAutomationElement>>);
@@ -68,6 +74,7 @@ type Walked = (Vec<AccessibilityNode>, Agile<Vec<IUIAutomationElement>>);
 enum Reply {
     Walk(Result<Walked, CoreError>),
     Value(Option<FieldValue>),
+    Action(Result<(), CoreError>),
 }
 
 pub struct WindowsUia {
@@ -100,6 +107,11 @@ impl WindowsUia {
                         .as_ref()
                         .and_then(|a| field_value(a, element.map(|e| e.0))),
                 ),
+                Job::Press(element) => Reply::Action(unsafe { invoke_press(&element.0) }),
+                Job::SetValue(element, text) => {
+                    Reply::Action(unsafe { set_element_value(&element.0, &text) })
+                }
+                Job::Focus(element) => Reply::Action(unsafe { focus_element(&element.0) }),
             },
         );
         Self {
@@ -107,6 +119,16 @@ impl WindowsUia {
             elements: Vec::new(),
             cache_hwnd: 0,
             worker,
+        }
+    }
+
+    fn run_action(&self, op: &str, job: Job) -> Result<(), CoreError> {
+        match self.worker.call(job, ACTION_DEADLINE) {
+            Ok(Reply::Action(result)) => result,
+            Ok(_) => Err(CoreError::Backend(format!(
+                "UIA {op} returned an unexpected worker reply"
+            ))),
+            Err(err) => Err(uia_deadline_error(op, err)),
         }
     }
 
@@ -188,7 +210,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe { invoke_press(&element) }
+        self.run_action("press", Job::Press(Agile(element)))
     }
 
     fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError> {
@@ -201,16 +223,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe {
-            let pattern: IUIAutomationValuePattern = element
-                .GetCachedPatternAs(UIA_ValuePatternId)
-                .or_else(|_| element.GetCurrentPatternAs(UIA_ValuePatternId))
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-            pattern
-                .SetValue(&BSTR::from(text))
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-        }
-        Ok(())
+        self.run_action("set_value", Job::SetValue(Agile(element), text.to_string()))
     }
 
     fn focus(&mut self, id: u32) -> Result<(), CoreError> {
@@ -223,12 +236,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe {
-            element
-                .SetFocus()
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-        }
-        Ok(())
+        self.run_action("focus", Job::Focus(Agile(element)))
     }
 
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
@@ -630,6 +638,23 @@ unsafe fn collect_non_password(
             sibling = next;
         }
     }
+    Ok(())
+}
+
+unsafe fn set_element_value(element: &IUIAutomationElement, text: &str) -> Result<(), CoreError> {
+    let pattern: IUIAutomationValuePattern = unsafe {
+        element
+            .GetCachedPatternAs(UIA_ValuePatternId)
+            .or_else(|_| element.GetCurrentPatternAs(UIA_ValuePatternId))
+            .map_err(|e| CoreError::Backend(e.to_string()))?
+    };
+    unsafe { pattern.SetValue(&BSTR::from(text)) }
+        .map_err(|e| CoreError::Backend(e.to_string()))?;
+    Ok(())
+}
+
+unsafe fn focus_element(element: &IUIAutomationElement) -> Result<(), CoreError> {
+    unsafe { element.SetFocus() }.map_err(|e| CoreError::Backend(e.to_string()))?;
     Ok(())
 }
 

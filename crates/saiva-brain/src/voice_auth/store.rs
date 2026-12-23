@@ -278,7 +278,7 @@ impl VoiceprintStore {
 /// the centroid is recomputed from the consistent samples. A noise sample can
 /// otherwise match background noise or other voices and inflate impostor
 /// scores, while dragging the stored centroid away from the owner.
-fn profile_score(profile: &SpeakerProfile, embedding: &[f32]) -> f32 {
+pub(crate) fn profile_score(profile: &SpeakerProfile, embedding: &[f32]) -> f32 {
     let samples: Vec<Vec<f32>> = profile
         .embeddings
         .iter()

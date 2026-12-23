@@ -1,5 +1,6 @@
 mod audio_prep;
 mod embedder;
+mod score;
 mod store;
 
 use std::path::{Path, PathBuf};
@@ -11,13 +12,16 @@ use serde::{Deserialize, Serialize};
 use crate::error::BrainError;
 
 pub use audio_prep::{
-    consistent_enrollment_indices, speech_activity, trim_silence, SpeechActivity,
-    ENROLL_CONSISTENCY_MIN,
+    consistent_enrollment_indices, extract_voiced_pcm, prepare_speaker_pcm, remove_dc,
+    speaker_embed_windows, speech_activity, trim_silence, SpeechActivity, ENROLL_CONSISTENCY_MIN,
 };
 #[cfg(feature = "native-stt")]
 pub use embedder::OnnxSpeakerEmbedder;
 pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
+pub use score::{embed_speaker_utterance, embedding_stats, score_against_store, VoiceScoreReport};
 pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintMatch, VoiceprintStore};
+
+pub(crate) use store::profile_score as store_score;
 
 /// Default ONNX cosine threshold. Calibrated on real microphone audio from the
 /// enrolled owner: short (~1 s) quiet-mic attempts on 21 Dec scored 0.29-0.48
@@ -426,10 +430,9 @@ impl VoiceAuthMiddleware {
 
         let backend_name = embedder.name();
         let backend_ver = embedder.version();
-        // Embed only the speech span: leading/trailing silence and background
-        // hiss dilute the speaker embedding and depress same-speaker scores.
-        let speech_pcm = audio_prep::trim_silence(pcm16);
-        let emb = match embedder.embed(&speech_pcm) {
+        // Shared prep (DC, trim, voiced frames) plus multi-window averaging on
+        // long utterances. Threshold is unchanged.
+        let emb = match score::embed_speaker_utterance(&mut **embedder, pcm16) {
             Ok(e) => e,
             Err(err) => {
                 self.last_verified = None;
@@ -717,7 +720,7 @@ fn dump_rejected_audio(pcm16: &[i16], decision: &VoiceAuthDecision, backend: Opt
         crate::stt::pcm16_to_wav(pcm16, 16_000),
     );
     let activity = audio_prep::speech_activity(pcm16);
-    let trimmed = audio_prep::trim_silence(pcm16);
+    let trimmed = audio_prep::prepare_speaker_pcm(pcm16);
     let peak = pcm16.iter().map(|&s| i32::from(s).abs()).max().unwrap_or(0);
     let score = best_similarity
         .map(|s| format!("{s:.3}"))

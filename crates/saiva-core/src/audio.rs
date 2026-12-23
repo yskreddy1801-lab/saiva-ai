@@ -43,6 +43,30 @@ pub fn to_voice_gate_pcm(interleaved: &[i16], channels: u16, src_hz: u32) -> Vec
     resample_mono_i16(&mono, src_hz, crate::SAMPLE_RATE_HZ)
 }
 
+/// Live-mic / PTT capture is capped so a stalled consumer cannot grow RAM
+/// without bound. Oldest samples are dropped first.
+pub const MAX_CAPTURE_SAMPLES: usize = 16_000 * 8;
+/// Push-to-talk recordings keep at most 60 s of 16 kHz PCM.
+pub const MAX_PTT_SAMPLES: usize = 16_000 * 60;
+
+/// Append `extra` to `buf`, dropping the oldest samples when `max` is exceeded.
+pub fn extend_bounded_pcm(buf: &mut Vec<i16>, extra: &[i16], max: usize) {
+    if max == 0 {
+        buf.clear();
+        return;
+    }
+    if extra.len() >= max {
+        buf.clear();
+        buf.extend_from_slice(&extra[extra.len() - max..]);
+        return;
+    }
+    let overflow = buf.len().saturating_add(extra.len()).saturating_sub(max);
+    if overflow > 0 {
+        buf.drain(..overflow.min(buf.len()));
+    }
+    buf.extend_from_slice(extra);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -69,5 +93,20 @@ mod tests {
         assert!(events
             .iter()
             .any(|e| matches!(e, VoiceGateEvent::SpeechStarted)));
+    }
+
+    #[test]
+    fn bounded_pcm_drops_oldest_samples_when_over_cap() {
+        let mut buf = vec![1i16, 2, 3, 4];
+        extend_bounded_pcm(&mut buf, &[5, 6, 7], 5);
+        assert_eq!(buf, vec![3, 4, 5, 6, 7]);
+        extend_bounded_pcm(&mut buf, &[8, 9, 10, 11, 12, 13], 4);
+        assert_eq!(buf, vec![10, 11, 12, 13]);
+        extend_bounded_pcm(&mut buf, &[1], 0);
+        assert!(buf.is_empty());
+        const {
+            assert!(MAX_CAPTURE_SAMPLES == 16_000 * 8);
+            assert!(MAX_PTT_SAMPLES == 16_000 * 60);
+        }
     }
 }

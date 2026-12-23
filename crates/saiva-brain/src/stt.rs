@@ -141,11 +141,7 @@ impl LoopbackStt {
         if !is_loopback_url(&base_url) {
             return Err(BrainError::NonLoopback(base_url));
         }
-        let client = reqwest::Client::builder()
-            .no_proxy()
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        let client = crate::http::stt_client(false, true)?;
         Ok(Self { base_url, client })
     }
 
@@ -170,11 +166,7 @@ impl GroqWhisper {
                 "Groq Whisper needs GROQ_API_KEY; local STT is the default".into(),
             ));
         }
-        let client = reqwest::Client::builder()
-            .https_only(true)
-            .redirect(reqwest::redirect::Policy::none())
-            .build()
-            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        let client = crate::http::stt_client(true, false)?;
         Ok(Self {
             client,
             api_key,
@@ -200,22 +192,28 @@ async fn post_transcriptions(
     auth: Option<(&str, &str)>,
 ) -> Result<String, BrainError> {
     let url = format!("{}/audio/transcriptions", base_url.trim_end_matches('/'));
-    let part = reqwest::multipart::Part::bytes(wav.to_vec())
-        .file_name("speech.wav")
-        .mime_str("audio/wav")
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
-    let model = auth.map(|(_, model)| model).unwrap_or("whisper-1");
-    let form = reqwest::multipart::Form::new()
-        .text("model", model.to_string())
-        .part("file", part);
-    let mut req = client.post(&url).multipart(form);
-    if let Some((key, _)) = auth {
-        req = req.bearer_auth(key);
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let auth_owned = auth.map(|(k, m)| (k.to_string(), m.to_string()));
+    let wav_owned = wav.to_vec();
+    let resp = crate::http::send_with_retry(|| {
+        let part = reqwest::multipart::Part::bytes(wav_owned.clone())
+            .file_name("speech.wav")
+            .mime_str("audio/wav")
+            .expect("audio/wav is a valid mime type");
+        let model = auth_owned
+            .as_ref()
+            .map(|(_, model)| model.as_str())
+            .unwrap_or("whisper-1");
+        let form = reqwest::multipart::Form::new()
+            .text("model", model.to_string())
+            .part("file", part);
+        let mut req = client.post(&url).multipart(form);
+        if let Some((key, _)) = &auth_owned {
+            req = req.bearer_auth(key);
+        }
+        req
+    })
+    .await
+    .map_err(|e| BrainError::Provider(e.to_string()))?;
     if resp.status().is_redirection() {
         return Err(BrainError::Provider(
             "STT client refused an HTTP redirect".into(),
@@ -314,12 +312,7 @@ impl OpenAiStt {
                 "OpenAI STT needs OPENAI_API_KEY; local parakeet:v3 is the default".into(),
             ));
         }
-        let client = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(10))
-            .timeout(std::time::Duration::from_secs(30))
-            .build()
-            .map_err(|e| BrainError::Provider(e.to_string()))?;
+        let client = crate::http::stt_client(false, false)?;
         let model = model.into();
         let resolved_language = crate::config::resolve_openai_stt_language(language);
         // When an explicit prompt is configured, use it. In multilingual auto
@@ -436,42 +429,45 @@ impl OpenAiStt {
             "{}/audio/transcriptions",
             self.base_url.trim_end_matches('/')
         );
-        let part = reqwest::multipart::Part::bytes(wav.to_vec())
-            .file_name("speech.wav")
-            .mime_str("audio/wav")
-            .map_err(|e| BrainError::Provider(e.to_string()))?;
-        let mut form = reqwest::multipart::Form::new();
-        let mut saw_language = false;
-        for (k, v) in self.form_fields() {
-            if k == "model" {
-                if let Some(m) = model_override {
-                    form = form.text(k, m.to_string());
-                    continue;
+        let fields = self.form_fields();
+        let wav_owned = wav.to_vec();
+        let model_override = model_override.map(str::to_string);
+        let language_override = language_override.map(str::to_string);
+        let api_key = self.api_key.clone();
+        let client = self.client.clone();
+        let resp = crate::http::send_with_retry(|| {
+            let part = reqwest::multipart::Part::bytes(wav_owned.clone())
+                .file_name("speech.wav")
+                .mime_str("audio/wav")
+                .expect("audio/wav is a valid mime type");
+            let mut form = reqwest::multipart::Form::new();
+            let mut saw_language = false;
+            for (k, v) in &fields {
+                if *k == "model" {
+                    if let Some(m) = &model_override {
+                        form = form.text(*k, m.clone());
+                        continue;
+                    }
+                }
+                if *k == "language" {
+                    saw_language = true;
+                    if let Some(lang) = &language_override {
+                        form = form.text(*k, lang.clone());
+                        continue;
+                    }
+                }
+                form = form.text(*k, v.clone());
+            }
+            if !saw_language {
+                if let Some(lang) = &language_override {
+                    form = form.text("language", lang.clone());
                 }
             }
-            if k == "language" {
-                saw_language = true;
-                if let Some(lang) = language_override {
-                    form = form.text(k, lang.to_string());
-                    continue;
-                }
-            }
-            form = form.text(k, v);
-        }
-        if !saw_language {
-            if let Some(lang) = language_override {
-                form = form.text("language", lang.to_string());
-            }
-        }
-        form = form.part("file", part);
-        let resp = self
-            .client
-            .post(&url)
-            .bearer_auth(&self.api_key)
-            .multipart(form)
-            .send()
-            .await
-            .map_err(|e| BrainError::Provider(format!("OpenAI STT request failed: {e}")))?;
+            form = form.part("file", part);
+            client.post(&url).bearer_auth(&api_key).multipart(form)
+        })
+        .await
+        .map_err(|e| BrainError::Provider(format!("OpenAI STT request failed: {e}")))?;
         if resp.status().is_redirection() {
             return Err(BrainError::Provider(
                 "OpenAI STT client refused an HTTP redirect".into(),

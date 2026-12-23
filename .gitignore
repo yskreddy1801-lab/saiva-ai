@@ -9,3 +9,6 @@ saiva.toml
 /runs
 .env
 .env.*
+/dist
+*.zip
+SHA256SUMS.txt

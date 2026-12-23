@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use async_trait_placeholder::AsyncStream;
 use futures_util::stream::{self, StreamExt};
 use serde_json::json;
@@ -15,12 +13,7 @@ fn http_client() -> Result<reqwest::Client, BrainError> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(30))
-        .tcp_keepalive(Duration::from_secs(15))
-        .build()
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let client = crate::http::planner_client()?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
@@ -211,17 +204,20 @@ async fn openai_compat_stream(
     };
     let client = http_client()?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let mut req = client
-        .post(format!("{base}/chat/completions"))
-        .timeout(Duration::from_secs(60))
-        .json(&body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key.trim());
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
+    let url = format!("{base}/chat/completions");
+    let api_key = api_key.trim().to_string();
+    let resp = crate::http::send_with_retry(|| {
+        let mut req = client
+            .post(&url)
+            .timeout(crate::http::PLANNER_TIMEOUT)
+            .json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(&api_key);
+        }
+        req
+    })
+    .await
+    .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
@@ -804,14 +800,15 @@ async fn post_openai_responses(
     api_key: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, BrainError> {
-    let resp = client
-        .post("https://api.openai.com/v1/responses")
-        .timeout(Duration::from_secs(90))
-        .bearer_auth(api_key.trim())
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
+    let resp = crate::http::send_with_retry(|| {
+        client
+            .post("https://api.openai.com/v1/responses")
+            .timeout(crate::http::CUA_TIMEOUT)
+            .bearer_auth(api_key.trim())
+            .json(body)
+    })
+    .await
+    .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {

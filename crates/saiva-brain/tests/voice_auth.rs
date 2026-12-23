@@ -534,6 +534,56 @@ fn verify_trims_silence_padding_before_embedding() {
     assert!(auth.verify(&clip, Instant::now()).is_accepted());
 }
 
+#[test]
+fn long_utterance_windowed_embedding_stays_near_short_enrollment() {
+    let enroll = synth_voice(1600, 120.0, 750.0, 8000.0);
+    let mut long = Vec::new();
+    for i in 0..5 {
+        long.extend(synth_voice(1400, 120.0 + i as f32 * 0.4, 750.0, 7800.0));
+        long.extend(vec![0i16; 6_000]);
+    }
+    let mut embedder = SpectralSpeakerEmbedder::new();
+    let enrolled = saiva_brain::embed_speaker_utterance(&mut embedder, &enroll).unwrap();
+    let probe = saiva_brain::embed_speaker_utterance(&mut embedder, &long).unwrap();
+    let sim = cosine_similarity(&enrolled, &probe);
+    assert!(
+        sim > 0.80,
+        "windowed long utterance should stay close to enrollment, got {sim}"
+    );
+    assert!((DEFAULT_VOICE_AUTH_THRESHOLD - 0.27).abs() < 1e-6);
+    let prepared = saiva_brain::prepare_speaker_pcm(&long);
+    let windows = saiva_brain::speaker_embed_windows(&prepared);
+    assert!(windows.len() >= 2, "long clip should be windowed");
+}
+
+#[test]
+fn score_report_does_not_change_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = VoiceprintStore::new();
+    let mut embedder = SpectralSpeakerEmbedder::new();
+    let sample = synth_voice(1600, 121.0, 755.0, 8000.0);
+    let emb = saiva_brain::embed_speaker_utterance(&mut embedder, &sample).unwrap();
+    store
+        .enroll_with_meta(
+            "Sai",
+            SpeakerRole::Owner,
+            vec![emb],
+            Some("spectral"),
+            Some(2),
+        )
+        .unwrap();
+    let report = saiva_brain::score_against_store(
+        &mut embedder,
+        &store,
+        &sample,
+        DEFAULT_VOICE_AUTH_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(report.threshold, DEFAULT_VOICE_AUTH_THRESHOLD);
+    assert!(report.best_similarity.unwrap() > 0.9);
+    let _ = dir;
+}
+
 const DUMP_CHILD_ENV: &str = "SAIVA_TEST_REJECT_DUMP_CHILD";
 
 /// Runs the dump check in a separate child process so the process-wide

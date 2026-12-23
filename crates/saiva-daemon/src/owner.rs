@@ -28,6 +28,15 @@ pub struct Owner {
 
 impl Owner {
     pub fn start(mode: ExecutionMode) -> Result<Self, DaemonError> {
+        Self::start_with_backends(mode, desktop_backends())
+    }
+
+    /// Start the owner with explicit desktop backends. Tests inject fakes so
+    /// Confirm / HUD flows can run without a live Windows desktop.
+    pub fn start_with_backends(
+        mode: ExecutionMode,
+        backends: DesktopBackends,
+    ) -> Result<Self, DaemonError> {
         std::fs::create_dir_all(runtime_dir())?;
         let claim = DesktopClaim::acquire(lock_path())?;
         let cfg = AppConfig::load_effective();
@@ -50,7 +59,7 @@ impl Owner {
         }
         let mut owner = Self {
             session,
-            backends: desktop_backends(),
+            backends,
             plan,
             voice,
             stt_language,

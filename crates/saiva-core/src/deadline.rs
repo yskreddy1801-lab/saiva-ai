@@ -6,12 +6,27 @@ use std::sync::{mpsc, Arc};
 use std::thread;
 use std::time::Duration;
 
+use crate::CoreError;
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum DeadlineError {
     /// The worker is still stuck on an earlier request.
     Busy,
     Timeout,
     Dead,
+}
+
+/// Map a UIA worker deadline failure to a clear backend error. Never panics.
+pub fn uia_deadline_error(op: &str, err: DeadlineError) -> CoreError {
+    match err {
+        DeadlineError::Timeout => {
+            CoreError::Backend(format!("UIA {op} timed out; target app may be hung"))
+        }
+        DeadlineError::Busy => {
+            CoreError::Backend(format!("UIA {op} skipped: previous UIA call still running"))
+        }
+        DeadlineError::Dead => CoreError::Backend(format!("UIA {op} worker stopped")),
+    }
 }
 
 type Job<Req, Resp> = (Req, mpsc::Sender<Resp>);
@@ -87,5 +102,16 @@ mod tests {
         assert!(started.elapsed() < Duration::from_millis(350));
         thread::sleep(Duration::from_millis(600));
         assert_eq!(worker.call(1, Duration::from_secs(2)), Ok(1));
+    }
+
+    #[test]
+    fn uia_deadline_errors_are_explicit_and_non_panicking() {
+        let timeout = uia_deadline_error("press", DeadlineError::Timeout);
+        assert!(timeout.to_string().contains("timed out"));
+        assert!(timeout.to_string().contains("press"));
+        let busy = uia_deadline_error("set_value", DeadlineError::Busy);
+        assert!(busy.to_string().contains("still running"));
+        let dead = uia_deadline_error("focus", DeadlineError::Dead);
+        assert!(dead.to_string().contains("worker stopped"));
     }
 }

@@ -27,7 +27,10 @@ mod uia_index;
 mod uia_rank;
 mod voice_gate;
 
-pub use audio::{downmix_to_mono, resample_mono_i16, to_voice_gate_pcm};
+pub use audio::{
+    downmix_to_mono, extend_bounded_pcm, resample_mono_i16, to_voice_gate_pcm, MAX_CAPTURE_SAMPLES,
+    MAX_PTT_SAMPLES,
+};
 pub use capture_util::{
     composite_private, scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,
 };
@@ -47,7 +50,7 @@ pub use audit::{
 };
 pub use claim::DesktopClaim;
 pub use cursor::{clip_tile, copy_bgra_block};
-pub use deadline::{DeadlineError, DeadlineWorker};
+pub use deadline::{uia_deadline_error, DeadlineError, DeadlineWorker};
 pub use error::CoreError;
 pub use executor::{execute_command, execute_confirmed, ExecOutcome, ExecReport};
 pub use fake::{

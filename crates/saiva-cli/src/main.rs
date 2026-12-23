@@ -3,9 +3,10 @@ use std::time::{Duration, Instant};
 
 use clap::{Parser, Subcommand};
 use saiva_brain::{
-    build_embedder, consistent_enrollment_indices, download_model, local_model_catalog,
-    read_wav_pcm16, speech_activity, trim_silence, AppConfig, HttpFetcher, RoutePlan,
-    VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
+    build_embedder, consistent_enrollment_indices, download_model, embed_speaker_utterance,
+    embedding_stats, local_model_catalog, read_wav_pcm16, score_against_store, speech_activity,
+    AppConfig, HttpFetcher, RoutePlan, VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus,
+    VoiceprintStore, DEFAULT_VOICE_AUTH_THRESHOLD,
 };
 use saiva_cli::{acp, mcp, tui};
 use saiva_core::{
@@ -120,6 +121,18 @@ enum VoiceCmd {
     Remove { name: String },
     /// Show voice authorization status.
     Status,
+    /// Score one or more WAV files against enrolled voiceprints (does not change the threshold).
+    Score {
+        /// 16-bit PCM WAV file(s) to score.
+        #[arg(long, required = true)]
+        wav: Vec<PathBuf>,
+    },
+    /// Report pairwise and vs-store similarity stats for calibration. Never lowers the threshold.
+    Calibrate {
+        /// 16-bit PCM WAV file(s) from the enrolled speaker.
+        #[arg(long, required = true)]
+        wav: Vec<PathBuf>,
+    },
 }
 
 #[derive(Subcommand)]
@@ -575,9 +588,8 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                         );
                         continue;
                     }
-                    let emb = embedder
-                        .embed(&trim_silence(&pcm))
-                        .map_err(|e| e.to_string())?;
+                    let emb =
+                        embed_speaker_utterance(&mut *embedder, &pcm).map_err(|e| e.to_string())?;
                     embeddings.push(emb);
                 }
             } else {
@@ -624,8 +636,7 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                                 );
                                 continue;
                             }
-                            let emb = embedder
-                                .embed(&trim_silence(&utt))
+                            let emb = embed_speaker_utterance(&mut *embedder, &utt)
                                 .map_err(|e| e.to_string())?;
                             embeddings.push(emb);
                             eprintln!("Captured sample {}/{target} ({ms}ms)", embeddings.len());
@@ -690,6 +701,76 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                     profile.embeddings.len(),
                     profile.id
                 ),
+            )
+        }
+        VoiceCmd::Score { wav } => {
+            let cfg = VoiceAuthConfig::from_env(&store_path, &model_dir);
+            let mut embedder = build_embedder(&cfg).map_err(|e| e.to_string())?;
+            let store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
+            let mut reports = Vec::new();
+            for path in &wav {
+                let pcm = read_wav_pcm16(path).map_err(|e| e.to_string())?;
+                let report = score_against_store(&mut *embedder, &store, &pcm, cfg.threshold)
+                    .map_err(|e| e.to_string())?;
+                reports.push(json!({
+                    "wav": path,
+                    "duration_ms": report.duration_ms,
+                    "threshold": report.threshold,
+                    "best_name": report.best_name,
+                    "best_similarity": report.best_similarity,
+                    "accepted": report.best_similarity.is_some_and(|s| s >= report.threshold),
+                    "scores": report.scores.iter().map(|(n, s)| json!({"name": n, "similarity": s})).collect::<Vec<_>>(),
+                }));
+            }
+            print_json_or(
+                as_json,
+                json!({
+                    "threshold": cfg.threshold,
+                    "default_threshold": DEFAULT_VOICE_AUTH_THRESHOLD,
+                    "reports": reports,
+                    "note": "threshold is not changed by voice score",
+                }),
+                "voice score (threshold unchanged)",
+            )
+        }
+        VoiceCmd::Calibrate { wav } => {
+            let cfg = VoiceAuthConfig::from_env(&store_path, &model_dir);
+            let mut embedder = build_embedder(&cfg).map_err(|e| e.to_string())?;
+            let store = VoiceprintStore::load(&store_path).map_err(|e| e.to_string())?;
+            let mut embeddings = Vec::new();
+            let mut vs_store = Vec::new();
+            for path in &wav {
+                let pcm = read_wav_pcm16(path).map_err(|e| e.to_string())?;
+                let activity = speech_activity(&pcm);
+                let emb =
+                    embed_speaker_utterance(&mut *embedder, &pcm).map_err(|e| e.to_string())?;
+                embeddings.push(emb);
+                if !store.is_empty() {
+                    let report = score_against_store(&mut *embedder, &store, &pcm, cfg.threshold)
+                        .map_err(|e| e.to_string())?;
+                    vs_store.push(json!({
+                        "wav": path,
+                        "duration_ms": report.duration_ms,
+                        "active_ms": activity.active_ms,
+                        "voiced_ms": activity.voiced_ms,
+                        "best_similarity": report.best_similarity,
+                    }));
+                }
+            }
+            let (min, median, max) = embedding_stats(&embeddings);
+            print_json_or(
+                as_json,
+                json!({
+                    "samples": embeddings.len(),
+                    "threshold": cfg.threshold,
+                    "default_threshold": DEFAULT_VOICE_AUTH_THRESHOLD,
+                    "pairwise_min": min,
+                    "pairwise_median": median,
+                    "pairwise_max": max,
+                    "vs_store": vs_store,
+                    "note": "calibration reports similarity stats only; it never lowers the default security threshold",
+                }),
+                "voice calibrate (threshold unchanged)",
             )
         }
     }

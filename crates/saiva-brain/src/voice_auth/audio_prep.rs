@@ -128,6 +128,96 @@ pub fn speech_activity(pcm: &[i16]) -> SpeechActivity {
     }
 }
 
+/// Subtract the clip mean so a DC bias cannot shift fbank / embedding scores.
+/// Constant / near-silent clips are left unchanged so a DC-only buffer is not
+/// wiped to zeros.
+pub fn remove_dc(pcm: &[i16]) -> Vec<i16> {
+    if pcm.is_empty() {
+        return Vec::new();
+    }
+    let mean = pcm.iter().map(|&s| i32::from(s)).sum::<i32>() / pcm.len() as i32;
+    let cleaned: Vec<i16> = pcm
+        .iter()
+        .map(|&s| (i32::from(s) - mean).clamp(i32::from(i16::MIN), i32::from(i16::MAX)) as i16)
+        .collect();
+    let rms = {
+        let sum: f64 = cleaned.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
+        (sum / cleaned.len() as f64).sqrt()
+    };
+    if rms < 30.0 {
+        pcm.to_vec()
+    } else {
+        cleaned
+    }
+}
+
+/// Keep voiced 20 ms frames (plus one neighbour of context). Unvoiced /
+/// silence frames dilute WeSpeaker-style pooling on long 5–9 s utterances.
+/// Falls back to the original clip when too little voiced audio remains.
+pub fn extract_voiced_pcm(pcm: &[i16]) -> Vec<i16> {
+    let (_active, voiced, _, _) = classify(pcm);
+    if voiced.iter().all(|&v| !v) {
+        return pcm.to_vec();
+    }
+    let mut keep = vec![false; voiced.len()];
+    for (i, &v) in voiced.iter().enumerate() {
+        if v {
+            keep[i] = true;
+            if i > 0 {
+                keep[i - 1] = true;
+            }
+            if i + 1 < keep.len() {
+                keep[i + 1] = true;
+            }
+        }
+    }
+    let mut out = Vec::new();
+    for (i, frame) in pcm.chunks(WIN).enumerate() {
+        if keep.get(i).copied().unwrap_or(false) {
+            out.extend_from_slice(frame);
+        }
+    }
+    if out.len() < 16_000 * 300 / 1000 {
+        pcm.to_vec()
+    } else {
+        out
+    }
+}
+
+/// Shared enrollment / verification prep: DC removal, silence trim, voiced keep.
+pub fn prepare_speaker_pcm(pcm: &[i16]) -> Vec<i16> {
+    let dc = remove_dc(pcm);
+    let trimmed = trim_silence(&dc);
+    extract_voiced_pcm(&trimmed)
+}
+
+/// Sliding windows over prepared PCM. Short clips stay a single window.
+pub const EMBED_WINDOW_SAMPLES: usize = 16_000 * 2500 / 1000;
+pub const EMBED_HOP_SAMPLES: usize = 16_000 * 1250 / 1000;
+pub const EMBED_WINDOW_TRIGGER_SAMPLES: usize = 16_000 * 3500 / 1000;
+
+pub fn speaker_embed_windows(pcm: &[i16]) -> Vec<&[i16]> {
+    if pcm.len() <= EMBED_WINDOW_TRIGGER_SAMPLES {
+        return vec![pcm];
+    }
+    let mut windows = Vec::new();
+    let mut start = 0usize;
+    while start < pcm.len() {
+        let end = (start + EMBED_WINDOW_SAMPLES).min(pcm.len());
+        if end - start >= 16_000 * 700 / 1000 {
+            windows.push(&pcm[start..end]);
+        }
+        if end == pcm.len() {
+            break;
+        }
+        start += EMBED_HOP_SAMPLES;
+    }
+    if windows.is_empty() {
+        windows.push(pcm);
+    }
+    windows
+}
+
 /// Trim leading and trailing non-speech, keeping 100 ms of context on each side.
 /// Internal pauses are preserved. Returns the original clip when no speech is
 /// detected or when trimming would leave less than 300 ms.
@@ -266,5 +356,44 @@ mod tests {
         const {
             assert!(ENROLL_CONSISTENCY_MIN <= 0.25);
         }
+    }
+
+    #[test]
+    fn dc_bias_is_removed_without_changing_length() {
+        let mut clip = tone(800, 140.0, 5000.0);
+        for s in &mut clip {
+            *s = s.saturating_add(1200);
+        }
+        let cleaned = remove_dc(&clip);
+        assert_eq!(cleaned.len(), clip.len());
+        let mean = cleaned.iter().map(|&s| i32::from(s)).sum::<i32>() / cleaned.len() as i32;
+        assert!(mean.abs() <= 1, "residual DC {mean}");
+    }
+
+    #[test]
+    fn voiced_extract_drops_internal_silence_and_keeps_speech() {
+        let mut clip = tone(900, 130.0, 7000.0);
+        clip.extend(vec![0i16; 16_000]);
+        clip.extend(tone(900, 130.0, 7000.0));
+        let voiced = extract_voiced_pcm(&clip);
+        assert!(voiced.len() < clip.len());
+        assert!(voiced.len() >= 16_000);
+        let prepared = prepare_speaker_pcm(&clip);
+        assert!(prepared.len() <= clip.len());
+    }
+
+    #[test]
+    fn long_utterances_are_split_into_overlapping_windows() {
+        let pcm = tone(8000, 125.0, 6000.0);
+        let windows = speaker_embed_windows(&pcm);
+        assert!(
+            windows.len() >= 3,
+            "expected several windows, got {}",
+            windows.len()
+        );
+        assert!(windows.iter().all(|w| w.len() <= EMBED_WINDOW_SAMPLES));
+        let short_pcm = tone(1500, 125.0, 6000.0);
+        let short = speaker_embed_windows(&short_pcm);
+        assert_eq!(short.len(), 1);
     }
 }
