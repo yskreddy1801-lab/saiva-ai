@@ -2,14 +2,65 @@
 
 use windows::core::w;
 use windows::Win32::Foundation::HWND;
+use windows::Win32::Foundation::{LPARAM, POINT};
 use windows::Win32::UI::Shell::{
     Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE, NOTIFYICONDATAW,
 };
-use windows::Win32::UI::WindowsAndMessaging::{LoadIconW, IDI_APPLICATION, WM_APP};
+use windows::Win32::UI::WindowsAndMessaging::{
+    AppendMenuW, CreatePopupMenu, DestroyMenu, GetCursorPos, LoadIconW, PostMessageW,
+    SetForegroundWindow, TrackPopupMenu, IDI_APPLICATION, MF_STRING, TPM_BOTTOMALIGN,
+    TPM_LEFTALIGN, TPM_RETURNCMD, TPM_RIGHTBUTTON, WM_APP, WM_LBUTTONDBLCLK, WM_NULL, WM_RBUTTONUP,
+};
+
+pub const TRAY_CALLBACK_MSG: u32 = WM_APP + 1;
+const ID_CONFIGURE_LLM: usize = 1001;
 
 pub struct WindowsTray {
     hwnd: HWND,
     added: bool,
+}
+
+/// Handle a tray callback posted to the HUD window. Right-click (and double
+/// click) open a menu with the LLM setup action.
+pub fn handle_tray_callback(hwnd: HWND, lparam: LPARAM) {
+    let mouse = (lparam.0 as u32) & 0xffff;
+    if mouse != WM_RBUTTONUP && mouse != WM_LBUTTONDBLCLK {
+        return;
+    }
+    unsafe {
+        show_tray_menu(hwnd);
+    }
+}
+
+unsafe fn show_tray_menu(hwnd: HWND) {
+    unsafe {
+        let Ok(menu) = CreatePopupMenu() else {
+            return;
+        };
+        let _ = AppendMenuW(
+            menu,
+            MF_STRING,
+            ID_CONFIGURE_LLM,
+            windows::core::w!("Configure LLM Provider…"),
+        );
+        let mut pt = POINT::default();
+        let _ = GetCursorPos(&mut pt);
+        let _ = SetForegroundWindow(hwnd);
+        let cmd = TrackPopupMenu(
+            menu,
+            TPM_LEFTALIGN | TPM_BOTTOMALIGN | TPM_RIGHTBUTTON | TPM_RETURNCMD,
+            pt.x,
+            pt.y,
+            Some(0),
+            hwnd,
+            None,
+        );
+        let _ = PostMessageW(Some(hwnd), WM_NULL, Default::default(), Default::default());
+        let _ = DestroyMenu(menu);
+        if cmd.0 as usize == ID_CONFIGURE_LLM {
+            let _ = crate::setup_dialog::show_setup_dialog();
+        }
+    }
 }
 
 impl WindowsTray {
@@ -39,7 +90,7 @@ impl WindowsTray {
                 hWnd: self.hwnd,
                 uID: 1,
                 uFlags: NIF_MESSAGE | NIF_ICON | NIF_TIP,
-                uCallbackMessage: WM_APP + 1,
+                uCallbackMessage: TRAY_CALLBACK_MSG,
                 hIcon: LoadIconW(None, IDI_APPLICATION).unwrap_or_default(),
                 ..Default::default()
             };

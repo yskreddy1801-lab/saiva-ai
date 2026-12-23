@@ -432,6 +432,9 @@ unsafe fn pump(hwnd: HWND, overlay: HWND, inner: &Arc<Mutex<HudInner>>, tray: &W
         if msg.message == WM_LBUTTONDOWN {
             handle_click(hwnd, msg.lParam, inner);
         }
+        if msg.message == crate::tray::TRAY_CALLBACK_MSG {
+            crate::tray::handle_tray_callback(hwnd, msg.lParam);
+        }
         if msg.message == WM_TIMER && msg.wParam.0 == FX_TIMER_ID {
             repaint_fx = true;
         }

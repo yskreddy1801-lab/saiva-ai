@@ -42,7 +42,9 @@ impl CredentialStore for WindowsCredentials {
                 Persist: CRED_PERSIST_LOCAL_MACHINE,
                 ..Default::default()
             };
-            CredWriteW(&cred, 0).map_err(|e| CoreError::Backend(e.to_string()))?;
+            let result = CredWriteW(&cred, 0).map_err(|e| CoreError::Backend(e.to_string()));
+            blob.fill(0);
+            result?;
         }
         Ok(())
     }

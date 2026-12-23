@@ -94,6 +94,8 @@ enum Commands {
         #[command(subcommand)]
         action: AuditCmd,
     },
+    /// Open the native Windows dialog to choose an LLM provider and API key.
+    Setup,
 }
 
 #[derive(Subcommand)]
@@ -320,6 +322,15 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
         },
         Commands::Policy { action } => dispatch_policy(cli.json, action),
         Commands::Audit { action } => dispatch_audit(cli.json, action),
+        Commands::Setup => match saiva_windows::open_llm_setup_dialog() {
+            Ok(true) => print_json_or(cli.json, json!({"saved": true}), "saved LLM provider setup"),
+            Ok(false) => print_json_or(
+                cli.json,
+                json!({"saved": false, "cancelled": true}),
+                "setup cancelled",
+            ),
+            Err(err) => Err(err),
+        },
     }
 }
 

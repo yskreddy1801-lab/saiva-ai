@@ -18,6 +18,7 @@ fn local_poll_interval() -> tokio::time::Interval {
 }
 
 pub async fn run_daemon(mode: ExecutionMode) -> Result<(), DaemonError> {
+    saiva_windows::maybe_prompt_llm_setup_on_startup();
     let owner = std::sync::Arc::new(Mutex::new(Owner::start(mode)?));
     info!("SaiVa daemon listening on {}", endpoint());
     #[cfg(unix)]

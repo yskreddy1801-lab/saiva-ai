@@ -173,28 +173,23 @@ async fn openai_compat_stream(
     screenshot_hint: &str,
     jpeg: Option<Vec<u8>>,
 ) -> Result<BrainStream, BrainError> {
-    let key_env = match binding.provider() {
-        "openrouter" => "OPENROUTER_API_KEY",
-        "groq" => "GROQ_API_KEY",
-        "deepseek" => "DEEPSEEK_API_KEY",
-        "ollama" => "",
-        _ => "OPENAI_API_KEY",
-    };
-    let base = match binding.provider() {
-        "openrouter" => "https://openrouter.ai/api/v1",
-        "groq" => "https://api.groq.com/openai/v1",
-        "deepseek" => "https://api.deepseek.com",
-        "ollama" => "http://127.0.0.1:11434/v1",
-        _ => "https://api.openai.com/v1",
-    };
-    let api_key = if key_env.is_empty() {
+    let app = crate::config::AppConfig::load_effective();
+    let provider = binding.provider();
+    let key_env = crate::setup::default_key_env(provider);
+    let base = crate::setup::resolve_base_url(provider, &app);
+    if base.is_empty() {
+        return Err(BrainError::Provider(format!(
+            "{provider} base_url is not set; run saiva setup or edit config.toml"
+        )));
+    }
+    let mut api_key = if key_env.is_empty() {
         String::new()
     } else {
-        std::env::var(key_env).unwrap_or_default()
+        crate::setup::resolve_runtime_api_key(provider, &app).unwrap_or_default()
     };
     if !key_env.is_empty() && api_key.trim().is_empty() {
         return Err(BrainError::Provider(format!(
-            "{key_env} is not set; set it in your environment or run Launch-SaiVa.ps1"
+            "{key_env} is not set; set it in your environment, save it with saiva setup, or run Launch-SaiVa.ps1"
         )));
     }
     let model = if binding.model().is_empty() {
@@ -204,20 +199,23 @@ async fn openai_compat_stream(
     };
     let client = http_client()?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let url = format!("{base}/chat/completions");
-    let api_key = api_key.trim().to_string();
+    let url = crate::setup::chat_completions_url(&base);
+    let trimmed = api_key.trim().to_string();
+    crate::setup::wipe_secret(&mut api_key);
     let resp = crate::http::send_with_retry(|| {
         let mut req = client
             .post(&url)
             .timeout(crate::http::PLANNER_TIMEOUT)
             .json(&body);
-        if !api_key.is_empty() {
-            req = req.bearer_auth(&api_key);
+        if !trimmed.is_empty() {
+            req = req.bearer_auth(&trimmed);
         }
         req
     })
     .await
     .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
+    let mut trimmed = trimmed;
+    crate::setup::wipe_secret(&mut trimmed);
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
@@ -788,7 +786,7 @@ pub async fn stream_brain_observed_with_cua_state(
         "openai" if use_cua_from_env() => {
             openai_cua_stream_with_state(binding, prompt, screenshot_hint, jpeg, cua_state).await
         }
-        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" => {
+        "openai" | "openrouter" | "groq" | "ollama" | "deepseek" | "custom" => {
             openai_compat_stream(binding, prompt, screenshot_hint, jpeg).await
         }
         other => Err(BrainError::UnknownBinding(other.into())),
@@ -828,10 +826,12 @@ async fn openai_cua_stream_with_state(
     jpeg: Option<Vec<u8>>,
     cua_state: &mut CuaTurnState,
 ) -> Result<BrainStream, BrainError> {
-    let api_key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+    let app = crate::config::AppConfig::load_effective();
+    let mut api_key = crate::setup::resolve_runtime_api_key("openai", &app).unwrap_or_default();
     if api_key.trim().is_empty() {
+        crate::setup::wipe_secret(&mut api_key);
         return Err(BrainError::Provider(
-            "OPENAI_API_KEY is not set; set it in your environment or run Launch-SaiVa.ps1".into(),
+            "OPENAI_API_KEY is not set; set it in your environment, save it with saiva setup, or run Launch-SaiVa.ps1".into(),
         ));
     }
     let model = if binding.model().is_empty() {
@@ -898,6 +898,7 @@ async fn openai_cua_stream_with_state(
     }
 
     let lines = translate_cua_response_to_dsl(&parsed);
+    crate::setup::wipe_secret(&mut api_key);
     Ok(Box::pin(stream::iter(lines.into_iter().map(Ok))))
 }
 

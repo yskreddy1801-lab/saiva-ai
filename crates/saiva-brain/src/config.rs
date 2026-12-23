@@ -46,6 +46,24 @@ fn default_verify() -> String {
     "local:os".into()
 }
 
+/// True when a TOML document assigns a plaintext `api_key` field. Env-var
+/// names such as `OPENAI_API_KEY` and `key_env` / `api_key_env` are allowed.
+pub fn contains_plaintext_api_key(text: &str) -> bool {
+    for raw in text.lines() {
+        let line = raw.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let lower = line.to_ascii_lowercase();
+        let key = lower.split('=').next().unwrap_or("").trim();
+        let key = key.rsplit('.').next().unwrap_or(key).trim();
+        if key == "api_key" || key == "\"api_key\"" || key == "'api_key'" {
+            return true;
+        }
+    }
+    false
+}
+
 /// Normalize an optional STT language code. Empty strings and "auto" map to
 /// `None` so multilingual STT auto-detects English, Telugu, and mixed Tenglish.
 /// Trim an STT language setting, keeping an explicit "auto" / "none" marker.
@@ -186,9 +204,7 @@ impl AppConfig {
         if cfg.routing.brain.trim().is_empty() {
             return Err(BrainError::BrainRequired);
         }
-        if text.to_ascii_lowercase().contains("api_key")
-            && !text.to_ascii_lowercase().contains("api_key_env")
-        {
+        if contains_plaintext_api_key(text) {
             return Err(BrainError::Config(
                 "plaintext secrets are not allowed in config".into(),
             ));
@@ -220,7 +236,35 @@ impl AppConfig {
             Self::default()
         };
         cfg.apply_env_overrides();
+        cfg.apply_saved_credential_brain();
         cfg
+    }
+
+    /// If the brain is still the local demo and a saved provider credential
+    /// exists, select that provider. Environment keys still win through
+    /// `apply_env_with`. Explicit `SAIVA_BRAIN` is left untouched.
+    pub fn apply_saved_credential_brain(&mut self) {
+        if std::env::var("SAIVA_BRAIN")
+            .ok()
+            .is_some_and(|s| !s.trim().is_empty())
+        {
+            return;
+        }
+        if self.routing.brain != "fake:demo" {
+            return;
+        }
+        for preset in crate::setup::PROVIDER_PRESETS {
+            if preset.id == "custom" {
+                continue;
+            }
+            if crate::setup::read_os_credential(&crate::setup::credential_name_for(preset.id))
+                .is_some()
+            {
+                self.routing.brain = format!("{}:{}", preset.id, preset.default_model);
+                self.apply_env_with(None, None);
+                return;
+            }
+        }
     }
 
     pub fn apply_env_overrides(&mut self) {
@@ -396,6 +440,16 @@ brain = "openai:gpt"
 api_key = "sk-secret"
 "#;
         assert!(AppConfig::parse(text).is_err());
+        let allowed = r#"
+version = 1
+[providers.openai]
+kind = "openai-compat"
+key_env = "OPENAI_API_KEY"
+credential_name = "saiva/openai"
+[routing]
+brain = "openai:gpt-4o-mini"
+"#;
+        assert!(AppConfig::parse(allowed).is_ok());
     }
 
     #[test]

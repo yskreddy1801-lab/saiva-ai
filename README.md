@@ -48,6 +48,8 @@ Native STT needs the downloaded SHA-256-verified model files and a loadable ONNX
 
 On first daemon start, SaiVa speaks a local onboarding prompt and enters **Listening**. No paid API key is required for the default voice path.
 
+On Windows, run `saiva setup` (or choose **Configure LLM Provider…** from the tray) to pick OpenAI, OpenRouter, Groq, DeepSeek, or a custom OpenAI-compatible endpoint. The API key is stored in Windows Credential Manager; `~/.saiva/config.toml` keeps only non-secret metadata.
+
 Optional loopback STT (whisper.cpp or faster-whisper on the same machine):
 
 ```toml

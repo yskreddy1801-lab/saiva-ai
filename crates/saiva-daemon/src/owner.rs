@@ -567,7 +567,19 @@ impl Owner {
         }
     }
 
+    fn reload_plan_if_setup_saved(&mut self) {
+        if !saiva_windows::take_llm_setup_reload() {
+            return;
+        }
+        let cfg = AppConfig::load_effective();
+        self.stt_language = cfg.voice.stt_language.clone();
+        if let Ok(plan) = RoutePlan::from_config(&cfg) {
+            self.plan = plan;
+        }
+    }
+
     pub async fn poll_local(&mut self) {
+        self.reload_plan_if_setup_saved();
         for event in self.backends.hooks.poll() {
             match self.session.handle_hook_event(&event) {
                 TakeoverAction::Pause => {
