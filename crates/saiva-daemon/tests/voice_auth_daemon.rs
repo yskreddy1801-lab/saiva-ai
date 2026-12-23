@@ -1,4 +1,4 @@
-use saiva_brain::{SpectralSpeakerEmbedder, SpeakerEmbedder, VoiceprintStore};
+use saiva_brain::{SpeakerEmbedder, SpectralSpeakerEmbedder, VoiceprintStore};
 use saiva_core::{ExecutionMode, SpeakerRole, SAMPLE_RATE_HZ, WINDOW_SAMPLES};
 use saiva_daemon::{client_call, run_daemon};
 use saiva_protocol::{IpcMethod, IpcRequest};

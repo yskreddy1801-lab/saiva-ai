@@ -10,13 +10,13 @@ use serde::{Deserialize, Serialize};
 
 use crate::error::BrainError;
 
-pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
-#[cfg(feature = "native-stt")]
-pub use embedder::OnnxSpeakerEmbedder;
 pub use audio_prep::{
     consistent_enrollment_indices, speech_activity, trim_silence, SpeechActivity,
     ENROLL_CONSISTENCY_MIN,
 };
+#[cfg(feature = "native-stt")]
+pub use embedder::OnnxSpeakerEmbedder;
+pub use embedder::{cosine_similarity, l2_normalize, SpeakerEmbedder, SpectralSpeakerEmbedder};
 pub use store::{protect_bytes, unprotect_bytes, SpeakerProfile, VoiceprintMatch, VoiceprintStore};
 
 /// Default ONNX cosine threshold. Calibrated on real microphone audio from the
@@ -645,11 +645,13 @@ pub fn read_wav_pcm16(path: &Path) -> Result<Vec<i16>, BrainError> {
             "unsupported WAV bit depth {bits_per_sample} (expected 16-bit PCM)"
         )));
     }
-    let data = data_slice
-        .ok_or_else(|| BrainError::Provider("WAV file missing data chunk".into()))?;
+    let data =
+        data_slice.ok_or_else(|| BrainError::Provider("WAV file missing data chunk".into()))?;
     let interleaved: Vec<i16> = data
-        .chunks_exact(2)
-        .map(|c| i16::from_le_bytes([c[0], c[1]]))
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|c| i16::from_le_bytes(*c))
         .collect();
     Ok(saiva_core::to_voice_gate_pcm(
         &interleaved,
@@ -671,15 +673,17 @@ pub fn env_truthy(key: &str) -> bool {
 }
 
 fn debug_dump_enabled() -> bool {
-    ["SAIVA_DEBUG_AUDIO", "SAIVA_DEBUG_FRAMES"].iter().any(|key| {
-        std::env::var(key)
-            .ok()
-            .map(|v| {
-                let v = v.trim();
-                v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
-            })
-            .unwrap_or(false)
-    })
+    ["SAIVA_DEBUG_AUDIO", "SAIVA_DEBUG_FRAMES"]
+        .iter()
+        .any(|key| {
+            std::env::var(key)
+                .ok()
+                .map(|v| {
+                    let v = v.trim();
+                    v == "1" || v.eq_ignore_ascii_case("true") || v.eq_ignore_ascii_case("yes")
+                })
+                .unwrap_or(false)
+        })
 }
 
 /// When debug audio is enabled, save the audio of a rejected utterance to
@@ -807,10 +811,7 @@ mod near_miss_tests {
 
     #[test]
     fn near_miss_same_speaker_preserves_trust_window() {
-        let mut mw = make_middleware(vec![
-            unit_vec_for_cosine(0.60),
-            unit_vec_for_cosine(0.22),
-        ]);
+        let mut mw = make_middleware(vec![unit_vec_for_cosine(0.60), unit_vec_for_cosine(0.22)]);
         let t0 = Instant::now();
         assert!(matches!(
             mw.verify(&vec![2000i16; FULL], t0),
@@ -837,10 +838,7 @@ mod near_miss_tests {
 
     #[test]
     fn low_score_rejection_wipes_trust_window() {
-        let mut mw = make_middleware(vec![
-            unit_vec_for_cosine(0.60),
-            unit_vec_for_cosine(0.10),
-        ]);
+        let mut mw = make_middleware(vec![unit_vec_for_cosine(0.60), unit_vec_for_cosine(0.10)]);
         let t0 = Instant::now();
         assert!(matches!(
             mw.verify(&vec![2000i16; FULL], t0),
@@ -864,10 +862,7 @@ mod near_miss_tests {
 
     #[test]
     fn near_miss_never_accepts_the_near_miss_itself() {
-        let mut mw = make_middleware(vec![
-            unit_vec_for_cosine(0.60),
-            unit_vec_for_cosine(0.25),
-        ]);
+        let mut mw = make_middleware(vec![unit_vec_for_cosine(0.60), unit_vec_for_cosine(0.25)]);
         let t0 = Instant::now();
         let _ = mw.verify(&vec![2000i16; FULL], t0);
         let d = mw.verify(&vec![2000i16; FULL], t0 + Duration::from_secs(1));

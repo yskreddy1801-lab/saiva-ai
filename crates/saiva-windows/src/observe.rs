@@ -5,8 +5,9 @@ use windows::core::BOOL;
 use windows::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows::Win32::Graphics::Dwm::{DwmGetWindowAttribute, DWMWA_EXTENDED_FRAME_BOUNDS};
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect, IsIconic,
-    IsWindow, IsWindowVisible, WindowFromPoint, GA_ROOT, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    EnumWindows, GetAncestor, GetClassNameW, GetForegroundWindow, GetSystemMetrics, GetWindowRect,
+    IsIconic, IsWindow, IsWindowVisible, WindowFromPoint, GA_ROOT, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN,
 };
 
 fn id(hwnd: HWND) -> u64 {
@@ -66,7 +67,12 @@ pub(crate) fn observe() -> Option<WindowObservation> {
         windows: Vec::new(),
     };
     // EnumWindows walks front to back; stopping at the target returns an error we ignore.
-    let _ = unsafe { EnumWindows(Some(collect_above), LPARAM(&mut above as *mut Above as isize)) };
+    let _ = unsafe {
+        EnumWindows(
+            Some(collect_above),
+            LPARAM(&mut above as *mut Above as isize),
+        )
+    };
     Some(WindowObservation {
         hwnd: id(hwnd),
         bounds: bounds(hwnd)?,

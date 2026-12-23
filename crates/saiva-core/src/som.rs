@@ -29,6 +29,18 @@ pub struct SomBox {
     pub h: i32,
 }
 
+/// Dedup key for prioritized UIA nodes: role, name, and physical bounds.
+type NodeDedupKey = (String, String, (i32, i32, i32, i32));
+
+/// Axis-aligned pixel rectangle used by the in-memory SoM rasterizer.
+#[derive(Clone, Copy)]
+struct PixelRect {
+    x: i32,
+    y: i32,
+    w: i32,
+    h: i32,
+}
+
 /// Returns true unless SAIVA_SOM_OVERLAY is explicitly disabled.
 pub fn som_enabled() -> bool {
     som_enabled_from_value(std::env::var(ENV_SOM_OVERLAY).ok().as_deref())
@@ -88,9 +100,17 @@ fn ufo_priority_tier(node: &AccessibilityNode) -> u8 {
     let in_main = y >= MAIN_CONTENT_Y_THRESHOLD;
     let role = node.role.trim();
     if is_text_input_role(role) {
-        if in_main { 0 } else { 2 }
+        if in_main {
+            0
+        } else {
+            2
+        }
     } else if is_interactive_som_role(role) {
-        if in_main { 1 } else { 3 }
+        if in_main {
+            1
+        } else {
+            3
+        }
     } else if in_main {
         4
     } else {
@@ -110,7 +130,7 @@ pub fn select_prioritized_nodes(
         return Vec::new();
     }
     let mut buckets: [Vec<AccessibilityNode>; 6] = Default::default();
-    let mut seen: HashSet<(String, String, (i32, i32, i32, i32))> = HashSet::new();
+    let mut seen: HashSet<NodeDedupKey> = HashSet::new();
 
     for node in nodes {
         if node.is_password || !node.enabled {
@@ -179,16 +199,36 @@ pub fn select_som_boxes(nodes: &[AccessibilityNode], max_boxes: usize) -> Vec<So
 /// Built-in 5x7 bitmap font for ASCII digits '0'..='9'. Each row uses the
 /// lower 5 bits (bit 4 is leftmost pixel, bit 0 is rightmost pixel).
 const DIGIT_FONT_5X7: [[u8; 7]; 10] = [
-    [0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110], // 0
-    [0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110], // 1
-    [0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111], // 2
-    [0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110], // 3
-    [0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010], // 4
-    [0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110], // 5
-    [0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110], // 6
-    [0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000], // 7
-    [0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110], // 8
-    [0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100], // 9
+    [
+        0b01110, 0b10001, 0b10011, 0b10101, 0b11001, 0b10001, 0b01110,
+    ], // 0
+    [
+        0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+    ], // 1
+    [
+        0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+    ], // 2
+    [
+        0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+    ], // 3
+    [
+        0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+    ], // 4
+    [
+        0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+    ], // 5
+    [
+        0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+    ], // 6
+    [
+        0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+    ], // 7
+    [
+        0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+    ], // 8
+    [
+        0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00010, 0b01100,
+    ], // 9
 ];
 
 /// High-contrast BGRA palette for numbered bounding boxes.
@@ -215,14 +255,14 @@ fn put_pixel(bgra: &mut [u8], w: i32, h: i32, x: i32, y: i32, color: [u8; 4]) {
     }
 }
 
-fn fill_rect(bgra: &mut [u8], w: i32, h: i32, rx: i32, ry: i32, rw: i32, rh: i32, color: [u8; 4]) {
-    if rw <= 0 || rh <= 0 {
+fn fill_rect(bgra: &mut [u8], w: i32, h: i32, rect: PixelRect, color: [u8; 4]) {
+    if rect.w <= 0 || rect.h <= 0 {
         return;
     }
-    let x0 = rx.max(0);
-    let y0 = ry.max(0);
-    let x1 = (rx.saturating_add(rw)).min(w);
-    let y1 = (ry.saturating_add(rh)).min(h);
+    let x0 = rect.x.max(0);
+    let y0 = rect.y.max(0);
+    let x1 = (rect.x.saturating_add(rect.w)).min(w);
+    let y1 = (rect.y.saturating_add(rect.h)).min(h);
     for y in y0..y1 {
         for x in x0..x1 {
             put_pixel(bgra, w, h, x, y, color);
@@ -246,10 +286,54 @@ fn stroke_rect(
         return;
     }
     let t = thickness.min(rw).min(rh);
-    fill_rect(bgra, w, h, rx, ry, rw, t, color);
-    fill_rect(bgra, w, h, rx, ry + rh - t, rw, t, color);
-    fill_rect(bgra, w, h, rx, ry, t, rh, color);
-    fill_rect(bgra, w, h, rx + rw - t, ry, t, rh, color);
+    fill_rect(
+        bgra,
+        w,
+        h,
+        PixelRect {
+            x: rx,
+            y: ry,
+            w: rw,
+            h: t,
+        },
+        color,
+    );
+    fill_rect(
+        bgra,
+        w,
+        h,
+        PixelRect {
+            x: rx,
+            y: ry + rh - t,
+            w: rw,
+            h: t,
+        },
+        color,
+    );
+    fill_rect(
+        bgra,
+        w,
+        h,
+        PixelRect {
+            x: rx,
+            y: ry,
+            w: t,
+            h: rh,
+        },
+        color,
+    );
+    fill_rect(
+        bgra,
+        w,
+        h,
+        PixelRect {
+            x: rx + rw - t,
+            y: ry,
+            w: t,
+            h: rh,
+        },
+        color,
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -276,10 +360,12 @@ fn draw_digits_scaled(
                         bgra,
                         w,
                         h,
-                        x + col * s,
-                        y + (row_idx as i32) * s,
-                        s,
-                        s,
+                        PixelRect {
+                            x: x + col * s,
+                            y: y + (row_idx as i32) * s,
+                            w: s,
+                            h: s,
+                        },
                         fg,
                     );
                 }
@@ -329,13 +415,26 @@ fn draw_badge_scaled(
         bgra,
         w,
         h,
-        bx - border_t,
-        by - border_t,
-        bw + border_t * 2,
-        bh + border_t * 2,
+        PixelRect {
+            x: bx - border_t,
+            y: by - border_t,
+            w: bw + border_t * 2,
+            h: bh + border_t * 2,
+        },
         border,
     );
-    fill_rect(bgra, w, h, bx, by, bw, bh, bg);
+    fill_rect(
+        bgra,
+        w,
+        h,
+        PixelRect {
+            x: bx,
+            y: by,
+            w: bw,
+            h: bh,
+        },
+        bg,
+    );
     draw_digits_scaled(bgra, w, h, bx + pad_x, by + pad_y, label, fg, s);
 }
 
@@ -383,17 +482,61 @@ pub fn draw_som_overlay(
         let mut sx = step;
         while sx < screen_w as i32 {
             let ix = map_coord(origin_x + sx, origin_x, screen_w, img_w);
-            fill_rect(bgra, iw, ih, ix, 0, 2, 12, ruler_tick);
+            fill_rect(
+                bgra,
+                iw,
+                ih,
+                PixelRect {
+                    x: ix,
+                    y: 0,
+                    w: 2,
+                    h: 12,
+                },
+                ruler_tick,
+            );
             let label = (origin_x + sx).max(0).to_string();
-            draw_badge_scaled(bgra, iw, ih, ix + 3, 1, &label, ruler_bg, ruler_tick, white, 1);
+            draw_badge_scaled(
+                bgra,
+                iw,
+                ih,
+                ix + 3,
+                1,
+                &label,
+                ruler_bg,
+                ruler_tick,
+                white,
+                1,
+            );
             sx += step;
         }
         let mut sy = step;
         while sy < screen_h as i32 {
             let iy = map_coord(origin_y + sy, origin_y, screen_h, img_h);
-            fill_rect(bgra, iw, ih, 0, iy, 12, 2, ruler_tick);
+            fill_rect(
+                bgra,
+                iw,
+                ih,
+                PixelRect {
+                    x: 0,
+                    y: iy,
+                    w: 12,
+                    h: 2,
+                },
+                ruler_tick,
+            );
             let label = (origin_y + sy).max(0).to_string();
-            draw_badge_scaled(bgra, iw, ih, 2, iy + 3, &label, ruler_bg, ruler_tick, white, 1);
+            draw_badge_scaled(
+                bgra,
+                iw,
+                ih,
+                2,
+                iy + 3,
+                &label,
+                ruler_bg,
+                ruler_tick,
+                white,
+                1,
+            );
             sy += step;
         }
     }
@@ -421,7 +564,11 @@ pub fn draw_som_overlay(
         let (_, pill_h) = badge_dimensions(&label, badge_scale);
         // Place pill just above the top-left corner when there is headroom so it
         // does not obscure the element's own text label (e.g. "To", "Add a subject", "Send").
-        let badge_y = if y0 >= pill_h + 2 { y0 - pill_h - 2 } else { y0 };
+        let badge_y = if y0 >= pill_h + 2 {
+            y0 - pill_h - 2
+        } else {
+            y0
+        };
         draw_badge_scaled(
             bgra,
             iw,
@@ -458,11 +605,41 @@ mod tests {
         let h = 360u32;
         let mut buf = vec![0u8; (w * h * 4) as usize];
         let boxes = vec![
-            SomBox { id: 1, x: 100, y: 80, w: 120, h: 40 },
-            SomBox { id: 42, x: -50, y: -20, w: 80, h: 50 },
-            SomBox { id: 99, x: 600, y: 340, w: 200, h: 100 },
-            SomBox { id: 100, x: 5000, y: 5000, w: 100, h: 40 },
-            SomBox { id: 101, x: 10, y: 10, w: 0, h: 10 },
+            SomBox {
+                id: 1,
+                x: 100,
+                y: 80,
+                w: 120,
+                h: 40,
+            },
+            SomBox {
+                id: 42,
+                x: -50,
+                y: -20,
+                w: 80,
+                h: 50,
+            },
+            SomBox {
+                id: 99,
+                x: 600,
+                y: 340,
+                w: 200,
+                h: 100,
+            },
+            SomBox {
+                id: 100,
+                x: 5000,
+                y: 5000,
+                w: 100,
+                h: 40,
+            },
+            SomBox {
+                id: 101,
+                x: 10,
+                y: 10,
+                w: 0,
+                h: 10,
+            },
         ];
         draw_som_overlay(&mut buf, w, h, w, h, 0, 0, &boxes, true);
         assert!(buf.iter().any(|&b| b != 0));
@@ -476,7 +653,13 @@ mod tests {
         let h = 1080u32;
         let mut buf = vec![0u8; (w * h * 4) as usize];
         // Element at physical (959, 307) on 125% DPI 1920x1080 display
-        let boxes = vec![SomBox { id: 162, x: 900, y: 290, w: 118, h: 34 }];
+        let boxes = vec![SomBox {
+            id: 162,
+            x: 900,
+            y: 290,
+            w: 118,
+            h: 34,
+        }];
         draw_som_overlay(&mut buf, w, h, w, h, 0, 0, &boxes, false);
         // Box top-left border must hit exact physical pixel (900, 290)
         let border_idx = (290 * w as usize + 900) * 4;
@@ -494,7 +677,12 @@ mod tests {
         let mut nodes = Vec::new();
         // Simulate 80 Edge browser tabs & toolbar buttons in top chrome (y < 120)
         for i in 1..=80u32 {
-            nodes.push(mk(i, &format!("Edge Tab {i}"), "TabItem", ((i as i32) * 15, 20, 120, 32)));
+            nodes.push(mk(
+                i,
+                &format!("Edge Tab {i}"),
+                "TabItem",
+                ((i as i32) * 15, 20, 120, 32),
+            ));
         }
         // Main-content Outlook compose fields (y >= 120) appearing AFTER the 80 chrome nodes
         nodes.push(mk(160, "To", "Edit", (650, 250, 500, 34)));

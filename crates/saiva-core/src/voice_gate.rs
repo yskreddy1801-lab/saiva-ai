@@ -134,9 +134,8 @@ impl VoiceGate {
                     }
                     if self.pause_run >= END_PAUSE_WINDOWS {
                         let mut pcm = std::mem::take(&mut self.utterance);
-                        let trim_samples = END_PAUSE_WINDOWS
-                            .saturating_sub(TAIL_KEEP_WINDOWS)
-                            * WINDOW_SAMPLES;
+                        let trim_samples =
+                            END_PAUSE_WINDOWS.saturating_sub(TAIL_KEEP_WINDOWS) * WINDOW_SAMPLES;
                         if pcm.len() > trim_samples + WINDOW_SAMPLES {
                             pcm.truncate(pcm.len() - trim_samples);
                         }
@@ -260,10 +259,13 @@ mod tests {
         lead.extend(tone(WINDOW_SAMPLES * (ONSET_WINDOWS + 5), 5_000));
         lead.extend(silence(WINDOW_SAMPLES * END_PAUSE_WINDOWS));
         let events = gate.push(&lead);
-        let utt = events.into_iter().find_map(|e| match e {
-            VoiceGateEvent::Utterance { pcm } => Some(pcm),
-            _ => None,
-        }).expect("expected Utterance");
+        let utt = events
+            .into_iter()
+            .find_map(|e| match e {
+                VoiceGateEvent::Utterance { pcm } => Some(pcm),
+                _ => None,
+            })
+            .expect("expected Utterance");
         assert!(
             utt.iter().take(WINDOW_SAMPLES * 25).any(|&s| s == 123),
             "400ms preroll must preserve leading unvoiced consonant samples before onset"

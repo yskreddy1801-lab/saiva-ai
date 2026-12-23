@@ -51,11 +51,7 @@ impl OnnxAsr {
         Self::from_disk_with_lang(model_id, model_dir, None)
     }
 
-    pub fn from_disk_with_lang(
-        model_id: &str,
-        model_dir: &Path,
-        language: Option<String>,
-    ) -> Self {
+    pub fn from_disk_with_lang(model_id: &str, model_dir: &Path, language: Option<String>) -> Self {
         let ready = model_files_ready(model_id, model_dir);
         Self {
             model_id: model_id.to_string(),
@@ -243,7 +239,6 @@ struct TranscribeResponse {
     text: String,
 }
 
-
 /// Multilingual prompt hint for OpenAI transcription (English, Telugu, and
 /// mixed Tenglish) plus Indian names and desktop app names without forcing English.
 /// Only sent when the user explicitly sets SAIVA_STT_PROMPT (or stt_prompt in
@@ -257,7 +252,8 @@ pub const OPENAI_STT_PROMPT: &str = "Desktop voice assistant commands in English
 /// Contains no concrete command examples (like "open Teams") so silent/noisy
 /// clips cannot echo executable commands, while preventing gpt-4o-transcribe
 /// from drifting into Greek, Malayalam, Tamil, Hindi, Sindhi, or Albanian.
-pub const OPENAI_BILINGUAL_STT_PROMPT: &str = "Language: English or Telugu (తెలుగు). Transcribe strictly in English or Telugu.";
+pub const OPENAI_BILINGUAL_STT_PROMPT: &str =
+    "Language: English or Telugu (తెలుగు). Transcribe strictly in English or Telugu.";
 
 pub const OPENAI_STT_DEFAULT_MODEL: &str = "gpt-4o-mini-transcribe";
 
@@ -388,11 +384,11 @@ impl OpenAiStt {
         let auto_multilingual = self.language.is_none();
 
         if english_requested {
-            let drifted =
-                is_non_latin_script_drift(&text) || is_foreign_latin_hallucination(&text);
+            let drifted = is_non_latin_script_drift(&text) || is_foreign_latin_hallucination(&text);
             if drifted && !self.model.eq_ignore_ascii_case("whisper-1") {
-                if let Ok(fallback_raw) =
-                    self.transcribe_wav_with_model(wav, Some("whisper-1"), None).await
+                if let Ok(fallback_raw) = self
+                    .transcribe_wav_with_model(wav, Some("whisper-1"), None)
+                    .await
                 {
                     let fallback = clean_stt_transcript(&fallback_raw);
                     if !fallback.is_empty()
@@ -415,14 +411,11 @@ impl OpenAiStt {
         // on gpt-4o-* models; if still foreign garbage, drop it cleanly.
         if auto_multilingual && is_unexpected_multilingual_script_drift(&text) {
             if !self.model.eq_ignore_ascii_case("whisper-1") {
-                if let Ok(fallback_raw) = self
-                    .transcribe_wav_with_model(wav, None, Some("te"))
-                    .await
+                if let Ok(fallback_raw) =
+                    self.transcribe_wav_with_model(wav, None, Some("te")).await
                 {
                     let fallback = clean_stt_transcript(&fallback_raw);
-                    if !fallback.is_empty()
-                        && !is_unexpected_multilingual_script_drift(&fallback)
-                    {
+                    if !fallback.is_empty() && !is_unexpected_multilingual_script_drift(&fallback) {
                         return Ok(fallback);
                     }
                 }
@@ -535,11 +528,7 @@ pub fn heard_speech(pcm16_16khz: &[i16]) -> bool {
 /// with gain capped at 6.0x so soft speech is transcribed accurately without
 /// amplifying pure room noise.
 pub fn normalize_pcm_for_stt(pcm: &[i16]) -> Vec<i16> {
-    let peak = pcm
-        .iter()
-        .map(|&s| (s as i32).abs())
-        .max()
-        .unwrap_or(0) as f32;
+    let peak = pcm.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0) as f32;
     if peak < 600.0 || peak >= 18_000.0 {
         return pcm.to_vec();
     }
@@ -602,7 +591,32 @@ pub fn is_foreign_latin_hallucination(text: &str) -> bool {
     // English desktop commands.
     let foreign_diacritics = trimmed
         .chars()
-        .filter(|c| matches!(c, 'ş' | 'Ş' | 'ğ' | 'Ğ' | 'ı' | 'İ' | 'ç' | 'Ç' | 'ë' | 'Ë' | 'í' | 'Í' | 'ú' | 'Ú' | 'á' | 'Á' | 'ó' | 'Ó' | 'ń' | 'ł' | 'ź' | 'ż'))
+        .filter(|c| {
+            matches!(
+                c,
+                'ş' | 'Ş'
+                    | 'ğ'
+                    | 'Ğ'
+                    | 'ı'
+                    | 'İ'
+                    | 'ç'
+                    | 'Ç'
+                    | 'ë'
+                    | 'Ë'
+                    | 'í'
+                    | 'Í'
+                    | 'ú'
+                    | 'Ú'
+                    | 'á'
+                    | 'Á'
+                    | 'ó'
+                    | 'Ó'
+                    | 'ń'
+                    | 'ł'
+                    | 'ź'
+                    | 'ż'
+            )
+        })
         .count();
     if foreign_diacritics >= 1 {
         return true;
@@ -610,7 +624,10 @@ pub fn is_foreign_latin_hallucination(text: &str) -> bool {
     let lowered = trimmed
         .trim_matches(|c: char| !c.is_alphanumeric())
         .to_ascii_lowercase();
-    matches!(lowered.as_str(), "obrigado" | "obrigada" | "de nada" | "gracias")
+    matches!(
+        lowered.as_str(),
+        "obrigado" | "obrigada" | "de nada" | "gracias"
+    )
 }
 
 fn debug_audio_enabled() -> bool {
@@ -642,8 +659,16 @@ fn maybe_dump_debug_audio(pcm: &[i16], wav: &[u8]) {
     let dur_ms = (pcm.len() as u64 * 1000) / 16_000;
     let peak = pcm.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0);
     let sum: f64 = pcm.iter().map(|&s| f64::from(s) * f64::from(s)).sum();
-    let rms = if pcm.is_empty() { 0.0 } else { (sum / pcm.len() as f64).sqrt() };
-    let dbfs = if rms > 0.0 { 20.0 * (rms / 32_768.0).log10() } else { -120.0 };
+    let rms = if pcm.is_empty() {
+        0.0
+    } else {
+        (sum / pcm.len() as f64).sqrt()
+    };
+    let dbfs = if rms > 0.0 {
+        20.0 * (rms / 32_768.0).log10()
+    } else {
+        -120.0
+    };
     let meta = format!(
         "samples={}
 duration_ms={}
@@ -892,7 +917,11 @@ pub fn stt_from_config(voice: &VoiceConfig, model_dir: &Path) -> Result<SttBacke
             if id == "fixture" || id == "fake:demo" {
                 Ok(SttBackend::Local(Box::new(FixtureAsr::default())))
             } else {
-                let local = Box::new(OnnxAsr::from_disk_with_lang(id, model_dir, voice.stt_language.clone()));
+                let local = Box::new(OnnxAsr::from_disk_with_lang(
+                    id,
+                    model_dir,
+                    voice.stt_language.clone(),
+                ));
                 if let Some(url) = voice.loopback_url.clone() {
                     Ok(SttBackend::LocalThenLoopback {
                         local,
@@ -1002,12 +1031,18 @@ mod tests {
 
     #[test]
     fn openai_specs_map_to_transcription_models() {
-        assert_eq!(openai_stt_model("openai").as_deref(), Some("gpt-4o-mini-transcribe"));
+        assert_eq!(
+            openai_stt_model("openai").as_deref(),
+            Some("gpt-4o-mini-transcribe")
+        );
         assert_eq!(
             openai_stt_model("openai:gpt-4o-mini-transcribe").as_deref(),
             Some("gpt-4o-mini-transcribe")
         );
-        assert_eq!(openai_stt_model("openai:whisper-1").as_deref(), Some("whisper-1"));
+        assert_eq!(
+            openai_stt_model("openai:whisper-1").as_deref(),
+            Some("whisper-1")
+        );
         assert_eq!(openai_stt_model("openai-stt"), None);
         assert_eq!(openai_stt_model("parakeet:v3"), None);
     }
@@ -1021,14 +1056,16 @@ mod tests {
 
     #[test]
     fn local_only_policy_blocks_openai_stt() {
-        let backend = SttBackend::OpenAi(OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap());
+        let backend =
+            SttBackend::OpenAi(OpenAiStt::new("sk-test", "gpt-4o-mini-transcribe").unwrap());
         assert!(matches!(
             backend.ensure_allowed(VoicePolicy::new(false, true)),
             Err(BrainError::CloudSttRefused)
         ));
-        assert!(backend.ensure_allowed(VoicePolicy::new(false, false)).is_ok());
+        assert!(backend
+            .ensure_allowed(VoicePolicy::new(false, false))
+            .is_ok());
         assert!(!backend.is_local());
-
     }
 
     #[tokio::test]
@@ -1070,16 +1107,28 @@ mod tests {
 
     #[test]
     fn unexpected_multilingual_script_drift_allows_english_and_telugu_and_blocks_foreign_scripts() {
-        assert!(!is_unexpected_multilingual_script_drift("Open Google Chrome"));
-        assert!(!is_unexpected_multilingual_script_drift("క్రోమ్ ఓపెన్ చేసి YouTube open చెయ్యి."));
-        assert!(!is_unexpected_multilingual_script_drift("టీమ్స్ ఓపెన్ చేయి, వాణి కొరివి చాట్ ఓపెన్ చేయి."));
+        assert!(!is_unexpected_multilingual_script_drift(
+            "Open Google Chrome"
+        ));
+        assert!(!is_unexpected_multilingual_script_drift(
+            "క్రోమ్ ఓపెన్ చేసి YouTube open చెయ్యి."
+        ));
+        assert!(!is_unexpected_multilingual_script_drift(
+            "టీమ్స్ ఓపెన్ చేయి, వాణి కొరివి చాట్ ఓపెన్ చేయి."
+        ));
         assert!(is_unexpected_multilingual_script_drift("Πέτα το μαύρη."));
         assert!(is_unexpected_multilingual_script_drift("Chrome തുറന്നു."));
         assert!(is_unexpected_multilingual_script_drift("يوٽيوب اوپن ڪريو."));
         assert!(is_unexpected_multilingual_script_drift("ஏய் குரு லர்னர்."));
-        assert!(is_unexpected_multilingual_script_drift("ओकेट क्लोज येसाय टाब."));
-        assert!(is_unexpected_multilingual_script_drift("Është hapur YouTube."));
-        assert!(is_unexpected_multilingual_script_drift("Open e guruluların canı."));
+        assert!(is_unexpected_multilingual_script_drift(
+            "ओकेट क्लोज येसाय टाब."
+        ));
+        assert!(is_unexpected_multilingual_script_drift(
+            "Është hapur YouTube."
+        ));
+        assert!(is_unexpected_multilingual_script_drift(
+            "Open e guruluların canı."
+        ));
     }
 
     #[test]
@@ -1102,7 +1151,10 @@ mod tests {
         )
         .unwrap();
         assert!(none_client.language().is_none());
-        assert!(!none_client.form_fields().iter().any(|(k, _)| *k == "language"));
+        assert!(!none_client
+            .form_fields()
+            .iter()
+            .any(|(k, _)| *k == "language"));
         assert_eq!(
             auto_client.prompt(),
             Some("Contacts: Vani Korivi, Saikiran Reddy, Ravi")
@@ -1111,7 +1163,10 @@ mod tests {
             .form_fields()
             .iter()
             .any(|(k, v)| *k == "prompt" && v == "Contacts: Vani Korivi, Saikiran Reddy, Ravi"));
-        assert!(!auto_client.form_fields().iter().any(|(k, _)| *k == "language"));
+        assert!(!auto_client
+            .form_fields()
+            .iter()
+            .any(|(k, _)| *k == "language"));
 
         let te_client = OpenAiStt::with_options(
             "sk-test",
@@ -1178,9 +1233,15 @@ mod tests {
             "is it correct?",
             "",
         ] {
-            assert!(!is_prompt_echo(real, OPENAI_STT_PROMPT), "false positive: {real}");
+            assert!(
+                !is_prompt_echo(real, OPENAI_STT_PROMPT),
+                "false positive: {real}"
+            );
         }
-        assert!(!is_prompt_echo("open Microsoft Teams", "open Microsoft Teams please"));
+        assert!(!is_prompt_echo(
+            "open Microsoft Teams",
+            "open Microsoft Teams please"
+        ));
         assert!(!is_prompt_echo("anything", ""));
     }
 
@@ -1190,7 +1251,9 @@ mod tests {
         assert!(is_non_latin_script_drift("लिगानो वानि"));
         assert!(is_non_latin_script_drift("واںک"));
         assert!(is_non_latin_script_drift("বানী করিবিচ্ছেদ"));
-        assert!(!is_non_latin_script_drift("send mail to vani.k@snapwork.com"));
+        assert!(!is_non_latin_script_drift(
+            "send mail to vani.k@snapwork.com"
+        ));
         assert!(!is_non_latin_script_drift("Open Microsoft Teams"));
         assert!(!is_non_latin_script_drift("12345"));
         assert!(!is_non_latin_script_drift(""));
@@ -1222,17 +1285,24 @@ mod tests {
         assert_eq!(clean_stt_transcript("You."), "");
         assert_eq!(clean_stt_transcript("Obrigado."), "");
         assert_eq!(clean_stt_transcript("[BLANK_AUDIO]"), "");
-        assert_eq!(clean_stt_transcript("(coughing) Open Microsoft Edge"), "Open Microsoft Edge");
+        assert_eq!(
+            clean_stt_transcript("(coughing) Open Microsoft Edge"),
+            "Open Microsoft Edge"
+        );
         assert_eq!(clean_stt_transcript("  Scroll   down ♪ "), "Scroll down");
     }
 
     #[test]
     fn foreign_latin_hallucination_catches_turkish_irish_portuguese_and_keeps_english() {
         assert!(is_foreign_latin_hallucination("Çek de şepo."));
-        assert!(is_foreign_latin_hallucination("Níl quantumise go holc duit."));
+        assert!(is_foreign_latin_hallucination(
+            "Níl quantumise go holc duit."
+        ));
         assert!(is_foreign_latin_hallucination("Obrigado."));
         assert!(!is_foreign_latin_hallucination("Open Microsoft Edge."));
-        assert!(!is_foreign_latin_hallucination("Send mail to vani@snapwork.com"));
+        assert!(!is_foreign_latin_hallucination(
+            "Send mail to vani@snapwork.com"
+        ));
     }
 
     #[test]
@@ -1240,7 +1310,8 @@ mod tests {
         // Command words in the prompt can be echoed back on silence or low room
         // noise (e.g. "క్లిక్"), which could become an executable command.
         let lowered = OPENAI_BILINGUAL_STT_PROMPT.to_lowercase();
-        for term in ["click", "scroll", "క్లిక్", "స్క్రోల్", "టైప్", "ఓపెన్"] {
+        for term in ["click", "scroll", "క్లిక్", "స్క్రోల్", "టైప్", "ఓపెన్"]
+        {
             assert!(
                 !lowered.contains(term),
                 "bilingual STT prompt must not contain command word: {term}"

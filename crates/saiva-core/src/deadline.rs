@@ -76,8 +76,14 @@ mod tests {
         );
         assert_eq!(worker.call(0, Duration::from_secs(2)), Ok(0));
         let started = Instant::now();
-        assert_eq!(worker.call(400, Duration::from_millis(50)), Err(DeadlineError::Timeout));
-        assert_eq!(worker.call(0, Duration::from_millis(50)), Err(DeadlineError::Busy));
+        assert_eq!(
+            worker.call(400, Duration::from_millis(50)),
+            Err(DeadlineError::Timeout)
+        );
+        assert_eq!(
+            worker.call(0, Duration::from_millis(50)),
+            Err(DeadlineError::Busy)
+        );
         assert!(started.elapsed() < Duration::from_millis(350));
         thread::sleep(Duration::from_millis(600));
         assert_eq!(worker.call(1, Duration::from_secs(2)), Ok(1));

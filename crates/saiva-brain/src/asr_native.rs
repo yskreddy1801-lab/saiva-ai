@@ -293,7 +293,8 @@ impl WhisperEngine {
         } else {
             None
         };
-        let mut ids = whisper_initial_tokens(sot, transcribe, notimestamps, explicit_lang, detected_lang);
+        let mut ids =
+            whisper_initial_tokens(sot, transcribe, notimestamps, explicit_lang, detected_lang);
         for _ in 0..224 {
             let input_ids = Array2::from_shape_vec((1, ids.len()), ids.clone())
                 .map_err(|e| BrainError::Provider(e.to_string()))?;

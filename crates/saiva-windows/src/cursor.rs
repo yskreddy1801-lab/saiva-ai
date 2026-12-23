@@ -47,7 +47,12 @@ fn draw_icon_at(pixels: &mut [u8], canvas: (i32, i32), icon: HICON, at: (i32, i3
         // A monochrome mask stacks the AND and XOR images vertically.
         let size = (
             bm.bmWidth.min(MAX_CURSOR),
-            (if monochrome { bm.bmHeight / 2 } else { bm.bmHeight }).min(MAX_CURSOR),
+            (if monochrome {
+                bm.bmHeight / 2
+            } else {
+                bm.bmHeight
+            })
+            .min(MAX_CURSOR),
         );
         let _ = DeleteObject(HGDIOBJ(ii.hbmMask.0));
         if !monochrome {

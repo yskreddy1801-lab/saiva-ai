@@ -318,8 +318,7 @@ impl Session {
         if self.state != SessionState::Stopped {
             self.state = SessionState::Paused;
             if self.voice_active {
-                self.yield_resume_at =
-                    Some(now + Duration::from_millis(TAKEOVER_YIELD_RESUME_MS));
+                self.yield_resume_at = Some(now + Duration::from_millis(TAKEOVER_YIELD_RESUME_MS));
             } else {
                 self.yield_resume_at = None;
             }

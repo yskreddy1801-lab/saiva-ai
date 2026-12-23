@@ -23,7 +23,10 @@ pub fn pill_bar_hit(x: i32, y: i32, visual_controls: bool) -> PillHit {
     if !(0..PILL_W).contains(&x) || !(0..PILL_H).contains(&y) {
         return PillHit::Miss;
     }
-    if visual_controls && (STOP_CHIP_X..(STOP_CHIP_X + STOP_CHIP_W)).contains(&x) && (12..44).contains(&y) {
+    if visual_controls
+        && (STOP_CHIP_X..(STOP_CHIP_X + STOP_CHIP_W)).contains(&x)
+        && (12..44).contains(&y)
+    {
         return PillHit::Stop;
     }
     PillHit::Toggle

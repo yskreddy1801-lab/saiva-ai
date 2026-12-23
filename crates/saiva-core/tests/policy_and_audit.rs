@@ -13,25 +13,40 @@ fn app_and_title_matching_precedence_and_overrides() {
     let mut engine = AppPolicyEngine::new(true, Some(json_path.clone()), Vec::new());
     // Built-ins work out of the box
     assert_eq!(
-        engine.evaluate(Some("KeePassXC.exe"), Some("Personal.kdbx")).decision,
+        engine
+            .evaluate(Some("KeePassXC.exe"), Some("Personal.kdbx"))
+            .decision,
         PolicyDecisionKind::Block
     );
     assert_eq!(
-        engine.evaluate(Some("msedge.exe"), Some("Azure Portal - Subscriptions")).decision,
+        engine
+            .evaluate(Some("msedge.exe"), Some("Azure Portal - Subscriptions"))
+            .decision,
         PolicyDecisionKind::NoCloudVision
     );
     assert_eq!(
-        engine.evaluate(Some("code.exe"), Some(".env - saiva-ai - Visual Studio Code")).decision,
+        engine
+            .evaluate(
+                Some("code.exe"),
+                Some(".env - saiva-ai - Visual Studio Code")
+            )
+            .decision,
         PolicyDecisionKind::NoCloudVision
     );
     assert_eq!(
-        engine.evaluate(Some("notepad.exe"), Some("readme.txt")).decision,
+        engine
+            .evaluate(Some("notepad.exe"), Some("readme.txt"))
+            .decision,
         PolicyDecisionKind::Allow
     );
 
     // Custom rule save & reload (JSON)
     engine
-        .set_rule("slack*", PolicyAction::NoCloudVision, PolicyMatchTarget::App)
+        .set_rule(
+            "slack*",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::App,
+        )
         .unwrap();
     engine
         .set_rule("payroll", PolicyAction::Block, PolicyMatchTarget::Title)
@@ -44,17 +59,23 @@ fn app_and_title_matching_precedence_and_overrides() {
     let reloaded_rules = load_rules_file(&json_path).unwrap();
     let reloaded = AppPolicyEngine::new(true, Some(json_path.clone()), reloaded_rules);
     assert_eq!(
-        reloaded.evaluate(Some("slack.exe"), Some("General")).decision,
+        reloaded
+            .evaluate(Some("slack.exe"), Some("General"))
+            .decision,
         PolicyDecisionKind::NoCloudVision
     );
     // Precedence: block ("payroll" title) > no_cloud_vision ("slack*" app)
     assert_eq!(
-        reloaded.evaluate(Some("slack.exe"), Some("Q4 Payroll")).decision,
+        reloaded
+            .evaluate(Some("slack.exe"), Some("Q4 Payroll"))
+            .decision,
         PolicyDecisionKind::Block
     );
     // Exact override of built-in "bank" -> allow
     assert_eq!(
-        reloaded.evaluate(Some("chrome.exe"), Some("Bank Home")).decision,
+        reloaded
+            .evaluate(Some("chrome.exe"), Some("Bank Home"))
+            .decision,
         PolicyDecisionKind::Allow
     );
 
@@ -62,7 +83,9 @@ fn app_and_title_matching_precedence_and_overrides() {
     let mut mutable = reloaded;
     assert!(mutable.remove_rule("bank").unwrap());
     assert_eq!(
-        mutable.evaluate(Some("chrome.exe"), Some("Bank Home")).decision,
+        mutable
+            .evaluate(Some("chrome.exe"), Some("Bank Home"))
+            .decision,
         PolicyDecisionKind::NoCloudVision
     );
 
@@ -173,8 +196,5 @@ fn audit_jsonl_schema_scrubbing_and_tail_limit() {
     assert!(tailed[1].utterance.as_deref().unwrap().contains("turn 4"));
 
     // Direct scrubber verification
-    assert_eq!(
-        scrub_secrets("Bearer abc.def.ghi"),
-        "Bearer [REDACTED]"
-    );
+    assert_eq!(scrub_secrets("Bearer abc.def.ghi"), "Bearer [REDACTED]");
 }

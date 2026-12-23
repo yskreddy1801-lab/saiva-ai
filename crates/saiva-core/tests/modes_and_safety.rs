@@ -241,7 +241,11 @@ fn click_element_resolves_to_exact_uia_center_and_blocks_password() {
     assert_eq!(rep.outcome, ExecOutcome::Executed);
     assert!(rep.detail.contains("(1042,198)"), "got: {}", rep.detail);
     let entries = log.lock().unwrap().clone();
-    assert!(entries.iter().any(|e| e.contains("click 1042 198")), "log: {:?}", entries);
+    assert!(
+        entries.iter().any(|e| e.contains("click 1042 198")),
+        "log: {:?}",
+        entries
+    );
 
     let pw_cmd = Command::ClickElement {
         id: 13,

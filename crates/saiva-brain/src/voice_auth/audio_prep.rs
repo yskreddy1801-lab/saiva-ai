@@ -100,7 +100,10 @@ fn classify(pcm: &[i16]) -> (Vec<bool>, Vec<bool>, f64, f64) {
     if speech - noise < REL_DROP_DB {
         thr = thr.max(noise + 6.0).min(speech - 3.0);
     }
-    let active: Vec<bool> = levels.iter().map(|&l| l >= thr && l > ABS_FLOOR_DB).collect();
+    let active: Vec<bool> = levels
+        .iter()
+        .map(|&l| l >= thr && l > ABS_FLOOR_DB)
+        .collect();
     let voiced: Vec<bool> = frames
         .iter()
         .zip(active.iter())
@@ -260,6 +263,8 @@ mod tests {
         let noise = vec![0.0f32, 0.0, 1.0];
         let keep = consistent_enrollment_indices(&[noise, a, b]);
         assert_eq!(keep, vec![1, 2]);
-        assert!(ENROLL_CONSISTENCY_MIN <= 0.25);
+        const {
+            assert!(ENROLL_CONSISTENCY_MIN <= 0.25);
+        }
     }
 }

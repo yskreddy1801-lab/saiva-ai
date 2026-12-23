@@ -7,16 +7,15 @@ use saiva_core::{
     AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker, FieldValue, RankSignals,
     UiaPattern, MAX_RANKED_UIA_NODES,
 };
+use windows::core::BOOL;
 use windows::core::BSTR;
 use windows::core::PWSTR;
-use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -26,16 +25,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_HasKeyboardFocusPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -297,7 +296,6 @@ fn query_foreground_window() -> (Option<String>, Option<String>) {
     }
 }
 
-
 fn window_app_and_title(hwnd: HWND) -> (Option<String>, Option<String>) {
     unsafe {
         if hwnd.0.is_null() {
@@ -395,7 +393,10 @@ fn query_visible_windows() -> Vec<String> {
         BOOL(1)
     }
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut Vec<String> as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut out as *mut Vec<String> as isize),
+        );
     }
     out
 }
@@ -449,7 +450,16 @@ fn walk(automation: &IUIAutomation, hwnd: HWND) -> Result<Walked, CoreError> {
         let deadline = Instant::now() + UIA_BUDGET;
         let mut visited = 0usize;
         let mut found = Vec::new();
-        collect_non_password(&walker, &cache, &root, 0, false, deadline, &mut visited, &mut found)?;
+        collect_non_password(
+            &walker,
+            &cache,
+            &root,
+            0,
+            false,
+            deadline,
+            &mut visited,
+            &mut found,
+        )?;
         let (nodes, elements) = rank_and_prune(found, MAX_RANKED_UIA_NODES)
             .into_iter()
             .unzip();
@@ -553,8 +563,7 @@ unsafe fn collect_non_password(
     let bw = rect.right - rect.left;
     let bh = rect.bottom - rect.top;
     // A nested Window is a dialog; everything under it or under a Menu ranks up.
-    let in_dialog_or_menu =
-        in_dialog_or_menu || role == "Menu" || (role == "Window" && depth > 0);
+    let in_dialog_or_menu = in_dialog_or_menu || role == "Menu" || (role == "Window" && depth > 0);
 
     // Keep visible named elements (and visible input fields) without burning
     // MAX_UIA_NODES on unnamed WebView2/Electron layout wrappers.
@@ -600,9 +609,7 @@ unsafe fn collect_non_password(
             )?
         };
         let mut sibling = child;
-        while *visited < MAX_UIA_VISITED
-            && found.len() < MAX_UIA_NODES
-            && Instant::now() < deadline
+        while *visited < MAX_UIA_VISITED && found.len() < MAX_UIA_NODES && Instant::now() < deadline
         {
             let Ok(next) = (unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) })
             else {

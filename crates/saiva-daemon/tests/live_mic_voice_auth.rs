@@ -1,4 +1,4 @@
-use saiva_brain::{SpectralSpeakerEmbedder, SpeakerEmbedder, VoiceprintStore};
+use saiva_brain::{SpeakerEmbedder, SpectralSpeakerEmbedder, VoiceprintStore};
 use saiva_core::{
     AuditEventType, AuditLogger, ExecutionMode, SpeakerRole, END_PAUSE_WINDOWS, SAMPLE_RATE_HZ,
     WINDOW_SAMPLES,
@@ -29,7 +29,11 @@ fn live_utterance(speech: Vec<i16>) -> Vec<i16> {
 
 async fn status_voice_auth(owner: &mut Owner) -> serde_json::Value {
     let resp = owner
-        .handle(IpcRequest::new("st", IpcMethod::Status, serde_json::json!({})))
+        .handle(IpcRequest::new(
+            "st",
+            IpcMethod::Status,
+            serde_json::json!({}),
+        ))
         .await;
     resp.result.unwrap()["voice_auth"].clone()
 }
@@ -62,9 +66,12 @@ async fn live_mic_loop_routes_through_voice_auth_and_attributes_audit_speaker() 
     let owner_live = live_utterance(synth_voice(1_500, 121.0, 755.0, 7_800.0));
     owner.ingest_captured_pcm(&owner_live).await;
 
-    let va = status_voice_auth(&mut owner).await; 
+    let va = status_voice_auth(&mut owner).await;
     assert_eq!(va["enabled"], true);
-    assert_eq!(va["accepted_count"], 1, "live mic must update accepted_count: {va}");
+    assert_eq!(
+        va["accepted_count"], 1,
+        "live mic must update accepted_count: {va}"
+    );
     assert_eq!(va["rejected_count"], 0);
     assert_eq!(va["last_speaker"]["name"], "Sai");
     assert_eq!(
@@ -85,9 +92,12 @@ async fn live_mic_loop_routes_through_voice_auth_and_attributes_audit_speaker() 
     let stranger_live = live_utterance(synth_voice(1_500, 1500.0, 5200.0, 8_000.0));
     owner.ingest_captured_pcm(&stranger_live).await;
 
-    let va = status_voice_auth(&mut owner).await; 
+    let va = status_voice_auth(&mut owner).await;
     assert_eq!(va["accepted_count"], 1);
-    assert_eq!(va["rejected_count"], 1, "live mic must update rejected_count: {va}");
+    assert_eq!(
+        va["rejected_count"], 1,
+        "live mic must update rejected_count: {va}"
+    );
     assert_eq!(owner.session.last_transcript, before_transcript);
     assert!(owner.session.active_speaker.is_none());
 
@@ -102,11 +112,24 @@ async fn live_mic_loop_routes_through_voice_auth_and_attributes_audit_speaker() 
                     .unwrap_or(false)
         })
         .collect();
-    assert_eq!(rejected.len(), 1, "rejected live voice must be audited: {entries:?}");
-    assert!(rejected[0].utterance.is_none(), "no transcript for rejected audio");
+    assert_eq!(
+        rejected.len(),
+        1,
+        "rejected live voice must be audited: {entries:?}"
+    );
+    assert!(
+        rejected[0].utterance.is_none(),
+        "no transcript for rejected audio"
+    );
     let rej_detail = rejected[0].detail.as_deref().unwrap_or("");
-    assert!(rej_detail.contains("reason=below_threshold"), "detail={rej_detail}");
+    assert!(
+        rej_detail.contains("reason=below_threshold"),
+        "detail={rej_detail}"
+    );
     assert!(rej_detail.contains("score="), "detail={rej_detail}");
-    assert!(rej_detail.contains("threshold=0.930"), "detail={rej_detail}");
+    assert!(
+        rej_detail.contains("threshold=0.930"),
+        "detail={rej_detail}"
+    );
     assert!(rej_detail.contains("candidate=Sai"), "detail={rej_detail}");
 }

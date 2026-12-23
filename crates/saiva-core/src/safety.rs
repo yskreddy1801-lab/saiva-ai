@@ -352,7 +352,6 @@ mod tests {
         );
     }
 
-
     fn named(id: u32, name: &str, is_password: bool) -> AccessibilityNode {
         AccessibilityNode {
             id,

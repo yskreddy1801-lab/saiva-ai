@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use clap::{Parser, Subcommand};
 use saiva_brain::{
     build_embedder, consistent_enrollment_indices, download_model, local_model_catalog,
-    read_wav_pcm16, speech_activity, trim_silence, AppConfig, HttpFetcher,
-    RoutePlan, VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
+    read_wav_pcm16, speech_activity, trim_silence, AppConfig, HttpFetcher, RoutePlan,
+    VoiceAuthConfig, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
 };
 use saiva_cli::{acp, mcp, tui};
 use saiva_core::{
@@ -226,11 +226,7 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             {
                 return print_resp(cli.json, resp);
             }
-            print_json_or(
-                cli.json,
-                json!({"paused": true, "daemon": false}),
-                "paused",
-            )
+            print_json_or(cli.json, json!({"paused": true, "daemon": false}), "paused")
         }
         Commands::Resume => {
             if let Ok(resp) =
@@ -325,7 +321,11 @@ fn dispatch_policy(as_json: bool, action: PolicyCmd) -> Result<(), String> {
             } else {
                 println!(
                     "app_policy: {} (builtin: {}, custom: {}, total: {})",
-                    if summary.enabled { "enabled" } else { "disabled" },
+                    if summary.enabled {
+                        "enabled"
+                    } else {
+                        "disabled"
+                    },
                     summary.builtin_rules,
                     summary.custom_rules,
                     summary.total_rules
@@ -376,10 +376,12 @@ fn dispatch_policy(as_json: bool, action: PolicyCmd) -> Result<(), String> {
             action,
             target,
         } => {
-            let parsed_action = PolicyAction::parse(&action)
-                .ok_or_else(|| format!("invalid action {action:?}; expected allow, no_cloud_vision, or block"))?;
-            let parsed_target = PolicyMatchTarget::parse(&target)
-                .ok_or_else(|| format!("invalid --match {target:?}; expected app, title, or any"))?;
+            let parsed_action = PolicyAction::parse(&action).ok_or_else(|| {
+                format!("invalid action {action:?}; expected allow, no_cloud_vision, or block")
+            })?;
+            let parsed_target = PolicyMatchTarget::parse(&target).ok_or_else(|| {
+                format!("invalid --match {target:?}; expected app, title, or any")
+            })?;
             let rule = engine
                 .set_rule(pattern, parsed_action, parsed_target)
                 .map_err(|e| e.to_string())?;
@@ -518,8 +520,12 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
             )
         }
         VoiceCmd::Status => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("voice-status", IpcMethod::Status, json!({}))).await
+            if let Ok(resp) = client_call(IpcRequest::new(
+                "voice-status",
+                IpcMethod::Status,
+                json!({}),
+            ))
+            .await
             {
                 if resp.ok {
                     if let Some(va) = resp.result.as_ref().and_then(|r| r.get("voice_auth")) {
@@ -527,15 +533,15 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
                     }
                 }
             }
-            let status =
-                if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &model_dir) {
-                    auth.status()
-                } else {
-                    let count = VoiceprintStore::load(&store_path)
-                        .map(|s| s.len())
-                        .unwrap_or(0);
-                    VoiceAuthStatus::disabled(count)
-                };
+            let status = if let Some(auth) = VoiceAuthMiddleware::from_env(&store_path, &model_dir)
+            {
+                auth.status()
+            } else {
+                let count = VoiceprintStore::load(&store_path)
+                    .map(|s| s.len())
+                    .unwrap_or(0);
+                VoiceAuthStatus::disabled(count)
+            };
             print_json_or(
                 as_json,
                 serde_json::to_value(&status).unwrap_or_else(|_| json!({})),
@@ -577,10 +583,7 @@ async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String>
             } else {
                 let target = samples.max(1);
                 let mut backends = saiva_windows::desktop_backends();
-                backends
-                    .audio
-                    .start_listen()
-                    .map_err(|e| e.to_string())?;
+                backends.audio.start_listen().map_err(|e| e.to_string())?;
                 let mut gate = VoiceGate::new();
                 eprintln!(
                     "Enrolling '{name}' ({parsed_role}) using '{}' embedder: speak {target} sample phrase(s) (>= 1.5s each).",

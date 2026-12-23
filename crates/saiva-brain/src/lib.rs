@@ -45,10 +45,9 @@ pub use stt::{
 };
 pub use voice::{AuthorizedTranscript, VoicePipeline, VoicePush};
 pub use voice_auth::{
-    build_embedder, consistent_enrollment_indices, cosine_similarity, env_truthy,
-    l2_normalize, read_wav_pcm16, speech_activity, trim_silence, SpeechActivity,
-    LastSpeakerInfo, RejectReason, SpeakerEmbedder, SpeakerProfile, SpectralSpeakerEmbedder,
-    VerifiedVia, VoiceAuthConfig, VoiceAuthDecision, VoiceAuthMiddleware, VoiceAuthStatus,
-    VoiceprintStore, DEFAULT_VOICE_AUTH_MIN_MS, DEFAULT_VOICE_AUTH_THRESHOLD,
-    DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
+    build_embedder, consistent_enrollment_indices, cosine_similarity, env_truthy, l2_normalize,
+    read_wav_pcm16, speech_activity, trim_silence, LastSpeakerInfo, RejectReason, SpeakerEmbedder,
+    SpeakerProfile, SpectralSpeakerEmbedder, SpeechActivity, VerifiedVia, VoiceAuthConfig,
+    VoiceAuthDecision, VoiceAuthMiddleware, VoiceAuthStatus, VoiceprintStore,
+    DEFAULT_VOICE_AUTH_MIN_MS, DEFAULT_VOICE_AUTH_THRESHOLD, DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
 };

@@ -207,26 +207,121 @@ pub struct PolicyConfigFile {
 pub fn builtin_default_rules() -> Vec<PolicyRule> {
     vec![
         // Password managers & remote desktop -> hard block
-        PolicyRule::builtin("1password", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("keepass", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("bitwarden", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("lastpass", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("dashlane", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("enpass", PolicyAction::Block, PolicyMatchTarget::App, "password manager"),
-        PolicyRule::builtin("mstsc", PolicyAction::Block, PolicyMatchTarget::App, "remote desktop"),
+        PolicyRule::builtin(
+            "1password",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "keepass",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "bitwarden",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "lastpass",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "dashlane",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "enpass",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "password manager",
+        ),
+        PolicyRule::builtin(
+            "mstsc",
+            PolicyAction::Block,
+            PolicyMatchTarget::App,
+            "remote desktop",
+        ),
         // Banking, cloud admin consoles, credentials & secrets -> no cloud vision/UIA
-        PolicyRule::builtin("bank", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "banking window"),
-        PolicyRule::builtin("netbanking", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "banking window"),
-        PolicyRule::builtin("azure portal", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "cloud admin console"),
-        PolicyRule::builtin("aws console", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "cloud admin console"),
-        PolicyRule::builtin("aws management console", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "cloud admin console"),
-        PolicyRule::builtin("google cloud console", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "cloud admin console"),
-        PolicyRule::builtin("password", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "credential window"),
-        PolicyRule::builtin("credential", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "credential window"),
-        PolicyRule::builtin("private key", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "private key window"),
-        PolicyRule::builtin(".env", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "environment secrets"),
-        PolicyRule::builtin("incognito", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "private browser"),
-        PolicyRule::builtin("inprivate", PolicyAction::NoCloudVision, PolicyMatchTarget::Title, "private browser"),
+        PolicyRule::builtin(
+            "bank",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "banking window",
+        ),
+        PolicyRule::builtin(
+            "netbanking",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "banking window",
+        ),
+        PolicyRule::builtin(
+            "azure portal",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "cloud admin console",
+        ),
+        PolicyRule::builtin(
+            "aws console",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "cloud admin console",
+        ),
+        PolicyRule::builtin(
+            "aws management console",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "cloud admin console",
+        ),
+        PolicyRule::builtin(
+            "google cloud console",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "cloud admin console",
+        ),
+        PolicyRule::builtin(
+            "password",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "credential window",
+        ),
+        PolicyRule::builtin(
+            "credential",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "credential window",
+        ),
+        PolicyRule::builtin(
+            "private key",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "private key window",
+        ),
+        PolicyRule::builtin(
+            ".env",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "environment secrets",
+        ),
+        PolicyRule::builtin(
+            "incognito",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "private browser",
+        ),
+        PolicyRule::builtin(
+            "inprivate",
+            PolicyAction::NoCloudVision,
+            PolicyMatchTarget::Title,
+            "private browser",
+        ),
     ]
 }
 
@@ -589,7 +684,11 @@ mod tests {
             None,
             vec![
                 PolicyRule::custom("chrome", PolicyAction::Allow, PolicyMatchTarget::App),
-                PolicyRule::custom("portal", PolicyAction::NoCloudVision, PolicyMatchTarget::Title),
+                PolicyRule::custom(
+                    "portal",
+                    PolicyAction::NoCloudVision,
+                    PolicyMatchTarget::Title,
+                ),
                 PolicyRule::custom("admin*", PolicyAction::Block, PolicyMatchTarget::Title),
             ],
         );

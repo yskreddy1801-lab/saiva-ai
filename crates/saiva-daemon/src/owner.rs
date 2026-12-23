@@ -4,9 +4,8 @@ use saiva_brain::{
 };
 use saiva_core::{
     execute_command, execute_confirmed, ActionFx, AppPolicyEngine, AuditEntry, AuditEventType,
-    AuditLogger,
-    AuditOutcome, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig, HudPill, Session,
-    SessionState, TakeoverAction, ONBOARDING_PROMPT,
+    AuditLogger, AuditOutcome, DesktopBackends, DesktopClaim, ExecutionMode, GestureConfig,
+    HudPill, Session, SessionState, TakeoverAction, ONBOARDING_PROMPT,
 };
 use saiva_protocol::{Command, IpcMethod, IpcRequest, IpcResponse, Origin, ParseOutcome};
 use saiva_windows::desktop_backends;

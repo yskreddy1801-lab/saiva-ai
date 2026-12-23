@@ -145,16 +145,13 @@ fn execute_with_decision(
         });
     }
 
-    match session
-        .gate
-        .evaluate_with_speaker(
-            cmd,
-            session.mode,
-            origin,
-            target_node.as_ref(),
-            session.active_speaker.as_ref(),
-        )
-    {
+    match session.gate.evaluate_with_speaker(
+        cmd,
+        session.mode,
+        origin,
+        target_node.as_ref(),
+        session.active_speaker.as_ref(),
+    ) {
         SafetyDecision::Deny { reason } => {
             if session.mode == ExecutionMode::Guide && cmd.acts_on_desktop() {
                 return Err(CoreError::GuideRefusesAct);
@@ -338,22 +335,30 @@ fn preflight(
         return Ok(());
     };
     let target = match cmd {
-        Command::Click { x, y, .. } | Command::Double { x, y } => crate::PreflightTarget::Pointer(*x, *y),
+        Command::Click { x, y, .. } | Command::Double { x, y } => {
+            crate::PreflightTarget::Pointer(*x, *y)
+        }
         Command::Drag { x1, y1, .. } => crate::PreflightTarget::Pointer(*x1, *y1),
-        Command::ClickElement { id, .. } => backends
-            .accessibility
-            .node(*id)
-            .map_or(crate::PreflightTarget::Keys, |n| {
-                crate::PreflightTarget::Element(n.bounds.0 + n.bounds.2 / 2, n.bounds.1 + n.bounds.3 / 2)
-            }),
+        Command::ClickElement { id, .. } => {
+            backends
+                .accessibility
+                .node(*id)
+                .map_or(crate::PreflightTarget::Keys, |n| {
+                    crate::PreflightTarget::Element(
+                        n.bounds.0 + n.bounds.2 / 2,
+                        n.bounds.1 + n.bounds.3 / 2,
+                    )
+                })
+        }
         // The OS handles these whatever has focus, so a closed popup is fine.
         Command::Press { keys } if crate::is_global_hotkey(keys) => return Ok(()),
         Command::Type { .. } | Command::Press { .. } => crate::PreflightTarget::Keys,
         _ => return Ok(()),
     };
     match backends.capture.probe_window(observed.hwnd, target.point()) {
-        Some(probe) => crate::evaluate_preflight(observed, &probe, target)
-            .map_err(CoreError::PreflightFailed),
+        Some(probe) => {
+            crate::evaluate_preflight(observed, &probe, target).map_err(CoreError::PreflightFailed)
+        }
         None => Ok(()),
     }
 }
@@ -616,11 +621,9 @@ fn act(
             }
         }
         Command::ClickElement { id, button, count } => {
-            let node = backends
-                .accessibility
-                .node(*id)
-                .cloned()
-                .ok_or_else(|| CoreError::Backend(format!("accessibility element #{id} not found")))?;
+            let node = backends.accessibility.node(*id).cloned().ok_or_else(|| {
+                CoreError::Backend(format!("accessibility element #{id} not found"))
+            })?;
             if node.is_password {
                 return Err(CoreError::PasswordExcluded);
             }
@@ -1009,10 +1012,9 @@ mod tests {
         .unwrap();
         assert_eq!(report.outcome, ExecOutcome::WaitingConfirm);
         let fx2 = hud_inner.lock().unwrap().fx.clone();
-        assert!(fx2.iter().any(|e| matches!(
-            e,
-            ActionFx::ConfirmAnchor { x: 50, y: 60, .. }
-        )));
+        assert!(fx2
+            .iter()
+            .any(|e| matches!(e, ActionFx::ConfirmAnchor { x: 50, y: 60, .. })));
     }
 
     #[test]

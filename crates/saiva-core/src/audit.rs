@@ -322,8 +322,7 @@ fn scrub_key_value_secrets(input: &str) -> String {
     while i < input.len() {
         let mut matched_key: Option<usize> = None;
         // Only match at start or after a non-alphanumeric boundary
-        let at_boundary = i == 0
-            || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
+        let at_boundary = i == 0 || !bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_';
         if at_boundary {
             for key in SENSITIVE_KEYS {
                 if lower[i..].starts_with(key) {
@@ -424,7 +423,11 @@ fn is_secret_token(tok: &str) -> bool {
             && tok.len() >= 16)
         || (tok.starts_with("github_pat_") && tok.len() >= 20)
         || (tok.starts_with("AIza") && tok.len() >= 24)
-        || (tok.starts_with("AKIA") && tok.len() == 20 && tok[4..].bytes().all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
+        || (tok.starts_with("AKIA")
+            && tok.len() == 20
+            && tok[4..]
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit()))
         || ((tok.starts_with("xoxb-")
             || tok.starts_with("xoxp-")
             || tok.starts_with("xoxa-")
@@ -449,9 +452,7 @@ pub fn format_unix_rfc3339(secs: u64, millis: u32) -> String {
     let minute = (rem % 3_600) / 60;
     let second = rem % 60;
     let (year, month, day) = civil_from_days(days);
-    format!(
-        "{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z"
-    )
+    format!("{year:04}-{month:02}-{day:02}T{hour:02}:{minute:02}:{second:02}.{millis:03}Z")
 }
 
 /// Howard Hinnant's civil-from-days algorithm (days since 1970-01-01).

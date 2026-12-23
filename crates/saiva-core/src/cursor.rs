@@ -52,8 +52,14 @@ mod tests {
 
     #[test]
     fn tile_is_clipped_at_edges_and_skipped_off_screen() {
-        assert_eq!(clip_tile(-5, -3, (32, 32), (100, 100)), Some((0, 0, 5, 3, 27, 29)));
-        assert_eq!(clip_tile(90, 95, (32, 32), (100, 100)), Some((90, 95, 0, 0, 10, 5)));
+        assert_eq!(
+            clip_tile(-5, -3, (32, 32), (100, 100)),
+            Some((0, 0, 5, 3, 27, 29))
+        );
+        assert_eq!(
+            clip_tile(90, 95, (32, 32), (100, 100)),
+            Some((90, 95, 0, 0, 10, 5))
+        );
         assert_eq!(clip_tile(100, 10, (32, 32), (100, 100)), None);
         assert_eq!(clip_tile(-32, 10, (32, 32), (100, 100)), None);
         assert_eq!(clip_tile(i32::MAX, 0, (32, 32), (100, 100)), None);

@@ -278,9 +278,9 @@ fn parse_click(args: &[String]) -> Result<Command, ProtocolError> {
                 "right" => button = MouseButton::Right,
                 "middle" => button = MouseButton::Middle,
                 other if other.starts_with('x') => {
-                    count = other[1..]
-                        .parse()
-                        .map_err(|_| ProtocolError::Malformed(format!("bad click count {extra}")))?;
+                    count = other[1..].parse().map_err(|_| {
+                        ProtocolError::Malformed(format!("bad click count {extra}"))
+                    })?;
                     if !(1..=3).contains(&count) {
                         return Err(ProtocolError::Malformed("click count must be 1..=3".into()));
                     }
@@ -631,13 +631,16 @@ mod tests {
         );
         assert_eq!(spoken(r#"say "Please specify."; done"#), "Please specify.");
         assert_eq!(spoken(r#"say "Please specify." ; done"#), "Please specify.");
-        assert_eq!(spoken("say Let me know your request. ; done"), "Let me know your request.");
         assert_eq!(
-            spoken("say \"స్పష్టంగా చెప్పండి. ; done\""),
-            "స్పష్టంగా చెప్పండి."
+            spoken("say Let me know your request. ; done"),
+            "Let me know your request."
         );
+        assert_eq!(spoken("say \"స్పష్టంగా చెప్పండి. ; done\""), "స్పష్టంగా చెప్పండి.");
         // Genuine sentences ending in "done" are kept.
-        assert_eq!(spoken(r#"say "The download is done""#), "The download is done");
+        assert_eq!(
+            spoken(r#"say "The download is done""#),
+            "The download is done"
+        );
         assert_eq!(spoken(r#"say "All done.""#), "All done.");
         assert_eq!(spoken(r#"say "Done; done? No""#), "Done; done? No");
     }
