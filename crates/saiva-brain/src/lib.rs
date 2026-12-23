@@ -9,6 +9,7 @@ mod dispatcher;
 mod download;
 mod error;
 mod features;
+mod http;
 mod live;
 mod memlayer;
 mod ort_runtime;
@@ -45,10 +46,11 @@ pub use stt::{
 };
 pub use voice::{AuthorizedTranscript, VoicePipeline, VoicePush};
 pub use voice_auth::{
-    build_embedder, consistent_enrollment_indices, cosine_similarity, env_truthy,
-    l2_normalize, read_wav_pcm16, speech_activity, trim_silence, SpeechActivity,
-    LastSpeakerInfo, RejectReason, SpeakerEmbedder, SpeakerProfile, SpectralSpeakerEmbedder,
-    VerifiedVia, VoiceAuthConfig, VoiceAuthDecision, VoiceAuthMiddleware, VoiceAuthStatus,
-    VoiceprintStore, DEFAULT_VOICE_AUTH_MIN_MS, DEFAULT_VOICE_AUTH_THRESHOLD,
-    DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
+    build_embedder, consistent_enrollment_indices, cosine_similarity, embed_speaker_utterance,
+    embedding_stats, env_truthy, extract_voiced_pcm, l2_normalize, prepare_speaker_pcm,
+    read_wav_pcm16, remove_dc, score_against_store, speaker_embed_windows, speech_activity,
+    trim_silence, LastSpeakerInfo, RejectReason, SpeakerEmbedder, SpeakerProfile,
+    SpectralSpeakerEmbedder, SpeechActivity, VerifiedVia, VoiceAuthConfig, VoiceAuthDecision,
+    VoiceAuthMiddleware, VoiceAuthStatus, VoiceScoreReport, VoiceprintStore,
+    DEFAULT_VOICE_AUTH_MIN_MS, DEFAULT_VOICE_AUTH_THRESHOLD, DEFAULT_VOICE_AUTH_TRUST_WINDOW_SECS,
 };

@@ -1,5 +1,7 @@
 use saiva_core::{AuditLogger, ExecutionMode};
-use saiva_daemon::{client_call, endpoint, run_daemon};
+#[cfg(windows)]
+use saiva_daemon::endpoint;
+use saiva_daemon::{client_call, run_daemon};
 use saiva_protocol::{IpcMethod, IpcRequest, Origin};
 use serde_json::json;
 

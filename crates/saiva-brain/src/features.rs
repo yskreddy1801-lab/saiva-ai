@@ -270,7 +270,6 @@ fn mel_to_hz(mel: f32, slaney: bool) -> f32 {
     }
 }
 
-
 /// 80-bin log-mel filterbank in `[frames, 80]` row-major layout for speaker
 /// embedding ONNX models (WeSpeaker, 3D-Speaker, CampPlus) with per-utterance
 /// cepstral mean normalization (CMN).
@@ -342,7 +341,6 @@ mod tests {
         assert!(frames > 50);
     }
 
-
     #[test]
     fn speaker_fbank_is_gain_invariant_for_quiet_mic_audio() {
         // Voiced harmonic signal with a little aspiration noise, at a normal
@@ -365,9 +363,7 @@ mod tests {
                 let t = i as f32 / 16_000.0;
                 let env = 0.6 + 0.4 * (2.0 * std::f32::consts::PI * 3.0 * t).sin();
                 let harm: f32 = (1..=30)
-                    .map(|h| {
-                        (2.0 * std::f32::consts::PI * 120.0 * h as f32 * t).sin() / h as f32
-                    })
+                    .map(|h| (2.0 * std::f32::consts::PI * 120.0 * h as f32 * t).sin() / h as f32)
                     .sum();
                 env * (harm + 0.15 * noise[i])
             })
@@ -379,7 +375,10 @@ mod tests {
         };
         let target_rms = 32768.0 * 10f64.powf(-35.0 / 20.0);
         let g = target_rms / rms(&normal);
-        let quiet: Vec<i16> = normal.iter().map(|&v| (v as f64 * g).round() as i16).collect();
+        let quiet: Vec<i16> = normal
+            .iter()
+            .map(|&v| (v as f64 * g).round() as i16)
+            .collect();
         let quiet_db = 20.0 * (rms(&quiet) / 32768.0).log10();
         assert!((quiet_db + 35.0).abs() < 0.5, "quiet rms {quiet_db} dBFS");
         let (a, fa) = fbank_80(&normal);
@@ -392,5 +391,4 @@ mod tests {
         assert!(median < 0.02, "quiet-mic fbank median diff {median}");
         assert!(p99 < 0.25, "quiet-mic fbank p99 diff {p99}");
     }
-
 }

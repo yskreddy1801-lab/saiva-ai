@@ -70,7 +70,7 @@ The loopback client accepts only `127.0.0.1` and `::1`, refuses redirects and pr
 | `saiva-daemon` | Resident owner, DesktopClaim, named-pipe / Unix IPC |
 | `saiva-cli` | `saiva` binary: daemon, run, TUI, MCP, ACP, models |
 
-See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, IPC protocol, safety invariants, and Windows API choices.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the state machine, IPC protocol, safety invariants, and Windows API choices. Production packaging, remaining GA prerequisites, and the live verification checklist are in [docs/production-readiness.md](docs/production-readiness.md).
 
 ## Safety
 

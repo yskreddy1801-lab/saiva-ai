@@ -4,7 +4,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use saiva_core::{
-    composite_private, draw_som_overlay, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError, ScreenCapture, SomBox, WindowObservation, WindowProbe,
+    composite_private, draw_som_overlay, scale_to_max_edge, CaptureRect, CapturedFrame, CoreError,
+    ScreenCapture, SomBox, WindowObservation, WindowProbe,
 };
 use windows::core::Interface;
 use windows::Graphics::Capture::{Direct3D11CaptureFramePool, GraphicsCaptureItem};
@@ -91,7 +92,11 @@ impl WindowsCapture {
     ) -> Result<CapturedFrame, CoreError> {
         enable_thread_dpi();
         crate::private::hold_mta();
-        let effective_overlay = if self.private.is_some() { None } else { overlay };
+        let effective_overlay = if self.private.is_some() {
+            None
+        } else {
+            overlay
+        };
         // Bind the frame to the window state just before the pixels are grabbed.
         let observation = crate::observe::observe();
         let bind = |mut frame: CapturedFrame| {
@@ -168,7 +173,10 @@ fn finish_frame(
     })
 }
 
-fn capture_gdi(private: Option<&PrivateTarget>, overlay: Option<(&[SomBox], bool)>) -> Result<CapturedFrame, CoreError> {
+fn capture_gdi(
+    private: Option<&PrivateTarget>,
+    overlay: Option<(&[SomBox], bool)>,
+) -> Result<CapturedFrame, CoreError> {
     unsafe {
         let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
         let y = GetSystemMetrics(SM_YVIRTUALSCREEN);

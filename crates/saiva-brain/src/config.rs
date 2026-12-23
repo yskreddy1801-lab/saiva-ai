@@ -262,7 +262,8 @@ impl AppConfig {
         if let Some(lang) = lang_override {
             self.voice.stt_language = keep_explicit_stt_language(Some(lang));
         } else {
-            self.voice.stt_language = keep_explicit_stt_language(self.voice.stt_language.as_deref());
+            self.voice.stt_language =
+                keep_explicit_stt_language(self.voice.stt_language.as_deref());
         }
         if let Some(prompt) = prompt_override {
             let trimmed = prompt.trim();
@@ -322,9 +323,9 @@ impl AppConfig {
             let voice = self.voice.stt.trim().to_string();
             if crate::stt::openai_stt_model(&speech).is_some() {
                 self.voice.stt = speech;
-            } else if crate::stt::openai_stt_model(&voice).is_some() {
-                self.routing.speech = voice;
-            } else if !voice.is_empty() && voice != "parakeet:v3" && speech == "parakeet:v3" {
+            } else if crate::stt::openai_stt_model(&voice).is_some()
+                || (!voice.is_empty() && voice != "parakeet:v3" && speech == "parakeet:v3")
+            {
                 self.routing.speech = voice;
             } else if !speech.is_empty() {
                 // routing.speech is what status reports; keep the engine in sync.
@@ -332,7 +333,12 @@ impl AppConfig {
             }
         }
         let external = crate::stt::openai_stt_model(&self.voice.stt).is_some()
-            || self.voice.stt.trim().to_ascii_lowercase().starts_with("groq");
+            || self
+                .voice
+                .stt
+                .trim()
+                .to_ascii_lowercase()
+                .starts_with("groq");
         if external && !self.voice.wake_word {
             self.voice.local_only = false;
         }

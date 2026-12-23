@@ -1,5 +1,3 @@
-use std::time::Duration;
-
 use async_trait_placeholder::AsyncStream;
 use futures_util::stream::{self, StreamExt};
 use serde_json::json;
@@ -15,12 +13,7 @@ fn http_client() -> Result<reqwest::Client, BrainError> {
     if let Some(client) = CLIENT.get() {
         return Ok(client.clone());
     }
-    let client = reqwest::Client::builder()
-        .connect_timeout(Duration::from_secs(10))
-        .pool_idle_timeout(Duration::from_secs(30))
-        .tcp_keepalive(Duration::from_secs(15))
-        .build()
-        .map_err(|e| BrainError::Provider(e.to_string()))?;
+    let client = crate::http::planner_client()?;
     Ok(CLIENT.get_or_init(|| client).clone())
 }
 
@@ -92,13 +85,13 @@ pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
     }
 }
 
-    /// Build the user message content: plain text when there is no screenshot,
-    /// or a multimodal array with the text plus a base64 JPEG image_url.
-    pub fn user_message_content(
-        prompt: &str,
-        screenshot_hint: &str,
-        jpeg: Option<&[u8]>,
-    ) -> serde_json::Value {
+/// Build the user message content: plain text when there is no screenshot,
+/// or a multimodal array with the text plus a base64 JPEG image_url.
+pub fn user_message_content(
+    prompt: &str,
+    screenshot_hint: &str,
+    jpeg: Option<&[u8]>,
+) -> serde_json::Value {
     let text = if screenshot_hint.trim().is_empty() {
         prompt.to_string()
     } else {
@@ -124,10 +117,7 @@ pub fn vision_detail_for_request(_prompt: &str) -> &'static str {
 /// max_completion_tokens, reject custom temperature, and accept reasoning_effort.
 pub fn is_reasoning_model(model: &str) -> bool {
     let m = model.trim().to_ascii_lowercase();
-    m.starts_with("gpt-5")
-        || m.starts_with("o1")
-        || m.starts_with("o3")
-        || m.starts_with("o4")
+    m.starts_with("gpt-5") || m.starts_with("o1") || m.starts_with("o3") || m.starts_with("o4")
 }
 
 /// Choose reasoning_effort for GPT-5 / o-series models. Defaults to "low" for
@@ -214,17 +204,20 @@ async fn openai_compat_stream(
     };
     let client = http_client()?;
     let body = build_openai_chat_body(model, prompt, screenshot_hint, jpeg.as_deref());
-    let mut req = client
-        .post(format!("{base}/chat/completions"))
-        .timeout(Duration::from_secs(60))
-        .json(&body);
-    if !api_key.is_empty() {
-        req = req.bearer_auth(api_key.trim());
-    }
-    let resp = req
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
+    let url = format!("{base}/chat/completions");
+    let api_key = api_key.trim().to_string();
+    let resp = crate::http::send_with_retry(|| {
+        let mut req = client
+            .post(&url)
+            .timeout(crate::http::PLANNER_TIMEOUT)
+            .json(&body);
+        if !api_key.is_empty() {
+            req = req.bearer_auth(&api_key);
+        }
+        req
+    })
+    .await
+    .map_err(|e| BrainError::Provider(format!("{} request failed: {e}", binding.provider())))?;
     let status = resp.status();
     if !status.is_success() {
         let body_text = resp.text().await.unwrap_or_default();
@@ -252,7 +245,10 @@ async fn openai_compat_stream(
                         }
                     }
                     Some(Err(e)) => {
-                        return Some((Err(BrainError::Provider(e.to_string())), (inner, buf, true)));
+                        return Some((
+                            Err(BrainError::Provider(e.to_string())),
+                            (inner, buf, true),
+                        ));
                     }
                     None => {
                         let tail = parse_sse_line(buf.trim());
@@ -339,7 +335,6 @@ pub fn planner_system_prompt() -> &'static str {
      Requests like \"open <person> chat\" mean navigate inside the current app; do not launch a new app for them.\n\
      Multilingual support: user requests may be in English, Telugu (తెలుగు), or mixed Tenglish (Telugu-English). Understand the user's intent regardless of language, use any provided long-term user memory alongside recent session history, and always output standard structured desktop commands (click, press, type, open, scroll, say, done)."
 }
-
 
 /// Set SAIVA_USE_CUA=1 (or true/yes/on) to route `openai:<model>` through
 /// OpenAI's native Responses API `computer` tool (`/v1/responses`).
@@ -456,7 +451,11 @@ fn cua_scroll_pixels_to_notches(px: i64) -> i32 {
         return 0;
     }
     let mag = ((px.abs() + 99) / 100).clamp(1, 10) as i32;
-    if px > 0 { mag } else { -mag }
+    if px > 0 {
+        mag
+    } else {
+        -mag
+    }
 }
 
 fn translate_cua_action(action: &serde_json::Value) -> Option<String> {
@@ -596,7 +595,6 @@ pub fn translate_cua_response_to_dsl(resp: &serde_json::Value) -> Vec<String> {
     }
     lines
 }
-
 
 /// Stateful per-turn tracking for OpenAI Responses API Computer Use
 /// (`/v1/responses`), preserving `previous_response_id` and the pending
@@ -754,7 +752,10 @@ fn compact_cua_step_note(prompt: &str, screenshot_hint: &str) -> Option<String> 
             continue;
         }
         if in_windows {
-            if trimmed.starts_with("Visible accessibility elements") || trimmed.starts_with('#') || trimmed.is_empty() {
+            if trimmed.starts_with("Visible accessibility elements")
+                || trimmed.starts_with('#')
+                || trimmed.is_empty()
+            {
                 break;
             }
             win_lines.push(trimmed.to_string());
@@ -799,14 +800,15 @@ async fn post_openai_responses(
     api_key: &str,
     body: &serde_json::Value,
 ) -> Result<serde_json::Value, BrainError> {
-    let resp = client
-        .post("https://api.openai.com/v1/responses")
-        .timeout(Duration::from_secs(90))
-        .bearer_auth(api_key.trim())
-        .json(body)
-        .send()
-        .await
-        .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
+    let resp = crate::http::send_with_retry(|| {
+        client
+            .post("https://api.openai.com/v1/responses")
+            .timeout(crate::http::CUA_TIMEOUT)
+            .bearer_auth(api_key.trim())
+            .json(body)
+    })
+    .await
+    .map_err(|e| BrainError::Provider(format!("openai-cua request failed: {e}")))?;
     let status = resp.status();
     let body_text = resp.text().await.unwrap_or_default();
     if !status.is_success() {
@@ -914,22 +916,37 @@ mod tests {
 
     #[test]
     fn multimodal_payload_includes_base64_jpeg_at_high_detail() {
-        let content = user_message_content("Select unread.", "Screen size: 1920x1080 pixels.", Some(&[0xFF, 0xD8, 0xFF, 0xD9]));
+        let content = user_message_content(
+            "Select unread.",
+            "Screen size: 1920x1080 pixels.",
+            Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
+        );
         let parts = content.as_array().expect("multimodal array");
         assert_eq!(parts[0]["type"], "text");
         assert!(parts[0]["text"].as_str().unwrap().contains("1920x1080"));
         assert_eq!(parts[1]["type"], "image_url");
-        assert!(parts[1]["image_url"]["url"].as_str().unwrap().starts_with("data:image/jpeg;base64,/9j/"));
+        assert!(parts[1]["image_url"]["url"]
+            .as_str()
+            .unwrap()
+            .starts_with("data:image/jpeg;base64,/9j/"));
         assert_eq!(parts[1]["image_url"]["detail"], "high");
     }
 
     #[test]
     fn vision_detail_defaults_to_high_for_all_requests() {
-        assert_eq!(vision_detail_for_request("Current user request: Select unread."), "high");
-        assert_eq!(vision_detail_for_request("Current user request: Open Microsoft Edge"), "high");
+        assert_eq!(
+            vision_detail_for_request("Current user request: Select unread."),
+            "high"
+        );
+        assert_eq!(
+            vision_detail_for_request("Current user request: Open Microsoft Edge"),
+            "high"
+        );
         assert_eq!(vision_detail_for_request("scroll down chat window"), "high");
         assert_eq!(
-            vision_detail_for_request("go to calendar and check for the meeting scheduled for me today"),
+            vision_detail_for_request(
+                "go to calendar and check for the meeting scheduled for me today"
+            ),
             "high"
         );
         let content = user_message_content(
@@ -937,7 +954,10 @@ mod tests {
             "Screen size: 1920x1080 pixels.",
             Some(&[0xFF, 0xD8, 0xFF, 0xD9]),
         );
-        assert_eq!(content.as_array().unwrap()[1]["image_url"]["detail"], "high");
+        assert_eq!(
+            content.as_array().unwrap()[1]["image_url"]["detail"],
+            "high"
+        );
     }
 
     #[test]
@@ -971,7 +991,9 @@ mod tests {
         let p = planner_system_prompt();
         assert!(p.contains("NEVER use move X Y or hover X Y to focus a text box"));
         assert!(p.contains("ALWAYS emit click X Y on the target field before press ctrl+a"));
-        assert!(p.contains("click the To input, type the recipient email address, then press enter"));
+        assert!(
+            p.contains("click the To input, type the recipient email address, then press enter")
+        );
         assert!(p.contains("click the Subject input"));
         assert!(p.contains("click the email body area below the subject line"));
         assert!(p.contains("verify against the CURRENT screenshot"));
@@ -981,7 +1003,9 @@ mod tests {
     #[test]
     fn planner_prompt_treats_foreground_app_as_ground_truth_and_keeps_say_clean() {
         let p = planner_system_prompt();
-        assert!(p.contains("Treat them as authoritative for which application is currently focused"));
+        assert!(
+            p.contains("Treat them as authoritative for which application is currently focused")
+        );
         assert!(p.contains("NEVER claim you are inside an app"));
         assert!(p.contains("Grok Bot.exe"));
         assert!(p.contains("actually launch or focus it with open"));
@@ -1036,7 +1060,10 @@ mod tests {
         assert!(!is_reasoning_model("gpt-4.1"));
         assert!(!is_reasoning_model("gpt-4o"));
         assert_eq!(reasoning_effort_from_value(None).as_deref(), Some("low"));
-        assert_eq!(reasoning_effort_from_value(Some("medium")).as_deref(), Some("medium"));
+        assert_eq!(
+            reasoning_effort_from_value(Some("medium")).as_deref(),
+            Some("medium")
+        );
         assert_eq!(reasoning_effort_from_value(Some("none")), None);
     }
 
@@ -1046,7 +1073,9 @@ mod tests {
         assert!(p.contains("click #N"));
         assert!(p.contains("Set-of-Mark visual grounding"));
         assert!(p.contains("200px pixel ruler"));
-        assert!(p.contains("NEVER click inside the email body area to type a recipient email address"));
+        assert!(
+            p.contains("NEVER click inside the email body area to type a recipient email address")
+        );
     }
 
     #[test]
@@ -1061,7 +1090,10 @@ mod tests {
         assert_eq!(body["tools"][0]["type"], "computer");
         assert_eq!(body["input"][0]["content"][1]["type"], "input_image");
         assert_eq!(body["input"][0]["content"][1]["detail"], "original");
-        assert!(body["instructions"].as_str().unwrap().contains("Grok Bot.exe"));
+        assert!(body["instructions"]
+            .as_str()
+            .unwrap()
+            .contains("Grok Bot.exe"));
         assert!(is_cua_brain_spec("openai-cua:gpt-5.4"));
         assert!(use_cua_from_value(Some("1")));
         assert!(!use_cua_from_value(Some("0")));
@@ -1126,7 +1158,6 @@ mod tests {
         assert!(done_lines[1].starts_with("done "));
     }
 
-
     #[test]
     fn inspects_screenshot_only_computer_call_and_builds_computer_call_output() {
         let shot_resp = serde_json::json!({
@@ -1155,7 +1186,10 @@ mod tests {
         assert_eq!(out_body["previous_response_id"], "resp_turn1");
         assert_eq!(out_body["input"][0]["type"], "computer_call_output");
         assert_eq!(out_body["input"][0]["call_id"], "call_shot_1");
-        assert_eq!(out_body["input"][0]["output"]["type"], "computer_screenshot");
+        assert_eq!(
+            out_body["input"][0]["output"]["type"],
+            "computer_screenshot"
+        );
         assert_eq!(out_body["input"][0]["output"]["detail"], "original");
 
         let action_resp = serde_json::json!({
@@ -1176,15 +1210,20 @@ mod tests {
         assert!(insp2.has_computer_call);
         assert!(!insp2.is_screenshot_only);
         let dsl = translate_cua_response_to_dsl(&action_resp);
-        assert_eq!(dsl, vec!["press win\n", "type \"Microsoft Edge\"\n", "press enter\n"]);
+        assert_eq!(
+            dsl,
+            vec!["press win\n", "type \"Microsoft Edge\"\n", "press enter\n"]
+        );
     }
-
 
     #[test]
     fn cua_step_note_carries_preflight_and_readback_problems() {
         let prompt = "Actions already taken:\nStep 1 executed: click 1 2\nStep 1 failed: press enter -> preflight_failed: focus_changed; re-observe before acting\nStep 2 executed: type \"hi\" [readback: MISMATCH, field does not show the typed text]";
         let note = compact_cua_step_note(prompt, "").expect("note");
-        assert!(note.contains("preflight_failed") && note.contains("readback: MISMATCH"), "{note}");
+        assert!(
+            note.contains("preflight_failed") && note.contains("readback: MISMATCH"),
+            "{note}"
+        );
         assert!(!note.contains("click 1 2"), "{note}");
     }
 

@@ -260,7 +260,10 @@ mod tests {
         assert!((ease_out_cubic(0.0) - 0.0).abs() < 1e-9);
         assert!((ease_out_cubic(1.0) - 1.0).abs() < 1e-9);
         let mid = ease_out_cubic(0.5);
-        assert!(mid > 0.5 && mid < 1.0, "ease-out should front-load motion: {mid}");
+        assert!(
+            mid > 0.5 && mid < 1.0,
+            "ease-out should front-load motion: {mid}"
+        );
         assert!(ease_out_cubic(0.25) < ease_out_cubic(0.75));
     }
 

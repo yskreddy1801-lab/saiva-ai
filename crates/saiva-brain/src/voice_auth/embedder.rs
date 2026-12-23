@@ -117,14 +117,14 @@ impl SpeakerEmbedder for SpectralSpeakerEmbedder {
         let scale = (2.0 / N_MELS as f32).sqrt();
         for (idx, &t) in active.iter().enumerate() {
             let row = &fbank[t * N_MELS..(t + 1) * N_MELS];
-            for c_idx in 0..N_MFCC {
+            for (c_idx, coeff) in mfccs[idx].iter_mut().enumerate() {
                 let c = (c_idx + 1) as f32;
                 let mut sum = 0.0f32;
                 for (m, &val) in row.iter().enumerate() {
                     let angle = std::f32::consts::PI * c * (m as f32 + 0.5) / N_MELS as f32;
                     sum += val * angle.cos();
                 }
-                mfccs[idx][c_idx] = sum * scale;
+                *coeff = sum * scale;
             }
         }
 
@@ -184,11 +184,11 @@ impl SpeakerEmbedder for SpectralSpeakerEmbedder {
         let bins_per_band = N_MELS / N_BANDS;
         for &t in &active {
             let row = &fbank[t * N_MELS..(t + 1) * N_MELS];
-            for b in 0..N_BANDS {
+            for (b, energy) in band_energy.iter_mut().enumerate() {
                 let start = b * bins_per_band;
                 let end = start + bins_per_band;
                 let avg = row[start..end].iter().sum::<f32>() / bins_per_band as f32;
-                band_energy[b] += avg;
+                *energy += avg;
             }
         }
         let band_mean = band_energy.iter().sum::<f32>() / (N_BANDS as f32 * n_active as f32);
@@ -199,10 +199,18 @@ impl SpeakerEmbedder for SpectralSpeakerEmbedder {
         l2_normalize(&mut g_bands);
 
         let mut emb = Vec::with_capacity(Self::DIM);
-        for v in g_means { emb.push(v * 0.55); }
-        for v in g_stds { emb.push(v * 0.18); }
-        for v in g_deltas { emb.push(v * 0.12); }
-        for v in g_bands { emb.push(v * 0.15); }
+        for v in g_means {
+            emb.push(v * 0.55);
+        }
+        for v in g_stds {
+            emb.push(v * 0.18);
+        }
+        for v in g_deltas {
+            emb.push(v * 0.12);
+        }
+        for v in g_bands {
+            emb.push(v * 0.15);
+        }
         l2_normalize(&mut emb);
         Ok(emb)
     }
@@ -280,9 +288,9 @@ impl SpeakerEmbedder for OnnxSpeakerEmbedder {
                 self.output_name
             ))
         })?;
-        let (_, data) = out_val
-            .try_extract_tensor::<f32>()
-            .map_err(|e| BrainError::Provider(format!("failed to extract embedding tensor: {e}")))?;
+        let (_, data) = out_val.try_extract_tensor::<f32>().map_err(|e| {
+            BrainError::Provider(format!("failed to extract embedding tensor: {e}"))
+        })?;
         let mut emb = data.to_vec();
         if emb.is_empty() {
             return Err(BrainError::Provider(

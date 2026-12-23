@@ -63,7 +63,9 @@ pub fn readback_suffix(expected: &str, value: &FieldValue) -> Option<&'static st
     match value {
         FieldValue::Password => Some(READBACK_PASSWORD),
         FieldValue::Unavailable => None,
-        FieldValue::Text(actual) if normalize(actual).contains(expected) => Some(READBACK_CONFIRMED),
+        FieldValue::Text(actual) if normalize(actual).contains(expected) => {
+            Some(READBACK_CONFIRMED)
+        }
         FieldValue::Text(_) => Some(READBACK_MISMATCH),
     }
 }
@@ -74,14 +76,42 @@ mod tests {
 
     #[test]
     fn focused_dialog_and_interactive_nodes_outrank_passive_text() {
-        let base = RankSignals { named: true, enabled: true, ..Default::default() };
+        let base = RankSignals {
+            named: true,
+            enabled: true,
+            ..Default::default()
+        };
         let items = vec![
             (base, "text"),
-            (RankSignals { interactive: true, ..base }, "button"),
-            (RankSignals { in_dialog_or_menu: true, interactive: true, ..base }, "dialog ok"),
-            (RankSignals { focused: true, selected: true, interactive: true, ..base }, "focused"),
+            (
+                RankSignals {
+                    interactive: true,
+                    ..base
+                },
+                "button",
+            ),
+            (
+                RankSignals {
+                    in_dialog_or_menu: true,
+                    interactive: true,
+                    ..base
+                },
+                "dialog ok",
+            ),
+            (
+                RankSignals {
+                    focused: true,
+                    selected: true,
+                    interactive: true,
+                    ..base
+                },
+                "focused",
+            ),
         ];
-        assert_eq!(rank_and_prune(items, 3), vec!["focused", "dialog ok", "button"]);
+        assert_eq!(
+            rank_and_prune(items, 3),
+            vec!["focused", "dialog ok", "button"]
+        );
     }
 
     #[test]
@@ -96,11 +126,17 @@ mod tests {
     #[test]
     fn readback_confirms_mismatches_and_never_echoes_contents() {
         let ok = FieldValue::Text("Hi\u{a0}there\r\nsecond".into());
-        assert_eq!(readback_suffix("Hi there\nsecond", &ok), Some(READBACK_CONFIRMED));
+        assert_eq!(
+            readback_suffix("Hi there\nsecond", &ok),
+            Some(READBACK_CONFIRMED)
+        );
         let bad = readback_suffix("hello", &FieldValue::Text("private notes".into())).unwrap();
         assert_eq!(bad, READBACK_MISMATCH);
         assert!(!bad.contains("private"));
-        assert_eq!(readback_suffix("hunter2", &FieldValue::Password), Some(READBACK_PASSWORD));
+        assert_eq!(
+            readback_suffix("hunter2", &FieldValue::Password),
+            Some(READBACK_PASSWORD)
+        );
         assert_eq!(readback_suffix("x", &FieldValue::Unavailable), None);
     }
 }

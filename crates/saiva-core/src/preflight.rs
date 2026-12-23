@@ -59,7 +59,9 @@ pub fn is_global_hotkey(keys: &[String]) -> bool {
     let mut others = Vec::new();
     for key in keys {
         match key.trim().to_ascii_lowercase().as_str() {
-            "win" | "lwin" | "rwin" | "windows" | "super" | "meta" | "cmd" | "command" => win = true,
+            "win" | "lwin" | "rwin" | "windows" | "super" | "meta" | "cmd" | "command" => {
+                win = true
+            }
             "ctrl" | "control" => ctrl = true,
             "alt" | "option" => alt = true,
             "shift" => shift = true,
@@ -168,14 +170,32 @@ mod tests {
     #[test]
     fn global_hotkeys_are_recognised() {
         for spec in [
-            "win", "win+s", "win+r", "super+e", "alt+tab", "alt+shift+tab", "ctrl+alt+tab",
-            "ctrl+esc", "alt+escape", "ctrl+shift+esc", "ctrl+alt+del", "ctrl+alt+delete",
+            "win",
+            "win+s",
+            "win+r",
+            "super+e",
+            "alt+tab",
+            "alt+shift+tab",
+            "ctrl+alt+tab",
+            "ctrl+esc",
+            "alt+escape",
+            "ctrl+shift+esc",
+            "ctrl+alt+del",
+            "ctrl+alt+delete",
         ] {
             assert!(is_global_hotkey(&chord(spec)), "{spec}");
         }
         for spec in [
-            "enter", "tab", "shift+tab", "ctrl+tab", "escape", "ctrl+s", "alt+f4", "delete",
-            "ctrl+delete", "ctrl+l",
+            "enter",
+            "tab",
+            "shift+tab",
+            "ctrl+tab",
+            "escape",
+            "ctrl+s",
+            "alt+f4",
+            "delete",
+            "ctrl+delete",
+            "ctrl+l",
         ] {
             assert!(!is_global_hotkey(&chord(spec)), "{spec}");
         }
@@ -197,7 +217,10 @@ mod tests {
         p.point_on_taskbar = true;
         assert_eq!(evaluate_preflight(&observed(), &p, INSIDE), Ok(()));
         p.screen = (1280, 720);
-        assert_eq!(evaluate_preflight(&observed(), &p, outside), Err("screen size changed"));
+        assert_eq!(
+            evaluate_preflight(&observed(), &p, outside),
+            Err("screen size changed")
+        );
     }
 
     #[test]
@@ -212,7 +235,10 @@ mod tests {
         p.bounds = (104, 100, 904, 700);
         assert!(evaluate_preflight(&observed(), &p, KEYS).is_ok());
         p.bounds = (105, 100, 905, 700);
-        assert_eq!(evaluate_preflight(&observed(), &p, KEYS), Err("window moved or resized"));
+        assert_eq!(
+            evaluate_preflight(&observed(), &p, KEYS),
+            Err("window moved or resized")
+        );
     }
 
     #[test]
@@ -239,7 +265,10 @@ mod tests {
     fn focus_change_minimize_and_close_are_rejected() {
         let mut p = probe();
         p.foreground = 42;
-        assert_eq!(evaluate_preflight(&observed(), &p, KEYS), Err("focus_changed"));
+        assert_eq!(
+            evaluate_preflight(&observed(), &p, KEYS),
+            Err("focus_changed")
+        );
         p = probe();
         p.minimized = true;
         assert!(evaluate_preflight(&observed(), &p, KEYS).is_err());

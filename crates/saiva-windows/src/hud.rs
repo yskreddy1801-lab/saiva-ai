@@ -12,13 +12,13 @@ use saiva_protocol::{GuideShape, MouseButton, Origin};
 use windows::core::w;
 use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM};
 use windows::Win32::Graphics::Gdi::{
-    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject, DrawTextW,
-    GetDC, GetStockObject, LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject, SetBkMode,
-    SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB, CLIP_DEFAULT_PRECIS,
-    DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER, DT_END_ELLIPSIS, DT_LEFT,
-    DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION, FONT_OUTPUT_PRECISION,
-    FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, HOLLOW_BRUSH, OUT_DEFAULT_PRECIS, PS_SOLID,
-    TRANSPARENT,
+    CreateCompatibleDC, CreateDIBSection, CreateFontW, CreatePen, DeleteDC, DeleteObject,
+    DrawTextW, GetDC, GetStockObject, LineTo, MoveToEx, ReleaseDC, ScreenToClient, SelectObject,
+    SetBkMode, SetTextColor, ANTIALIASED_QUALITY, BITMAPINFO, BITMAPINFOHEADER, BI_RGB,
+    CLIP_DEFAULT_PRECIS, DEFAULT_CHARSET, DEFAULT_PITCH, DIB_RGB_COLORS, DT_CENTER,
+    DT_END_ELLIPSIS, DT_LEFT, DT_NOPREFIX, DT_SINGLELINE, DT_VCENTER, FONT_CLIP_PRECISION,
+    FONT_OUTPUT_PRECISION, FONT_QUALITY, FW_NORMAL, FW_SEMIBOLD, HDC, HGDIOBJ, HOLLOW_BRUSH,
+    OUT_DEFAULT_PRECIS, PS_SOLID, TRANSPARENT,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CreateWindowExW, DefWindowProcW, GetMessageExtraInfo, GetSystemMetrics, KillTimer,
@@ -444,9 +444,9 @@ unsafe fn pump(hwnd: HWND, overlay: HWND, inner: &Arc<Mutex<HudInner>>, tray: &W
         let stop_timer = {
             let mut state = inner.lock().unwrap();
             let now = Instant::now();
-            state
-                .ripples
-                .retain(|r| now.duration_since(r.started).as_secs_f32() * 1000.0 < RIPPLE_DURATION_MS);
+            state.ripples.retain(|r| {
+                now.duration_since(r.started).as_secs_f32() * 1000.0 < RIPPLE_DURATION_MS
+            });
             if let Some((_, ts)) = &state.last_fx {
                 if now.duration_since(*ts) >= Duration::from_millis(FX_BADGE_TTL_MS) {
                     state.last_fx = None;
@@ -703,7 +703,14 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
         bottom: title_bottom,
     };
     unsafe {
-        draw_text(mem, &title, &mut title_rect, title_font, 0x00FFFFFF, text_flags);
+        draw_text(
+            mem,
+            &title,
+            &mut title_rect,
+            title_font,
+            0x00FFFFFF,
+            text_flags,
+        );
     }
     if has_sub {
         let mut sub_rect = RECT {
@@ -713,7 +720,14 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
             bottom: PILL_H - 5,
         };
         unsafe {
-            draw_text(mem, &status, &mut sub_rect, sub_font, 0x00B8C0CC, text_flags);
+            draw_text(
+                mem,
+                &status,
+                &mut sub_rect,
+                sub_font,
+                0x00B8C0CC,
+                text_flags,
+            );
         }
     }
     let mut chip_rect = RECT {
@@ -955,6 +969,13 @@ unsafe fn paint_layered(hwnd: HWND, width: i32, height: i32, inner: &Arc<Mutex<H
     }
 }
 
+/// Mutable BGRA DIB view used by overlay raster helpers.
+struct PixelCanvas<'a> {
+    pixels: &'a mut [u8],
+    width: i32,
+    height: i32,
+}
+
 /// Blend an RGBA pixel onto a premultiplied BGRA DIB buffer at `(x, y)`.
 fn blend_px(pixels: &mut [u8], width: i32, height: i32, x: i32, y: i32, rgb: [f32; 3], alpha: f32) {
     if x < 0 || y < 0 || x >= width || y >= height || alpha <= 0.0 {
@@ -977,9 +998,7 @@ fn blend_px(pixels: &mut [u8], width: i32, height: i32, x: i32, y: i32, rgb: [f3
 }
 
 fn draw_ring_px(
-    pixels: &mut [u8],
-    width: i32,
-    height: i32,
+    canvas: &mut PixelCanvas<'_>,
     cx: i32,
     cy: i32,
     radius: f32,
@@ -989,9 +1008,9 @@ fn draw_ring_px(
 ) {
     let bound = (radius + thickness + 2.0).ceil() as i32;
     let min_x = (cx - bound).max(0);
-    let max_x = (cx + bound).min(width - 1);
+    let max_x = (cx + bound).min(canvas.width - 1);
     let min_y = (cy - bound).max(0);
-    let max_y = (cy + bound).min(height - 1);
+    let max_y = (cy + bound).min(canvas.height - 1);
     let half_t = thickness * 0.5;
     for y in min_y..=max_y {
         for x in min_x..=max_x {
@@ -999,16 +1018,22 @@ fn draw_ring_px(
             let edge = (d - radius).abs();
             let cov = (half_t + 0.7 - edge).clamp(0.0, 1.0);
             if cov > 0.0 {
-                blend_px(pixels, width, height, x, y, rgb, alpha * cov);
+                blend_px(
+                    canvas.pixels,
+                    canvas.width,
+                    canvas.height,
+                    x,
+                    y,
+                    rgb,
+                    alpha * cov,
+                );
             }
         }
     }
 }
 
 fn draw_dot_px(
-    pixels: &mut [u8],
-    width: i32,
-    height: i32,
+    canvas: &mut PixelCanvas<'_>,
     cx: i32,
     cy: i32,
     radius: f32,
@@ -1017,23 +1042,35 @@ fn draw_dot_px(
 ) {
     let bound = (radius + 2.0).ceil() as i32;
     let min_x = (cx - bound).max(0);
-    let max_x = (cx + bound).min(width - 1);
+    let max_x = (cx + bound).min(canvas.width - 1);
     let min_y = (cy - bound).max(0);
-    let max_y = (cy + bound).min(height - 1);
+    let max_y = (cy + bound).min(canvas.height - 1);
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let cov = circle_coverage(x as f32 + 0.5, y as f32 + 0.5, cx as f32 + 0.5, cy as f32 + 0.5, radius);
+            let cov = circle_coverage(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                cx as f32 + 0.5,
+                cy as f32 + 0.5,
+                radius,
+            );
             if cov > 0.0 {
-                blend_px(pixels, width, height, x, y, rgb, alpha * cov);
+                blend_px(
+                    canvas.pixels,
+                    canvas.width,
+                    canvas.height,
+                    x,
+                    y,
+                    rgb,
+                    alpha * cov,
+                );
             }
         }
     }
 }
 
 fn draw_rounded_badge_bg(
-    pixels: &mut [u8],
-    width: i32,
-    height: i32,
+    canvas: &mut PixelCanvas<'_>,
     left: i32,
     top: i32,
     bw: i32,
@@ -1045,18 +1082,38 @@ fn draw_rounded_badge_bg(
     let cy = top as f32 + bh as f32 / 2.0;
     let r = (bh as f32 / 2.0).min(11.0);
     let min_x = left.max(0);
-    let max_x = (left + bw).min(width - 1);
+    let max_x = (left + bw).min(canvas.width - 1);
     let min_y = top.max(0);
-    let max_y = (top + bh).min(height - 1);
+    let max_y = (top + bh).min(canvas.height - 1);
     for y in min_y..=max_y {
         for x in min_x..=max_x {
-            let d = rounded_sdf(x as f32 + 0.5, y as f32 + 0.5, cx, cy, bw as f32, bh as f32, r);
+            let d = rounded_sdf(
+                x as f32 + 0.5,
+                y as f32 + 0.5,
+                cx,
+                cy,
+                bw as f32,
+                bh as f32,
+                r,
+            );
             let cov = (0.5 - d).clamp(0.0, 1.0);
             if cov > 0.0 {
                 let is_border = d > -1.4 && d <= 0.4;
-                let rgb = if is_border { border_rgb } else { [20.0, 23.0, 32.0] };
+                let rgb = if is_border {
+                    border_rgb
+                } else {
+                    [20.0, 23.0, 32.0]
+                };
                 let a = if is_border { alpha } else { alpha * 0.88 };
-                blend_px(pixels, width, height, x, y, rgb, a * cov);
+                blend_px(
+                    canvas.pixels,
+                    canvas.width,
+                    canvas.height,
+                    x,
+                    y,
+                    rgb,
+                    a * cov,
+                );
             }
         }
     }
@@ -1072,7 +1129,9 @@ fn fx_badge_info(fx: &ActionFx, screen_w: i32) -> Option<(i32, i32, String, [f32
             };
             Some((*x, *y, label.into(), color))
         }
-        ActionFx::DoubleClick { x, y } => Some((*x, *y, "Double-click".into(), [167.0, 139.0, 250.0])),
+        ActionFx::DoubleClick { x, y } => {
+            Some((*x, *y, "Double-click".into(), [167.0, 139.0, 250.0]))
+        }
         ActionFx::Move { x, y } => Some((*x, *y, "Move".into(), [56.0, 189.0, 248.0])),
         ActionFx::Hover { x, y } => Some((*x, *y, "Hover".into(), [52.0, 211.0, 153.0])),
         ActionFx::Drag { x2, y2, .. } => Some((*x2, *y2, "Drag".into(), [56.0, 189.0, 248.0])),
@@ -1234,99 +1293,108 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                 }
             }
 
-            // 2. Expanding / fading click ripples.
-            for r in &ripples {
-                let age_ms = now.duration_since(r.started).as_secs_f32() * 1000.0;
-                if age_ms < RIPPLE_DURATION_MS {
-                    let t = (age_ms / RIPPLE_DURATION_MS).clamp(0.0, 1.0);
-                    let ease = 1.0 - (1.0 - t).powi(3);
-                    let radius = 8.0 + (r.max_radius - 8.0) * ease;
-                    let alpha = (1.0 - t) * 0.85;
-                    draw_ring_px(
-                        pixels,
-                        width,
-                        height,
-                        r.x - origin_x,
-                        r.y - origin_y,
-                        radius,
-                        2.6,
-                        r.color,
-                        alpha,
-                    );
-                }
-            }
-
-            // 3. Agent cursor marker + drag trajectory + action badge.
             let mut badge_draws: Vec<(i32, i32, i32, i32, String, u32)> = Vec::new();
-            if let Some((ref fx, ts)) = last_fx {
-                let age = now.duration_since(ts).as_millis() as u64;
-                if age < FX_BADGE_TTL_MS {
-                    let fade = if age > FX_BADGE_TTL_MS - 500 {
-                        (FX_BADGE_TTL_MS - age) as f32 / 500.0
-                    } else {
-                        1.0
-                    };
-                    if let ActionFx::Drag { x1, y1, x2, y2 } = fx {
-                        // Draw start dot and dashed trajectory line.
-                        draw_dot_px(
-                            pixels,
-                            width,
-                            height,
-                            *x1 - origin_x,
-                            *y1 - origin_y,
-                            5.0,
-                            [56.0, 189.0, 248.0],
-                            0.85 * fade,
+            {
+                let mut canvas = PixelCanvas {
+                    pixels: &mut *pixels,
+                    width,
+                    height,
+                };
+
+                // 2. Expanding / fading click ripples.
+                for r in &ripples {
+                    let age_ms = now.duration_since(r.started).as_secs_f32() * 1000.0;
+                    if age_ms < RIPPLE_DURATION_MS {
+                        let t = (age_ms / RIPPLE_DURATION_MS).clamp(0.0, 1.0);
+                        let ease = 1.0 - (1.0 - t).powi(3);
+                        let radius = 8.0 + (r.max_radius - 8.0) * ease;
+                        let alpha = (1.0 - t) * 0.85;
+                        draw_ring_px(
+                            &mut canvas,
+                            r.x - origin_x,
+                            r.y - origin_y,
+                            radius,
+                            2.6,
+                            r.color,
+                            alpha,
                         );
-                        let steps = 24;
-                        for s in 1..steps {
-                            let t = s as f32 / steps as f32;
-                            let lx = *x1 + ((*x2 - *x1) as f32 * t).round() as i32 - origin_x;
-                            let ly = *y1 + ((*y2 - *y1) as f32 * t).round() as i32 - origin_y;
-                            draw_dot_px(
-                                pixels,
-                                width,
-                                height,
-                                lx,
-                                ly,
-                                2.0,
-                                [56.0, 189.0, 248.0],
-                                0.65 * fade,
-                            );
-                        }
-                    }
-                    if let Some((ax, ay, label, color)) = fx_badge_info(fx, primary_w) {
-                        let px = ax - origin_x;
-                        let py = ay - origin_y;
-                        if !matches!(fx, ActionFx::Type { .. }) {
-                            // Glowing agent cursor dot with crisp white core.
-                            draw_ring_px(pixels, width, height, px, py, 11.0, 2.2, color, 0.9 * fade);
-                            draw_dot_px(pixels, width, height, px, py, 4.5, [255.0, 255.0, 255.0], 0.95 * fade);
-                        }
-                        let bw = ((label.len() as i32) * 7 + 22).clamp(62, 160);
-                        let bh = 24;
-                        let bx = (px + 16).min(width - bw - 8).max(8);
-                        let by = (py - 12).min(height - bh - 8).max(8);
-                        draw_rounded_badge_bg(pixels, width, height, bx, by, bw, bh, color, 0.92 * fade);
-                        badge_draws.push((bx, by, bw, bh, label, 0x00F1F5F9));
                     }
                 }
-            }
 
-            // 4. Anchored confirmation target ring + label.
-            if let Some((cx, cy, ref label)) = confirm_anchor {
-                let px = cx - origin_x;
-                let py = cy - origin_y;
-                let amber = [251.0f32, 191.0, 36.0];
-                draw_ring_px(pixels, width, height, px, py, 22.0, 3.0, amber, 0.95);
-                draw_ring_px(pixels, width, height, px, py, 14.0, 1.8, [255.0, 255.0, 255.0], 0.85);
-                let text = format!("Confirm: {label}");
-                let bw = ((text.len() as i32) * 7 + 24).clamp(96, 260);
-                let bh = 26;
-                let bx = (px + 26).min(width - bw - 8).max(8);
-                let by = (py - 13).min(height - bh - 8).max(8);
-                draw_rounded_badge_bg(pixels, width, height, bx, by, bw, bh, amber, 0.95);
-                badge_draws.push((bx, by, bw, bh, text, 0x0036C0FB));
+                // 3. Agent cursor marker + drag trajectory + action badge.
+                if let Some((ref fx, ts)) = last_fx {
+                    let age = now.duration_since(ts).as_millis() as u64;
+                    if age < FX_BADGE_TTL_MS {
+                        let fade = if age > FX_BADGE_TTL_MS - 500 {
+                            (FX_BADGE_TTL_MS - age) as f32 / 500.0
+                        } else {
+                            1.0
+                        };
+                        if let ActionFx::Drag { x1, y1, x2, y2 } = fx {
+                            // Draw start dot and dashed trajectory line.
+                            draw_dot_px(
+                                &mut canvas,
+                                *x1 - origin_x,
+                                *y1 - origin_y,
+                                5.0,
+                                [56.0, 189.0, 248.0],
+                                0.85 * fade,
+                            );
+                            let steps = 24;
+                            for s in 1..steps {
+                                let t = s as f32 / steps as f32;
+                                let lx = *x1 + ((*x2 - *x1) as f32 * t).round() as i32 - origin_x;
+                                let ly = *y1 + ((*y2 - *y1) as f32 * t).round() as i32 - origin_y;
+                                draw_dot_px(
+                                    &mut canvas,
+                                    lx,
+                                    ly,
+                                    2.0,
+                                    [56.0, 189.0, 248.0],
+                                    0.65 * fade,
+                                );
+                            }
+                        }
+                        if let Some((ax, ay, label, color)) = fx_badge_info(fx, primary_w) {
+                            let px = ax - origin_x;
+                            let py = ay - origin_y;
+                            if !matches!(fx, ActionFx::Type { .. }) {
+                                // Glowing agent cursor dot with crisp white core.
+                                draw_ring_px(&mut canvas, px, py, 11.0, 2.2, color, 0.9 * fade);
+                                draw_dot_px(
+                                    &mut canvas,
+                                    px,
+                                    py,
+                                    4.5,
+                                    [255.0, 255.0, 255.0],
+                                    0.95 * fade,
+                                );
+                            }
+                            let bw = ((label.len() as i32) * 7 + 22).clamp(62, 160);
+                            let bh = 24;
+                            let bx = (px + 16).min(width - bw - 8).max(8);
+                            let by = (py - 12).min(height - bh - 8).max(8);
+                            draw_rounded_badge_bg(&mut canvas, bx, by, bw, bh, color, 0.92 * fade);
+                            badge_draws.push((bx, by, bw, bh, label, 0x00F1F5F9));
+                        }
+                    }
+                }
+
+                // 4. Anchored confirmation target ring + label.
+                if let Some((cx, cy, ref label)) = confirm_anchor {
+                    let px = cx - origin_x;
+                    let py = cy - origin_y;
+                    let amber = [251.0f32, 191.0, 36.0];
+                    draw_ring_px(&mut canvas, px, py, 22.0, 3.0, amber, 0.95);
+                    draw_ring_px(&mut canvas, px, py, 14.0, 1.8, [255.0, 255.0, 255.0], 0.85);
+                    let text = format!("Confirm: {label}");
+                    let bw = ((text.len() as i32) * 7 + 24).clamp(96, 260);
+                    let bh = 26;
+                    let bx = (px + 26).min(width - bw - 8).max(8);
+                    let by = (py - 13).min(height - bh - 8).max(8);
+                    draw_rounded_badge_bg(&mut canvas, bx, by, bw, bh, amber, 0.95);
+                    badge_draws.push((bx, by, bw, bh, text, 0x0036C0FB));
+                }
             }
 
             // Render crisp badge text via GDI and fix up glyph alpha in badge rects.
@@ -1357,7 +1425,9 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                         for x in bx.max(0)..(bx + bw).min(width) {
                             let idx = ((y * width + x) * 4) as usize;
                             if pixels[idx + 3] == 0
-                                && (pixels[idx] != 0 || pixels[idx + 1] != 0 || pixels[idx + 2] != 0)
+                                && (pixels[idx] != 0
+                                    || pixels[idx + 1] != 0
+                                    || pixels[idx + 2] != 0)
                             {
                                 pixels[idx + 3] = 245;
                             }
@@ -1412,10 +1482,30 @@ mod tests {
         let at = Instant::now();
         let soon = at + Duration::from_millis(20);
         let painted = Some((false, at));
-        assert!(!pill_needs_repaint(painted, "Listening", "Listening", false, soon));
-        assert!(pill_needs_repaint(painted, "Listening", "Acting", false, soon));
-        assert!(pill_needs_repaint(painted, "Confirm", "Confirm", true, soon));
+        assert!(!pill_needs_repaint(
+            painted,
+            "Listening",
+            "Listening",
+            false,
+            soon
+        ));
+        assert!(pill_needs_repaint(
+            painted,
+            "Listening",
+            "Acting",
+            false,
+            soon
+        ));
+        assert!(pill_needs_repaint(
+            painted, "Confirm", "Confirm", true, soon
+        ));
         assert!(pill_needs_repaint(None, "Idle", "Idle", false, soon));
-        assert!(pill_needs_repaint(painted, "Idle", "Idle", false, at + REPAINT_KEEPALIVE));
+        assert!(pill_needs_repaint(
+            painted,
+            "Idle",
+            "Idle",
+            false,
+            at + REPAINT_KEEPALIVE
+        ));
     }
 }

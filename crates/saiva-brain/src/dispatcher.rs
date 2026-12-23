@@ -165,14 +165,31 @@ pub async fn run_turn(
             outcome_kind,
             note.as_deref(),
         ));
-        record_turn_memory(session, user_text, safe_active_window.clone(), &log, note.clone());
-        spawn_memlayer_save(plan, session, user_text, safe_active_window, &log, note.as_deref());
+        record_turn_memory(
+            session,
+            user_text,
+            safe_active_window.clone(),
+            &log,
+            note.clone(),
+        );
+        spawn_memlayer_save(
+            plan,
+            session,
+            user_text,
+            safe_active_window,
+            &log,
+            note.as_deref(),
+        );
         return Ok(log);
     }
 
     session.think();
     let long_term = match &plan.memlayer {
-        Some(client) => client.retrieve_context(&session.session_id, user_text).await,
+        Some(client) => {
+            client
+                .retrieve_context(&session.session_id, user_text)
+                .await
+        }
         None => None,
     };
     let short_term = session.format_memory_context();
@@ -201,11 +218,7 @@ pub async fn run_turn(
                 async move {
                     let mut guard = cua_state.lock().await;
                     crate::provider::stream_brain_observed_with_cua_state(
-                        &binding,
-                        &prompt,
-                        &hint,
-                        jpeg,
-                        &mut guard,
+                        &binding, &prompt, &hint, jpeg, &mut guard,
                     )
                     .await
                 }
@@ -251,8 +264,21 @@ pub async fn run_turn(
         turn_outcome,
         note.as_deref(),
     ));
-    record_turn_memory(session, user_text, safe_active_window.clone(), &log, note.clone());
-    spawn_memlayer_save(plan, session, user_text, safe_active_window, &log, note.as_deref());
+    record_turn_memory(
+        session,
+        user_text,
+        safe_active_window.clone(),
+        &log,
+        note.clone(),
+    );
+    spawn_memlayer_save(
+        plan,
+        session,
+        user_text,
+        safe_active_window,
+        &log,
+        note.as_deref(),
+    );
     outcome?;
     Ok(log)
 }
@@ -538,41 +564,43 @@ where
             break;
         }
 
-        let mut observation = if step_eval.decision == PolicyDecisionKind::NoCloudVision && cloud_brain
-        {
-            let rule_pat = step_eval
-                .matched_rule
-                .as_ref()
-                .map(|r| r.pattern.as_str())
-                .unwrap_or("policy");
-            let detail = format!("redacted screenshot and UIA for cloud brain ({rule_pat})");
-            let _ = session.audit.record(AuditEntry::sanitized(
-                AuditEventType::PolicyRedact,
-                step_app.clone(),
-                step_title.clone(),
-                session.speaker_audit_label(),
-                Some(user_text),
-                None,
-                step_eval.decision,
-                AuditOutcome::Ok,
-                Some(&detail),
-            ));
-            Observation {
-                hint: String::new(),
-                jpeg: None,
-                window: backends.capture.window_observation(),
-                uia_ms: 0,
-                capture_ms: 0,
-            }
-        } else {
-            observe_screen(backends, step_eval.decision.is_sensitive(), crate::provider::is_cua_brain_spec(brain_spec) && !saiva_core::som_explicitly_enabled())
-        };
+        let mut observation =
+            if step_eval.decision == PolicyDecisionKind::NoCloudVision && cloud_brain {
+                let rule_pat = step_eval
+                    .matched_rule
+                    .as_ref()
+                    .map(|r| r.pattern.as_str())
+                    .unwrap_or("policy");
+                let detail = format!("redacted screenshot and UIA for cloud brain ({rule_pat})");
+                let _ = session.audit.record(AuditEntry::sanitized(
+                    AuditEventType::PolicyRedact,
+                    step_app.clone(),
+                    step_title.clone(),
+                    session.speaker_audit_label(),
+                    Some(user_text),
+                    None,
+                    step_eval.decision,
+                    AuditOutcome::Ok,
+                    Some(&detail),
+                ));
+                Observation {
+                    hint: String::new(),
+                    jpeg: None,
+                    window: backends.capture.window_observation(),
+                    uia_ms: 0,
+                    capture_ms: 0,
+                }
+            } else {
+                observe_screen(
+                    backends,
+                    step_eval.decision.is_sensitive(),
+                    crate::provider::is_cua_brain_spec(brain_spec)
+                        && !saiva_core::som_explicitly_enabled(),
+                )
+            };
         session.observation = observation.window.take();
-        let current_fp = observation_fingerprint(
-            &observation,
-            step_app.as_deref(),
-            step_title.as_deref(),
-        );
+        let current_fp =
+            observation_fingerprint(&observation, step_app.as_deref(), step_title.as_deref());
         if step > 1 && !last_step_clicks.is_empty() && last_fingerprint == Some(current_fp) {
             if let Some(&(cx, cy)) = last_step_clicks.last() {
                 history.push(format!(
@@ -587,13 +615,7 @@ where
             step_title.as_deref(),
             step_eval.decision.is_sensitive(),
         );
-        let prompt = step_prompt(
-            user_text,
-            step,
-            &history,
-            memory_context,
-            &fg_hint,
-        );
+        let prompt = step_prompt(user_text, step, &history, memory_context, &fg_hint);
         let observe_ms = step_started.elapsed().as_millis();
         let (uia_ms, capture_ms) = (observation.uia_ms, observation.capture_ms);
         let jpeg_kb = observation.jpeg.as_ref().map_or(0, |j| j.len() / 1024);
@@ -845,14 +867,18 @@ fn observe_screen(
             let win_block = format!(
                 "Visible windows (front-to-back, physical pixels):
 {}",
-                visible_wins.join("
-")
+                visible_wins.join(
+                    "
+"
+                )
             );
             hint = if hint.is_empty() {
                 win_block
             } else {
-                format!("{win_block}
-{hint}")
+                format!(
+                    "{win_block}
+{hint}"
+                )
             };
         }
     }
@@ -1215,7 +1241,11 @@ mod tests {
         assert!(result.done && !result.failed, "{result:?}");
         assert_eq!(log.reports.len(), 4);
         let input = input.lock().unwrap().join("|");
-        let at = |s: &str| input.find(s).unwrap_or_else(|| panic!("{s} missing: {input}"));
+        let at = |s: &str| {
+            input
+                .find(s)
+                .unwrap_or_else(|| panic!("{s} missing: {input}"))
+        };
         assert!(at("click 100 100") < at("type hello") && at("type hello") < at("press enter"));
     }
 
@@ -1232,7 +1262,10 @@ mod tests {
         .await;
         assert!(result.failed && !result.done);
         assert_eq!(result.halted.as_ref().map(|h| h.0), Some(2));
-        assert!(result.failures.iter().any(|f| f.contains("2 remaining")), "{result:?}");
+        assert!(
+            result.failures.iter().any(|f| f.contains("2 remaining")),
+            "{result:?}"
+        );
         assert!(!input.lock().unwrap().join("|").contains("type hello"));
     }
 
@@ -1241,8 +1274,12 @@ mod tests {
         let fake = saiva_core::FakeDesktop::default();
         let input = fake.input.log.clone();
         let mut session = Session::new(ExecutionMode::Drive);
-        let (result, log) =
-            run_batch(fake, &mut session, "press ctrl+w\ntype \"hello\"\npress enter\n").await;
+        let (result, log) = run_batch(
+            fake,
+            &mut session,
+            "press ctrl+w\ntype \"hello\"\npress enter\n",
+        )
+        .await;
         assert!(result.interrupted, "{result:?}");
         assert_eq!(log.reports[0].outcome, ExecOutcome::WaitingConfirm);
         assert_eq!(log.reports.len(), 1);
@@ -1275,7 +1312,9 @@ mod tests {
         let (result, log) =
             run_batch(fake, &mut session, "type \"hello\"\npress enter\ndone\n").await;
         assert!(result.failed && !result.done);
-        assert!(log.reports[0].detail.ends_with(saiva_core::READBACK_MISMATCH));
+        assert!(log.reports[0]
+            .detail
+            .ends_with(saiva_core::READBACK_MISMATCH));
         assert!(!input.lock().unwrap().join("|").contains("press"));
     }
 
@@ -1288,9 +1327,11 @@ mod tests {
         *fake.capture.window.lock().unwrap() = Some((obs.clone(), probe));
         let mut session = Session::new(ExecutionMode::Drive);
         session.observation = Some(obs);
-        let (result, _) =
-            run_batch(fake, &mut session, "type \"hello\"\npress enter\n").await;
-        assert!(result.failures[0].contains("preflight_failed: focus_changed"), "{result:?}");
+        let (result, _) = run_batch(fake, &mut session, "type \"hello\"\npress enter\n").await;
+        assert!(
+            result.failures[0].contains("preflight_failed: focus_changed"),
+            "{result:?}"
+        );
         assert!(input.lock().unwrap().is_empty());
         assert_eq!(session.state, SessionState::Idle);
     }
@@ -1334,7 +1375,10 @@ mod tests {
             let (fake, mut session) = closed_window_fake();
             let input = fake.input.log.clone();
             let (result, _) = run_batch(fake, &mut session, line).await;
-            assert!(result.failures[0].contains("preflight_failed"), "{line}: {result:?}");
+            assert!(
+                result.failures[0].contains("preflight_failed"),
+                "{line}: {result:?}"
+            );
             assert!(input.lock().unwrap().is_empty(), "{line}");
         }
     }
@@ -1467,7 +1511,11 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(calls.len(), 2, "{calls:?}");
-        assert!(calls[1].contains("Step 1 failed: press #999"), "{}", calls[1]);
+        assert!(
+            calls[1].contains("Step 1 failed: press #999"),
+            "{}",
+            calls[1]
+        );
         assert!(calls[1].contains("recover"), "{}", calls[1]);
         assert!(log.failures.iter().any(|f| f.contains("Step 1 failed")));
         assert!(log.reports.iter().any(|r| r.detail.contains("ctrl+l")));
@@ -1479,8 +1527,14 @@ mod tests {
         assert!(hint.contains("active_app=\"Grok Bot.exe\""), "{hint}");
         assert!(hint.contains("window_title=\"Grok Bot\""), "{hint}");
         let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint);
-        assert!(p.starts_with("Foreground app (OS-reported ground truth"), "{p}");
-        assert!(p.contains("Current user request: Open Microsoft Teams."), "{p}");
+        assert!(
+            p.starts_with("Foreground app (OS-reported ground truth"),
+            "{p}"
+        );
+        assert!(
+            p.contains("Current user request: Open Microsoft Teams."),
+            "{p}"
+        );
         let hidden = foreground_app_hint(Some("1Password.exe"), Some("Personal Vault"), true);
         assert!(!hidden.contains("1Password"), "{hidden}");
         assert!(!hidden.contains("Vault"), "{hidden}");
@@ -1498,28 +1552,40 @@ mod tests {
         );
         assert!(p.contains("observation step 2"));
         assert!(p.contains("Step 1 executed: press #12"));
-        assert_eq!(step_prompt("hello", 1, &[], "", ""), "Current user request: hello");
+        assert_eq!(
+            step_prompt("hello", 1, &[], "", ""),
+            "Current user request: hello"
+        );
 
         let memory = "Recent session history (oldest to newest):\n1. User: \"Open Microsoft Edge\" | Actions: planned open \"Microsoft Edge\"";
         let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "");
         assert!(p2.contains("Open Microsoft Edge"), "{p2}");
-        assert!(p2.contains("Current user request: Open website outlook.com"), "{p2}");
+        assert!(
+            p2.contains("Current user request: Open website outlook.com"),
+            "{p2}"
+        );
     }
 
     #[tokio::test]
     async fn second_turn_receives_first_turn_in_session_memory() {
-        let plan = RoutePlan::from_config(&crate::config::AppConfig::parse(
-            "version = 1\n[routing]\nbrain = \"fake:demo\"\n",
+        let plan = RoutePlan::from_config(
+            &crate::config::AppConfig::parse("version = 1\n[routing]\nbrain = \"fake:demo\"\n")
+                .unwrap(),
         )
-        .unwrap())
         .unwrap();
         let fake = saiva_core::FakeDesktop::default();
         let mut backends = fake.into_backends();
         let mut session = Session::new(ExecutionMode::DryRun);
 
-        let first = run_turn(&plan, &mut session, &mut backends, "Open Microsoft Edge", None)
-            .await
-            .unwrap();
+        let first = run_turn(
+            &plan,
+            &mut session,
+            &mut backends,
+            "Open Microsoft Edge",
+            None,
+        )
+        .await
+        .unwrap();
         assert!(!first.skipped_llm);
         assert!(first.memory_context.is_empty());
         assert_eq!(session.memory.len(), 1);
@@ -1544,10 +1610,10 @@ mod tests {
 
     #[tokio::test]
     async fn session_reflexes_skip_the_llm_and_open_requests_do_not() {
-        let plan = RoutePlan::from_config(&crate::config::AppConfig::parse(
-            "version = 1\n[routing]\nbrain = \"fake:demo\"\n",
+        let plan = RoutePlan::from_config(
+            &crate::config::AppConfig::parse("version = 1\n[routing]\nbrain = \"fake:demo\"\n")
+                .unwrap(),
         )
-        .unwrap())
         .unwrap();
         let fake = saiva_core::FakeDesktop::default();
         let mut backends = fake.into_backends();
@@ -1582,11 +1648,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let policy = saiva_core::AppPolicyEngine::new(true, None, Vec::new());
         let audit = saiva_core::AuditLogger::new(true, audit_path.clone());
-        let mut session = saiva_core::Session::with_runtime_controls(
-            ExecutionMode::Drive,
-            policy,
-            audit,
-        );
+        let mut session =
+            saiva_core::Session::with_runtime_controls(ExecutionMode::Drive, policy, audit);
         let mut log = TurnLog::default();
         let mut seen_hint = None;
         let mut seen_jpeg = None;
@@ -1600,14 +1663,26 @@ mod tests {
             |_prompt, hint, jpeg| {
                 seen_hint = Some(hint);
                 seen_jpeg = Some(jpeg);
-                async move { Ok(stream_of("say \"I cannot see this banking window.\"\ndone \"ok\"\n")) }
+                async move {
+                    Ok(stream_of(
+                        "say \"I cannot see this banking window.\"\ndone \"ok\"\n",
+                    ))
+                }
             },
         )
         .await
         .unwrap();
 
-        assert_eq!(seen_hint.as_deref(), Some(""), "UIA hint must be stripped for cloud brain");
-        assert_eq!(seen_jpeg, Some(None), "JPEG screenshot must be stripped for cloud brain");
+        assert_eq!(
+            seen_hint.as_deref(),
+            Some(""),
+            "UIA hint must be stripped for cloud brain"
+        );
+        assert_eq!(
+            seen_jpeg,
+            Some(None),
+            "JPEG screenshot must be stripped for cloud brain"
+        );
 
         let entries = saiva_core::AuditLogger::tail(&audit_path, 10).unwrap();
         assert!(entries.iter().any(|e| {
@@ -1650,7 +1725,10 @@ mod tests {
         .unwrap();
 
         assert!(seen_jpeg.is_some(), "local brain should receive screenshot");
-        assert!(seen_hint.contains("OK"), "local brain should receive UIA labels");
+        assert!(
+            seen_hint.contains("OK"),
+            "local brain should receive UIA labels"
+        );
     }
 
     #[tokio::test]
@@ -1665,11 +1743,8 @@ mod tests {
         let audit_path = dir.path().join("audit.jsonl");
         let policy = saiva_core::AppPolicyEngine::new(true, None, Vec::new());
         let audit = saiva_core::AuditLogger::new(true, audit_path.clone());
-        let mut session = saiva_core::Session::with_runtime_controls(
-            ExecutionMode::Drive,
-            policy,
-            audit,
-        );
+        let mut session =
+            saiva_core::Session::with_runtime_controls(ExecutionMode::Drive, policy, audit);
         let plan = RoutePlan::from_config(&crate::AppConfig::default()).unwrap();
         let log = run_turn(&plan, &mut session, &mut backends, "copy", None)
             .await
@@ -1730,11 +1805,17 @@ mod tests {
         let hint = format_labels(&nodes);
         assert!(!hint.contains("Hidden"), "zero-size node should be omitted");
         assert!(hint.contains("#3 Unread (CheckBox) @ (150,174)"));
-        assert!(hint.contains("#4 Vani Korivi"), "long chat item should be clipped, not dropped");
+        assert!(
+            hint.contains("#4 Vani Korivi"),
+            "long chat item should be clipped, not dropped"
+        );
         assert!(hint.contains("..."));
         let idx_unread = hint.find("#3 Unread").unwrap();
         let idx_window = hint.find("#1 Microsoft Teams").unwrap();
-        assert!(idx_unread < idx_window, "interactive controls must appear before passive Window/Text nodes");
+        assert!(
+            idx_unread < idx_window,
+            "interactive controls must appear before passive Window/Text nodes"
+        );
     }
 
     #[tokio::test]
@@ -1767,7 +1848,8 @@ mod tests {
         .unwrap();
         assert_eq!(call, 2);
         assert!(
-            prompts[1].contains("did not change the screen") && prompts[1].contains("do NOT click (263,177) again"),
+            prompts[1].contains("did not change the screen")
+                && prompts[1].contains("do NOT click (263,177) again"),
             "step 2 prompt should warn about unchanged screen after click: {}",
             prompts[1]
         );
@@ -1793,7 +1875,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(calls, 1, "should not loop 6x when planner emitted done alongside a rejected line");
+        assert_eq!(
+            calls, 1,
+            "should not loop 6x when planner emitted done alongside a rejected line"
+        );
     }
 
     #[test]
@@ -1865,7 +1950,6 @@ mod tests {
         assert!(!debug_frames_enabled_from_value(None));
     }
 
-
     #[tokio::test]
     async fn wait_without_done_continues_observe_loop_to_next_step() {
         let mut session = Session::new(ExecutionMode::Drive);
@@ -1891,7 +1975,10 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(calls, 2, "wait without done must continue to next observation step");
+        assert_eq!(
+            calls, 2,
+            "wait without done must continue to next observation step"
+        );
     }
 
     #[tokio::test]
@@ -1931,7 +2018,10 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            reason2.as_deref().unwrap_or("").contains("no action emitted"),
+            reason2
+                .as_deref()
+                .unwrap_or("")
+                .contains("no action emitted"),
             "expected no-action exit reason, got {reason2:?}"
         );
     }
@@ -1993,5 +2083,4 @@ mod tests {
             "expected cancelled exit reason, got {reason:?}"
         );
     }
-
 }

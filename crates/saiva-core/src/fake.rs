@@ -49,7 +49,11 @@ impl ScreenCapture for FakeCapture {
         })
     }
 
-    fn probe_window(&mut self, _hwnd: u64, _point: Option<(i32, i32)>) -> Option<crate::WindowProbe> {
+    fn probe_window(
+        &mut self,
+        _hwnd: u64,
+        _point: Option<(i32, i32)>,
+    ) -> Option<crate::WindowProbe> {
         self.window.lock().unwrap().as_ref().map(|w| w.1.clone())
     }
 }
@@ -240,23 +244,13 @@ impl InputDriver for FakeInput {
         self.pointer
     }
 
-    fn mouse_down(
-        &mut self,
-        x: i32,
-        y: i32,
-        button: MouseButton,
-    ) -> Result<(), CoreError> {
+    fn mouse_down(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), CoreError> {
         self.pointer = (x, y);
         self.push(format!("mouse_down {x} {y} {button:?}"));
         Ok(())
     }
 
-    fn mouse_up(
-        &mut self,
-        x: i32,
-        y: i32,
-        button: MouseButton,
-    ) -> Result<(), CoreError> {
+    fn mouse_up(&mut self, x: i32, y: i32, button: MouseButton) -> Result<(), CoreError> {
         self.pointer = (x, y);
         self.push(format!("mouse_up {x} {y} {button:?}"));
         Ok(())

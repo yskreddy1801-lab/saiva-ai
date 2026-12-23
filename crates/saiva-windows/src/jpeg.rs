@@ -23,7 +23,7 @@ use windows::Win32::System::Variant::VARIANT;
 pub fn bgra_to_bgr24(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
     let pixel_count = (width as usize).saturating_mul(height as usize);
     let mut bgr = Vec::with_capacity(pixel_count * 3);
-    for px in bgra.chunks_exact(4).take(pixel_count) {
+    for px in bgra.as_chunks::<4>().0.iter().take(pixel_count) {
         bgr.push(px[0]);
         bgr.push(px[1]);
         bgr.push(px[2]);
@@ -154,11 +154,20 @@ mod tests {
             for x in 0..w {
                 let i = ((y * w + x) * 4) as usize;
                 if x < 320 {
-                    bgra[i] = 240; bgra[i + 1] = 20; bgra[i + 2] = 20; bgra[i + 3] = 255;
+                    bgra[i] = 240;
+                    bgra[i + 1] = 20;
+                    bgra[i + 2] = 20;
+                    bgra[i + 3] = 255;
                 } else if x >= 1600 {
-                    bgra[i] = 20; bgra[i + 1] = 20; bgra[i + 2] = 240; bgra[i + 3] = 255;
+                    bgra[i] = 20;
+                    bgra[i + 1] = 20;
+                    bgra[i + 2] = 240;
+                    bgra[i + 3] = 255;
                 } else {
-                    bgra[i] = 128; bgra[i + 1] = 128; bgra[i + 2] = 128; bgra[i + 3] = 255;
+                    bgra[i] = 128;
+                    bgra[i + 1] = 128;
+                    bgra[i + 2] = 128;
+                    bgra[i + 3] = 255;
                 }
             }
         }
@@ -189,17 +198,29 @@ mod tests {
             )
             .unwrap();
             let mut decoded = vec![0u8; (w * h * 3) as usize];
-            conv.CopyPixels(std::ptr::null(), w * 3, &mut decoded).unwrap();
+            conv.CopyPixels(std::ptr::null(), w * 3, &mut decoded)
+                .unwrap();
             let sample = |x: u32, y: u32| -> (u8, u8, u8) {
                 let idx = ((y * w + x) * 3) as usize;
                 (decoded[idx], decoded[idx + 1], decoded[idx + 2])
             };
             let (lb, lg, lr) = sample(100, 540);
-            assert!(lb > 200 && lr < 60 && lg < 60, "left bar should be blue, got BGR=({lb},{lg},{lr})");
+            assert!(
+                lb > 200 && lr < 60 && lg < 60,
+                "left bar should be blue, got BGR=({lb},{lg},{lr})"
+            );
             let (mb, mg, mr) = sample(960, 540);
-            assert!((mb as i32 - 128).abs() < 15 && (mg as i32 - 128).abs() < 15 && (mr as i32 - 128).abs() < 15, "center should be gray, got BGR=({mb},{mg},{mr})");
+            assert!(
+                (mb as i32 - 128).abs() < 15
+                    && (mg as i32 - 128).abs() < 15
+                    && (mr as i32 - 128).abs() < 15,
+                "center should be gray, got BGR=({mb},{mg},{mr})"
+            );
             let (rb, rg, rr) = sample(1800, 540);
-            assert!(rr > 200 && rb < 60 && rg < 60, "far-right bar at x=1800 should be red, got BGR=({rb},{rg},{rr})");
+            assert!(
+                rr > 200 && rb < 60 && rg < 60,
+                "far-right bar at x=1800 should be red, got BGR=({rb},{rg},{rr})"
+            );
         }
     }
 }

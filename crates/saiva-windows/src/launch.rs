@@ -24,7 +24,18 @@ const APPS_CACHE_TTL: Duration = Duration::from_secs(120);
 fn is_sentence_punct(c: char) -> bool {
     matches!(
         c,
-        '.' | '!' | '?' | ',' | ';' | ':' | '"' | '\'' | '\u{201c}' | '\u{201d}' | '\u{2018}' | '\u{2019}' | '\u{2026}'
+        '.' | '!'
+            | '?'
+            | ','
+            | ';'
+            | ':'
+            | '"'
+            | '\''
+            | '\u{201c}'
+            | '\u{201d}'
+            | '\u{2018}'
+            | '\u{2019}'
+            | '\u{2026}'
     )
 }
 
@@ -365,7 +376,10 @@ mod tests {
 
     fn apps() -> Vec<StartApp> {
         [
-            ("Calculator", "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App"),
+            (
+                "Calculator",
+                "Microsoft.WindowsCalculator_8wekyb3d8bbwe!App",
+            ),
             ("Google Chrome", "Chrome"),
             ("Microsoft Edge", "MSEdge"),
             ("Microsoft Teams", "MSTeams_8wekyb3d8bbwe!MSTeams"),

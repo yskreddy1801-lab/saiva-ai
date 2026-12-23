@@ -202,12 +202,9 @@ pub async fn run_tui() -> io::Result<()> {
                             last_poll = Instant::now() - Duration::from_secs(5);
                         }
                         KeyCode::Char('s') | KeyCode::Char('S') => {
-                            let _ = client_call(IpcRequest::new(
-                                "ui-stop",
-                                IpcMethod::Stop,
-                                json!({}),
-                            ))
-                            .await;
+                            let _ =
+                                client_call(IpcRequest::new("ui-stop", IpcMethod::Stop, json!({})))
+                                    .await;
                             state.push_log("Stopped session");
                             last_poll = Instant::now() - Duration::from_secs(5);
                         }
@@ -252,7 +249,9 @@ fn draw(frame: &mut ratatui::Frame, state: &UiState) {
         Span::styled(" \u{25CF} ", dot_style),
         Span::styled(
             format!("SaiVa \u{00B7} {}", state.pill),
-            Style::default().fg(Color::White).add_modifier(Modifier::BOLD),
+            Style::default()
+                .fg(Color::White)
+                .add_modifier(Modifier::BOLD),
         ),
         Span::raw(format!(
             "   |   mode: {}   |   brain: {}   |   stt: {}",
@@ -260,7 +259,11 @@ fn draw(frame: &mut ratatui::Frame, state: &UiState) {
         )),
     ]);
     frame.render_widget(
-        Paragraph::new(header).block(Block::default().borders(Borders::ALL).title("SaiVa Live HUD")),
+        Paragraph::new(header).block(
+            Block::default()
+                .borders(Borders::ALL)
+                .title("SaiVa Live HUD"),
+        ),
         chunks[0],
     );
 

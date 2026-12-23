@@ -4,19 +4,18 @@ use std::time::{Duration, Instant};
 
 use saiva_core::{
     index_visible_nodes, is_interactive_som_role, rank_and_prune, require_actionable_node,
-    AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker, FieldValue, RankSignals,
-    UiaPattern, MAX_RANKED_UIA_NODES,
+    uia_deadline_error, AccessibilityNode, AccessibilityTree, CoreError, DeadlineWorker,
+    FieldValue, RankSignals, UiaPattern, MAX_RANKED_UIA_NODES,
 };
+use windows::core::BOOL;
 use windows::core::BSTR;
 use windows::core::PWSTR;
-use windows::core::BOOL;
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::System::Com::{
     CoCreateInstance, CoInitializeEx, CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED,
 };
 use windows::Win32::System::Threading::{
-    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT,
-    PROCESS_QUERY_LIMITED_INFORMATION,
+    OpenProcess, QueryFullProcessImageNameW, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::Accessibility::{
     CUIAutomation, IUIAutomation, IUIAutomationCacheRequest, IUIAutomationElement,
@@ -26,16 +25,16 @@ use windows::Win32::UI::Accessibility::{
     UIA_ButtonControlTypeId, UIA_CheckBoxControlTypeId, UIA_ComboBoxControlTypeId,
     UIA_ControlTypePropertyId, UIA_CustomControlTypeId, UIA_DataItemControlTypeId,
     UIA_DocumentControlTypeId, UIA_EditControlTypeId, UIA_ExpandCollapsePatternId,
-    UIA_GroupControlTypeId, UIA_HyperlinkControlTypeId, UIA_ImageControlTypeId,
-    UIA_InvokePatternId, UIA_IsEnabledPropertyId, UIA_IsOffscreenPropertyId,
-    UIA_IsPasswordPropertyId, UIA_ListControlTypeId, UIA_ListItemControlTypeId,
-    UIA_MenuBarControlTypeId, UIA_MenuControlTypeId, UIA_MenuItemControlTypeId,
-    UIA_NamePropertyId, UIA_PaneControlTypeId, UIA_RadioButtonControlTypeId,
+    UIA_GroupControlTypeId, UIA_HasKeyboardFocusPropertyId, UIA_HyperlinkControlTypeId,
+    UIA_ImageControlTypeId, UIA_InvokePatternId, UIA_IsEnabledPropertyId,
+    UIA_IsOffscreenPropertyId, UIA_IsPasswordPropertyId, UIA_ListControlTypeId,
+    UIA_ListItemControlTypeId, UIA_MenuBarControlTypeId, UIA_MenuControlTypeId,
+    UIA_MenuItemControlTypeId, UIA_NamePropertyId, UIA_PaneControlTypeId,
+    UIA_RadioButtonControlTypeId, UIA_SelectionItemIsSelectedPropertyId,
     UIA_SelectionItemPatternId, UIA_SplitButtonControlTypeId, UIA_TabControlTypeId,
-    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId,
-    UIA_ToolBarControlTypeId, UIA_TreeControlTypeId, UIA_TreeItemControlTypeId,
-    UIA_ValuePatternId, UIA_WindowControlTypeId, UIA_CONTROLTYPE_ID,
-    UIA_HasKeyboardFocusPropertyId, UIA_SelectionItemIsSelectedPropertyId,
+    UIA_TabItemControlTypeId, UIA_TextControlTypeId, UIA_TogglePatternId, UIA_ToolBarControlTypeId,
+    UIA_TreeControlTypeId, UIA_TreeItemControlTypeId, UIA_ValuePatternId, UIA_WindowControlTypeId,
+    UIA_CONTROLTYPE_ID,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetForegroundWindow, GetWindowRect, GetWindowTextW, GetWindowThreadProcessId,
@@ -53,6 +52,9 @@ const UIA_BUDGET: Duration = Duration::from_millis(600);
 /// Hard limit on a tree walk; a hung app must not stall the voice loop.
 const WALK_DEADLINE: Duration = Duration::from_millis(1300);
 const READBACK_DEADLINE: Duration = Duration::from_millis(400);
+/// Direct COM actions (`press` / `set_value` / `focus`) share the walk worker
+/// so a hung target cannot stall the executor. Same pile-up rules as walks.
+const ACTION_DEADLINE: Duration = Duration::from_millis(1500);
 
 /// UIA interface pointers created in the MTA may cross MTA threads.
 struct Agile<T>(T);
@@ -62,6 +64,9 @@ enum Job {
     Walk(isize),
     /// Value of an element, or of the focused element.
     Value(Option<Agile<IUIAutomationElement>>),
+    Press(Agile<IUIAutomationElement>),
+    SetValue(Agile<IUIAutomationElement>, String),
+    Focus(Agile<IUIAutomationElement>),
 }
 
 type Walked = (Vec<AccessibilityNode>, Agile<Vec<IUIAutomationElement>>);
@@ -69,6 +74,7 @@ type Walked = (Vec<AccessibilityNode>, Agile<Vec<IUIAutomationElement>>);
 enum Reply {
     Walk(Result<Walked, CoreError>),
     Value(Option<FieldValue>),
+    Action(Result<(), CoreError>),
 }
 
 pub struct WindowsUia {
@@ -101,6 +107,11 @@ impl WindowsUia {
                         .as_ref()
                         .and_then(|a| field_value(a, element.map(|e| e.0))),
                 ),
+                Job::Press(element) => Reply::Action(unsafe { invoke_press(&element.0) }),
+                Job::SetValue(element, text) => {
+                    Reply::Action(unsafe { set_element_value(&element.0, &text) })
+                }
+                Job::Focus(element) => Reply::Action(unsafe { focus_element(&element.0) }),
             },
         );
         Self {
@@ -108,6 +119,16 @@ impl WindowsUia {
             elements: Vec::new(),
             cache_hwnd: 0,
             worker,
+        }
+    }
+
+    fn run_action(&self, op: &str, job: Job) -> Result<(), CoreError> {
+        match self.worker.call(job, ACTION_DEADLINE) {
+            Ok(Reply::Action(result)) => result,
+            Ok(_) => Err(CoreError::Backend(format!(
+                "UIA {op} returned an unexpected worker reply"
+            ))),
+            Err(err) => Err(uia_deadline_error(op, err)),
         }
     }
 
@@ -189,7 +210,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe { invoke_press(&element) }
+        self.run_action("press", Job::Press(Agile(element)))
     }
 
     fn set_value(&mut self, id: u32, text: &str) -> Result<(), CoreError> {
@@ -202,16 +223,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe {
-            let pattern: IUIAutomationValuePattern = element
-                .GetCachedPatternAs(UIA_ValuePatternId)
-                .or_else(|_| element.GetCurrentPatternAs(UIA_ValuePatternId))
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-            pattern
-                .SetValue(&BSTR::from(text))
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-        }
-        Ok(())
+        self.run_action("set_value", Job::SetValue(Agile(element), text.to_string()))
     }
 
     fn focus(&mut self, id: u32) -> Result<(), CoreError> {
@@ -224,12 +236,7 @@ impl AccessibilityTree for WindowsUia {
             .get((id as usize).saturating_sub(1))
             .cloned()
             .ok_or(CoreError::MissingElement(id))?;
-        unsafe {
-            element
-                .SetFocus()
-                .map_err(|e| CoreError::Backend(e.to_string()))?;
-        }
-        Ok(())
+        self.run_action("focus", Job::Focus(Agile(element)))
     }
 
     fn foreground_window(&mut self) -> (Option<String>, Option<String>) {
@@ -296,7 +303,6 @@ fn query_foreground_window() -> (Option<String>, Option<String>) {
         (app, title)
     }
 }
-
 
 fn window_app_and_title(hwnd: HWND) -> (Option<String>, Option<String>) {
     unsafe {
@@ -395,7 +401,10 @@ fn query_visible_windows() -> Vec<String> {
         BOOL(1)
     }
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut out as *mut Vec<String> as isize));
+        let _ = EnumWindows(
+            Some(enum_proc),
+            LPARAM(&mut out as *mut Vec<String> as isize),
+        );
     }
     out
 }
@@ -449,7 +458,16 @@ fn walk(automation: &IUIAutomation, hwnd: HWND) -> Result<Walked, CoreError> {
         let deadline = Instant::now() + UIA_BUDGET;
         let mut visited = 0usize;
         let mut found = Vec::new();
-        collect_non_password(&walker, &cache, &root, 0, false, deadline, &mut visited, &mut found)?;
+        collect_non_password(
+            &walker,
+            &cache,
+            &root,
+            0,
+            false,
+            deadline,
+            &mut visited,
+            &mut found,
+        )?;
         let (nodes, elements) = rank_and_prune(found, MAX_RANKED_UIA_NODES)
             .into_iter()
             .unzip();
@@ -553,8 +571,7 @@ unsafe fn collect_non_password(
     let bw = rect.right - rect.left;
     let bh = rect.bottom - rect.top;
     // A nested Window is a dialog; everything under it or under a Menu ranks up.
-    let in_dialog_or_menu =
-        in_dialog_or_menu || role == "Menu" || (role == "Window" && depth > 0);
+    let in_dialog_or_menu = in_dialog_or_menu || role == "Menu" || (role == "Window" && depth > 0);
 
     // Keep visible named elements (and visible input fields) without burning
     // MAX_UIA_NODES on unnamed WebView2/Electron layout wrappers.
@@ -600,9 +617,7 @@ unsafe fn collect_non_password(
             )?
         };
         let mut sibling = child;
-        while *visited < MAX_UIA_VISITED
-            && found.len() < MAX_UIA_NODES
-            && Instant::now() < deadline
+        while *visited < MAX_UIA_VISITED && found.len() < MAX_UIA_NODES && Instant::now() < deadline
         {
             let Ok(next) = (unsafe { walker.GetNextSiblingElementBuildCache(&sibling, cache) })
             else {
@@ -623,6 +638,23 @@ unsafe fn collect_non_password(
             sibling = next;
         }
     }
+    Ok(())
+}
+
+unsafe fn set_element_value(element: &IUIAutomationElement, text: &str) -> Result<(), CoreError> {
+    let pattern: IUIAutomationValuePattern = unsafe {
+        element
+            .GetCachedPatternAs(UIA_ValuePatternId)
+            .or_else(|_| element.GetCurrentPatternAs(UIA_ValuePatternId))
+            .map_err(|e| CoreError::Backend(e.to_string()))?
+    };
+    unsafe { pattern.SetValue(&BSTR::from(text)) }
+        .map_err(|e| CoreError::Backend(e.to_string()))?;
+    Ok(())
+}
+
+unsafe fn focus_element(element: &IUIAutomationElement) -> Result<(), CoreError> {
+    unsafe { element.SetFocus() }.map_err(|e| CoreError::Backend(e.to_string()))?;
     Ok(())
 }
 

@@ -156,7 +156,10 @@ fn spectral_embedder_distinguishes_voices_and_fbank_shapes() {
         same_sim > diff_sim,
         "expected same voice ({same_sim}) > different voice ({diff_sim})"
     );
-    assert!(same_sim > 0.85, "expected high same-speaker similarity: {same_sim}");
+    assert!(
+        same_sim > 0.85,
+        "expected high same-speaker similarity: {same_sim}"
+    );
 }
 
 #[test]
@@ -185,13 +188,13 @@ fn sliding_trust_window_for_short_commands() {
 
     // 2. Full utterance (1500ms) from Owner -> ACCEPTED via Voiceprint
     let full_pcm = vec![2_000i16; (SAMPLE_RATE_HZ as usize * 3) / 2];
-    assert!(auth.verify(&full_pcm, t0 + Duration::from_secs(1)).is_accepted());
+    assert!(auth
+        .verify(&full_pcm, t0 + Duration::from_secs(1))
+        .is_accepted());
 
     // 3. Short command ("stop", 500ms) 10s later (inside 20s trust window) -> ACCEPTED via TrustWindow
     match auth.verify(&short_pcm, t0 + Duration::from_secs(11)) {
-        VoiceAuthDecision::Accepted {
-            speaker, via, ..
-        } => {
+        VoiceAuthDecision::Accepted { speaker, via, .. } => {
             assert_eq!(speaker.name, "Sai");
             assert_eq!(via, VerifiedVia::TrustWindow);
         }
@@ -221,7 +224,11 @@ fn voiceprint_store_dpapi_roundtrip_and_crud() {
         )
         .unwrap();
     let p2 = store
-        .enroll("GuestUser", SpeakerRole::Guest, vec![vec![0.0, 1.0, 0.0, 0.0]])
+        .enroll(
+            "GuestUser",
+            SpeakerRole::Guest,
+            vec![vec![0.0, 1.0, 0.0, 0.0]],
+        )
         .unwrap();
     assert_eq!(store.len(), 2);
     assert_eq!(p1.role, SpeakerRole::Owner);
@@ -230,9 +237,9 @@ fn voiceprint_store_dpapi_roundtrip_and_crud() {
     store.save(&store_path).unwrap();
 
     // Verify encrypted at rest on Windows (magic header SVVP1\x01, no plaintext speaker names)
-    let raw = std::fs::read(&store_path).unwrap();
     #[cfg(windows)]
     {
+        let raw = std::fs::read(&store_path).unwrap();
         assert_eq!(&raw[..6], b"SVVP1\x01");
         let raw_lossy = String::from_utf8_lossy(&raw);
         assert!(
@@ -286,7 +293,9 @@ async fn pipeline_gate_rejects_unauthorized_audio_before_stt_is_called() {
     let mut backends = FakeDesktop::default().into_backends();
     let onset = saiva_core::tone(WINDOW_SAMPLES * (ONSET_WINDOWS + 2), 6_000);
     let spec_pause = vec![0i16; WINDOW_SAMPLES * (SPECULATIVE_PAUSE_WINDOWS + 2)];
-    pipeline.push_pcm(&onset, &mut session, &mut backends).unwrap();
+    pipeline
+        .push_pcm(&onset, &mut session, &mut backends)
+        .unwrap();
     let spec_push = pipeline
         .push_pcm(&spec_pause, &mut session, &mut backends)
         .unwrap();
@@ -411,20 +420,22 @@ fn incompatible_legacy_voiceprint_fails_closed() {
     let mut legacy = vec![0.0f32; 64];
     legacy[0] = -0.98;
     legacy[1] = -0.04;
-    store.enroll("Sai", SpeakerRole::Owner, vec![legacy]).unwrap();
+    store
+        .enroll("Sai", SpeakerRole::Owner, vec![legacy])
+        .unwrap();
     store.save(&store_path).unwrap();
 
     let cfg = test_config(store_path);
-    let mut auth = VoiceAuthMiddleware::with_embedder(
-        cfg,
-        store,
-        Box::new(SpectralSpeakerEmbedder::new()),
-    );
+    let mut auth =
+        VoiceAuthMiddleware::with_embedder(cfg, store, Box::new(SpectralSpeakerEmbedder::new()));
     let speech = synth_voice(1_500, 140.0, 900.0, 8_000.0);
     match auth.verify(&speech, Instant::now()) {
         VoiceAuthDecision::Rejected { reason, detail, .. } => {
             assert_eq!(reason, RejectReason::IncompatibleVoiceprint);
-            assert!(detail.contains("re-enroll"), "expected re-enroll hint: {detail}");
+            assert!(
+                detail.contains("re-enroll"),
+                "expected re-enroll hint: {detail}"
+            );
         }
         other => panic!("legacy 64-dim voiceprint must fail closed, got {other:?}"),
     }
@@ -439,11 +450,17 @@ fn spectral_v2_is_68_dim_and_not_c0_dominated() {
     let v2 = emb.embed(&high_voice).unwrap();
     assert_eq!(v1.len(), SpectralSpeakerEmbedder::DIM);
     assert_eq!(v1.len(), 68);
-    assert!(v1[0].abs() < 0.85, "dim 0 must not dominate norm: {}", v1[0]);
+    assert!(
+        v1[0].abs() < 0.85,
+        "dim 0 must not dominate norm: {}",
+        v1[0]
+    );
     let cross = saiva_brain::cosine_similarity(&v1, &v2);
-    assert!(cross < 0.70, "distinct synthetic voices must separate cleanly, got {cross:.4}");
+    assert!(
+        cross < 0.70,
+        "distinct synthetic voices must separate cleanly, got {cross:.4}"
+    );
 }
-
 
 #[test]
 fn onnx_default_threshold_is_calibrated_and_env_override_wins() {
@@ -499,7 +516,10 @@ fn verify_trims_silence_padding_before_embedding() {
     assert!(trimmed.len() < clip.len());
     assert!(trimmed.len() >= 16_000 * 3 / 2);
     let peak = trimmed.iter().map(|s| s.unsigned_abs()).max().unwrap_or(0);
-    assert!(peak < 4_000 && peak > 1_000, "speech preserved, peak {peak}");
+    assert!(
+        peak < 4_000 && peak > 1_000,
+        "speech preserved, peak {peak}"
+    );
 
     let dir = tempfile::tempdir().unwrap();
     let mut store = VoiceprintStore::new();
@@ -512,6 +532,56 @@ fn verify_trims_silence_padding_before_embedding() {
         Box::new(BandMockEmbedder),
     );
     assert!(auth.verify(&clip, Instant::now()).is_accepted());
+}
+
+#[test]
+fn long_utterance_windowed_embedding_stays_near_short_enrollment() {
+    let enroll = synth_voice(1600, 120.0, 750.0, 8000.0);
+    let mut long = Vec::new();
+    for i in 0..5 {
+        long.extend(synth_voice(1400, 120.0 + i as f32 * 0.4, 750.0, 7800.0));
+        long.extend(vec![0i16; 6_000]);
+    }
+    let mut embedder = SpectralSpeakerEmbedder::new();
+    let enrolled = saiva_brain::embed_speaker_utterance(&mut embedder, &enroll).unwrap();
+    let probe = saiva_brain::embed_speaker_utterance(&mut embedder, &long).unwrap();
+    let sim = cosine_similarity(&enrolled, &probe);
+    assert!(
+        sim > 0.80,
+        "windowed long utterance should stay close to enrollment, got {sim}"
+    );
+    assert!((DEFAULT_VOICE_AUTH_THRESHOLD - 0.27).abs() < 1e-6);
+    let prepared = saiva_brain::prepare_speaker_pcm(&long);
+    let windows = saiva_brain::speaker_embed_windows(&prepared);
+    assert!(windows.len() >= 2, "long clip should be windowed");
+}
+
+#[test]
+fn score_report_does_not_change_threshold() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut store = VoiceprintStore::new();
+    let mut embedder = SpectralSpeakerEmbedder::new();
+    let sample = synth_voice(1600, 121.0, 755.0, 8000.0);
+    let emb = saiva_brain::embed_speaker_utterance(&mut embedder, &sample).unwrap();
+    store
+        .enroll_with_meta(
+            "Sai",
+            SpeakerRole::Owner,
+            vec![emb],
+            Some("spectral"),
+            Some(2),
+        )
+        .unwrap();
+    let report = saiva_brain::score_against_store(
+        &mut embedder,
+        &store,
+        &sample,
+        DEFAULT_VOICE_AUTH_THRESHOLD,
+    )
+    .unwrap();
+    assert_eq!(report.threshold, DEFAULT_VOICE_AUTH_THRESHOLD);
+    assert!(report.best_similarity.unwrap() > 0.9);
+    let _ = dir;
 }
 
 const DUMP_CHILD_ENV: &str = "SAIVA_TEST_REJECT_DUMP_CHILD";
@@ -608,12 +678,20 @@ fn short_quiet_owner_scores_pass_default_threshold_and_tts_does_not() {
     // Scores measured on 21 Dec against the enrolled profile (noise sample ignored).
     let owner_rejected = [0.472f32, 0.360, 0.453, 0.410, 0.292, 0.483, 0.324, 0.435];
     for s in owner_rejected {
-        assert!(s >= DEFAULT_VOICE_AUTH_THRESHOLD, "owner attempt {s} rejected");
+        assert!(
+            s >= DEFAULT_VOICE_AUTH_THRESHOLD,
+            "owner attempt {s} rejected"
+        );
     }
     let tts = [0.180f32, 0.055, 0.115, -0.019, -0.056, -0.071, 0.222];
     for s in tts {
-        assert!(s < DEFAULT_VOICE_AUTH_THRESHOLD, "TTS impostor {s} accepted");
+        assert!(
+            s < DEFAULT_VOICE_AUTH_THRESHOLD,
+            "TTS impostor {s} accepted"
+        );
     }
     // The 0.069 rejection had almost no similarity and stays rejected.
-    assert!(0.069f32 < DEFAULT_VOICE_AUTH_THRESHOLD);
+    const {
+        assert!(0.069f32 < DEFAULT_VOICE_AUTH_THRESHOLD);
+    }
 }

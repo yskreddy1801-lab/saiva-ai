@@ -14,14 +14,21 @@ param(
 
 $ErrorActionPreference = "Stop"
 $RepoRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
+$PackagedExe = Join-Path $RepoRoot "saiva.exe"
 $ReleaseDir = Join-Path $RepoRoot "target\release"
-$Exe = Join-Path $ReleaseDir "saiva.exe"
+$ReleaseExe = Join-Path $ReleaseDir "saiva.exe"
 
-if (-not (Test-Path $Exe)) {
-    Write-Host "saiva.exe not found at $Exe. Building release binary..." -ForegroundColor Yellow
+if (Test-Path $PackagedExe) {
+    $Exe = $PackagedExe
+    $ReleaseDir = $RepoRoot
+} elseif (Test-Path $ReleaseExe) {
+    $Exe = $ReleaseExe
+} else {
+    Write-Host "saiva.exe not found next to this script or in target\release. Building release binary..." -ForegroundColor Yellow
     Push-Location $RepoRoot
     cargo build --release --workspace
     Pop-Location
+    $Exe = $ReleaseExe
 }
 
 Write-Host ""

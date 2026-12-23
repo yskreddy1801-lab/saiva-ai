@@ -5,7 +5,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
-use saiva_core::{to_voice_gate_pcm, AudioEngine, CoreError};
+use saiva_core::{
+    extend_bounded_pcm, to_voice_gate_pcm, AudioEngine, CoreError, MAX_CAPTURE_SAMPLES,
+    MAX_PTT_SAMPLES,
+};
 use windows::Win32::Media::Audio::{
     eCapture, eConsole, eRender, IAudioCaptureClient, IAudioClient, IAudioRenderClient,
     IMMDeviceEnumerator, MMDeviceEnumerator, AUDCLNT_SHAREMODE_SHARED,
@@ -111,7 +114,7 @@ impl AudioEngine for WasapiAudio {
     fn poll_capture_16k(&mut self) -> Vec<i16> {
         let mut q = self.capture_queue.lock().unwrap();
         let out = std::mem::take(&mut *q);
-        self.recording.extend_from_slice(&out);
+        extend_bounded_pcm(&mut self.recording, &out, MAX_PTT_SAMPLES);
         out
     }
 }
@@ -203,7 +206,8 @@ fn capture_session(
                 if listening.load(Ordering::SeqCst) && !data.is_null() && frames > 0 {
                     let pcm = decode_frames(data, frames, channels, bits, is_float);
                     let voice = to_voice_gate_pcm(&pcm, channels, src_hz);
-                    queue.lock().unwrap().extend_from_slice(&voice);
+                    let mut q = queue.lock().unwrap();
+                    extend_bounded_pcm(&mut q, &voice, MAX_CAPTURE_SAMPLES);
                 }
                 capture
                     .ReleaseBuffer(frames)

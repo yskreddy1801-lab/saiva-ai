@@ -179,7 +179,10 @@ mod tests {
             (65535, 65535)
         );
         // Multi-monitor with left monitor at x = -1920..0 and primary at 0..1920
-        assert_eq!(virtual_screen_to_abs(-1920, 0, -1920, 0, 3840, 1080), (0, 0));
+        assert_eq!(
+            virtual_screen_to_abs(-1920, 0, -1920, 0, 3840, 1080),
+            (0, 0)
+        );
         assert_eq!(
             virtual_screen_to_abs(1919, 1079, -1920, 0, 3840, 1080),
             (65535, 65535)

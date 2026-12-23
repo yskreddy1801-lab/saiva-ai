@@ -209,7 +209,9 @@ impl MemlayerClient {
             retrieve_client,
             ingest_client,
             base_url,
-            token: token.map(|s| s.trim().to_string()).filter(|s| !s.is_empty()),
+            token: token
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty()),
             tenant_id: tenant_id.into(),
             application_id: application_id.into(),
             actor_id: actor_id.into(),
@@ -343,7 +345,8 @@ mod tests {
             Some("User prefers Microsoft Edge.")
         );
 
-        let nested = json!({"bundle": {"rendered_context": "  Contact Vani Korivi is on Teams.  "}});
+        let nested =
+            json!({"bundle": {"rendered_context": "  Contact Vani Korivi is on Teams.  "}});
         assert_eq!(
             extract_rendered_context(&nested).as_deref(),
             Some("Contact Vani Korivi is on Teams.")

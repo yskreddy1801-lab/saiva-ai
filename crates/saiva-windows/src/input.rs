@@ -14,8 +14,8 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
     MOUSEEVENTF_WHEEL, MOUSEINPUT, VIRTUAL_KEY,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN,
-    WM_LBUTTONDOWN, WM_LBUTTONUP,
+    GetCursorPos, GetSystemMetrics, PostMessageW, WindowFromPoint, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, WM_LBUTTONDOWN, WM_LBUTTONUP,
 };
 
 pub struct WindowsInput {
@@ -325,7 +325,8 @@ fn is_extended_vk(vk: u16) -> bool {
         vk,
         0x5B // VK_LWIN
             | 0x5C // VK_RWIN
-            | 0x21..=0x28 // PRIOR, NEXT, END, HOME, LEFT, UP, RIGHT, DOWN
+            | 0x21
+            ..=0x28 // PRIOR, NEXT, END, HOME, LEFT, UP, RIGHT, DOWN
             | 0x2D // VK_INSERT
             | 0x2E // VK_DELETE
     )
@@ -364,10 +365,7 @@ fn send_vk(vk: u16, up: bool) -> Result<(), CoreError> {
 /// Menu, Run dialog, Explorer, browser address bar) finish opening before the
 /// next action in a CUA batch fires.
 pub fn post_key_settle_ms(keys: &[String]) -> u64 {
-    let norm: Vec<String> = keys
-        .iter()
-        .map(|k| k.trim().to_ascii_lowercase())
-        .collect();
+    let norm: Vec<String> = keys.iter().map(|k| k.trim().to_ascii_lowercase()).collect();
     if norm.len() == 1 {
         return match norm[0].as_str() {
             "win" | "lwin" | "super" | "meta" | "cmd" | "command" => 350,
@@ -387,9 +385,7 @@ pub fn post_key_settle_ms(keys: &[String]) -> u64 {
     if (has_alt || has_win) && has("tab") {
         return 250;
     }
-    if (has_ctrl && (has("l") || has("t") || has("n")))
-        || (has_alt && (has("d") || has("space")))
-    {
+    if (has_ctrl && (has("l") || has("t") || has("n"))) || (has_alt && (has("d") || has("space"))) {
         return 150;
     }
     40
