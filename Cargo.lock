@@ -1587,6 +1587,7 @@ dependencies = [
 name = "saiva-daemon"
 version = "0.1.0"
 dependencies = [
+ "futures-util",
  "saiva-brain",
  "saiva-core",
  "saiva-protocol",

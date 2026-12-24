@@ -38,7 +38,7 @@ pub use features::{fbank_80, fbank_80_raw, nemo_log_mel, whisper_log_mel};
 pub use live::{LiveProvider, LiveSession};
 pub use memlayer::{MemlayerClient, MemlayerConfig, MemlayerTurnEvent};
 pub use ort_runtime::{find_ort_dylib, route_engine};
-pub use provider::{build_openai_chat_body, planner_system_prompt, stream_brain};
+pub use provider::{build_openai_chat_body, planner_system_prompt, stream_brain, BrainStream};
 pub use roles::{Role, RoleBinding};
 pub use router::{local_decide_addressed, local_motor_center, local_verify_changed, RoutePlan};
 pub use saiva_core::MemoryConfig;
@@ -55,8 +55,9 @@ pub use setup::{
     LlmSetupState, ProviderPreset, SetupPromptContext, SetupSaveReport, PROVIDER_PRESETS,
 };
 pub use stt::{
-    is_loopback_url, pcm16_to_wav, stt_from_config, FixtureAsr, GroqWhisper, LocalAsr, LoopbackStt,
-    OnnxAsr, OpenAiStt, SttBackend,
+    is_loopback_url, pcm16_to_wav, prepare_pcm_for_stt, stt_from_config, stt_language_warning,
+    stt_supports_language_selection, stt_supports_telugu, FixtureAsr, GroqWhisper, LocalAsr,
+    LoopbackStt, OnnxAsr, OpenAiStt, SttBackend,
 };
 pub use voice::{AuthorizedTranscript, VoicePipeline, VoicePush};
 pub use voice_auth::{

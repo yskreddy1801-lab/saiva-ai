@@ -120,6 +120,9 @@ pub struct Session {
     /// `SessionState::Thinking` alone is not enough: VoiceGate sets Thinking as
     /// soon as an utterance ends, before `run_turn` starts.
     pub turn_in_flight: bool,
+    /// After a physical Confirm approval, resume the saved `task_goal` with a
+    /// fresh observe/plan loop instead of dropping the rest of the request.
+    pub resume_goal_after_confirm: bool,
 }
 
 impl Session {
@@ -157,6 +160,7 @@ impl Session {
             custom_instructions: String::new(),
             memory_enabled: true,
             turn_in_flight: false,
+            resume_goal_after_confirm: false,
         }
     }
 
@@ -370,6 +374,10 @@ impl Session {
     /// Return to Listening after a voice turn or confirmation finishes, unless
     /// the user explicitly paused/stopped or another confirmation is pending.
     pub fn finish_turn(&mut self) {
+        if self.state != SessionState::Confirming {
+            self.steers.clear();
+            self.resume_goal_after_confirm = false;
+        }
         if self.voice_active
             && !matches!(
                 self.state,
@@ -386,6 +394,8 @@ impl Session {
         self.gate.pending_confirm = None;
         self.pending_command = None;
         self.observation = None;
+        self.steers.clear();
+        self.resume_goal_after_confirm = false;
         if self.state == SessionState::Confirming {
             if self.voice_active {
                 self.listen();
@@ -499,6 +509,7 @@ impl Session {
         self.live_screen.pause();
         self.wake_waiting = false;
         self.turn_in_flight = false;
+        self.resume_goal_after_confirm = false;
     }
 }
 
@@ -746,5 +757,25 @@ mod tests {
         let prompt = s.take_resume_prompt().unwrap();
         assert!(prompt.contains("open notepad"));
         assert!(prompt.contains("do not treat Resume as Confirm approval"));
+    }
+
+    #[test]
+    fn cancel_confirm_and_finish_turn_clear_held_aside_steers() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.listen();
+        s.state = SessionState::Confirming;
+        s.gate.pending_confirm = Some("press enter".into());
+        let accept = s.offer_steer("never mind, open chrome", crate::steer::SteerSource::Voice);
+        assert_eq!(accept, crate::steer::SteerAccept::HeldForConfirm);
+        assert!(!s.steers.is_empty());
+        s.cancel_confirm();
+        assert!(s.steers.is_empty());
+        assert_ne!(s.state, SessionState::Confirming);
+
+        s.state = SessionState::Acting;
+        let _ = s.offer_steer("also open notepad", crate::steer::SteerSource::Cli);
+        assert!(!s.steers.is_empty());
+        s.finish_turn();
+        assert!(s.steers.is_empty());
     }
 }

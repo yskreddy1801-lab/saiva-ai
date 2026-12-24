@@ -1,5 +1,6 @@
 use saiva_brain::{
-    default_model_dir, run_turn, AppConfig, AuthorizedTranscript, RoutePlan, VoiceAuthMiddleware,
+    default_model_dir, run_turn, stt_language_warning, stt_supports_language_selection,
+    stt_supports_telugu, AppConfig, AuthorizedTranscript, RoutePlan, VoiceAuthMiddleware,
     VoicePipeline, VoiceprintStore,
 };
 use saiva_core::{
@@ -96,6 +97,11 @@ impl Owner {
             speculative: SpeculativeTurn::default(),
             _claim: claim,
         };
+        if let Some(warn) =
+            stt_language_warning(&owner.plan.speech.spec, owner.stt_language.as_deref())
+        {
+            tracing::warn!("{warn}");
+        }
         owner.sync_hud();
         if !onboarding_done() {
             owner.begin_voice_onboarding();
@@ -134,6 +140,24 @@ impl Owner {
         let _ = self.backends.hud.show_pill(self.session.hud_pill());
     }
 
+    fn audit_control(&mut self, event_type: AuditEventType, outcome: AuditOutcome, detail: &str) {
+        if !self.session.audit.is_enabled() {
+            return;
+        }
+        let (active_app, active_title) = self.backends.accessibility.foreground_window();
+        let _ = self.session.audit.record(AuditEntry::sanitized(
+            event_type,
+            active_app,
+            active_title,
+            self.session.speaker_audit_label(),
+            None,
+            None,
+            saiva_core::PolicyDecisionKind::Allow,
+            outcome,
+            Some(detail),
+        ));
+    }
+
     pub fn pill(&self) -> HudPill {
         self.session.hud_pill()
     }
@@ -151,6 +175,8 @@ impl Owner {
                     "brain": self.plan.brain.spec,
                     "stt": self.plan.speech.spec,
                     "stt_lang": self.stt_language.as_deref().unwrap_or("auto"),
+                    "stt_language_selection_supported": stt_supports_language_selection(&self.plan.speech.spec),
+                    "stt_telugu_supported": stt_supports_telugu(&self.plan.speech.spec),
                     "memlayer": {
                         "enabled": self.plan.memlayer.is_some(),
                         "url": self.plan.memlayer.as_ref().map(|m| m.base_url()),
@@ -208,6 +234,7 @@ impl Owner {
             }
             IpcMethod::Pause => {
                 self.session.pause();
+                self.audit_control(AuditEventType::Turn, AuditOutcome::Ok, "pause trigger=ipc");
                 let _ = self.backends.speech.interrupt();
                 let _ = self.backends.audio.interrupt_playback();
                 self.sync_hud();
@@ -222,6 +249,7 @@ impl Owner {
             IpcMethod::Resume => {
                 self.session.cancel.clear();
                 self.session.resume();
+                self.audit_control(AuditEventType::Turn, AuditOutcome::Ok, "resume trigger=ipc");
                 if let Some(prompt) = self.session.take_resume_prompt() {
                     if self.session.state == SessionState::Confirming {
                         // Resume never approves a pending Confirm card.
@@ -657,6 +685,11 @@ impl Owner {
         for event in self.backends.hooks.poll() {
             match self.session.handle_hook_event(&event) {
                 TakeoverAction::Pause => {
+                    self.audit_control(
+                        AuditEventType::Turn,
+                        AuditOutcome::Ok,
+                        "pause trigger=takeover",
+                    );
                     let _ = self.backends.input.release_held();
                 }
                 TakeoverAction::HardStop => {
@@ -693,6 +726,11 @@ impl Owner {
         }
         if self.backends.hud.poll_stop() {
             self.session.pause();
+            self.audit_control(
+                AuditEventType::Turn,
+                AuditOutcome::Ok,
+                "pause trigger=hud_stop",
+            );
             self.session.voice_active = false;
             self.session.yield_resume_at = None;
             let _ = self.backends.input.release_held();
@@ -712,11 +750,21 @@ impl Owner {
             ) {
                 self.session.resume();
                 self.session.listen();
+                self.audit_control(
+                    AuditEventType::Turn,
+                    AuditOutcome::Ok,
+                    "resume trigger=pill_toggle",
+                );
                 if !fixture_audio() {
                     let _ = self.backends.audio.start_listen();
                 }
             } else {
                 self.session.pause();
+                self.audit_control(
+                    AuditEventType::Turn,
+                    AuditOutcome::Ok,
+                    "pause trigger=pill_toggle",
+                );
                 let _ = self.backends.speech.interrupt();
                 let _ = self.backends.audio.interrupt_playback();
             }
@@ -730,23 +778,63 @@ impl Owner {
                 if decision == saiva_core::ConfirmDecision::ApprovedPhysical
                     && origin.can_approve_confirm()
                 {
+                    let mut executed = false;
                     if let Some(cmd) = self.session.pending_command.clone() {
-                        if let Err(err) = execute_confirmed(
+                        match execute_confirmed(
                             &mut self.session,
                             &mut self.backends,
                             &cmd,
                             (decision, origin),
                         ) {
-                            let _ = self.backends.hud.show_status(&err.to_string());
+                            Ok(_) => executed = true,
+                            Err(err) => {
+                                let _ = self.backends.hud.show_status(&err.to_string());
+                            }
                         }
                     }
+                    self.audit_control(
+                        AuditEventType::Confirm,
+                        if executed {
+                            AuditOutcome::Ok
+                        } else {
+                            AuditOutcome::Error
+                        },
+                        "confirm approved trigger=hud_confirm",
+                    );
                     // A refused or failed run must not leave the pill stuck on Confirm.
                     if self.session.state == SessionState::Confirming {
                         self.session.cancel_confirm();
                     }
+                    if executed
+                        && self.session.resume_goal_after_confirm
+                        && !matches!(
+                            self.session.state,
+                            SessionState::Stopped | SessionState::Paused | SessionState::Confirming
+                        )
+                    {
+                        if let Some(goal) = self.session.task_goal.clone() {
+                            self.session.resume_goal_after_confirm = false;
+                            if let Err(err) = run_turn(
+                                &self.plan,
+                                &mut self.session,
+                                &mut self.backends,
+                                &goal,
+                                None,
+                            )
+                            .await
+                            {
+                                self.record_turn_error(&goal, &err.to_string());
+                            }
+                        }
+                    }
                     self.session.finish_turn();
                 } else {
                     self.session.cancel_confirm();
+                    self.audit_control(
+                        AuditEventType::Confirm,
+                        AuditOutcome::Cancelled,
+                        "confirm cancelled trigger=hud_cancel",
+                    );
                     if self.session.gesture_config.visual_controls {
                         let _ = self.backends.hud.show_action_fx(&ActionFx::Clear);
                     }

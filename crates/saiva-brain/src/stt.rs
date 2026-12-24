@@ -525,6 +525,55 @@ pub fn heard_speech(pcm16_16khz: &[i16]) -> bool {
 /// Gently normalize quiet microphone captures toward ~-4.3 dBFS (peak 20_000)
 /// with gain capped at 6.0x so soft speech is transcribed accurately without
 /// amplifying pure room noise.
+/// Normalize quiet captures and, when debug audio is enabled, dump the WAV
+/// used for transcription. Never writes secrets.
+pub fn prepare_pcm_for_stt(pcm: &[i16]) -> Vec<i16> {
+    let normalized = normalize_pcm_for_stt(pcm);
+    let wav = pcm16_to_wav(&normalized, 16_000);
+    maybe_dump_debug_audio(&normalized, &wav);
+    normalized
+}
+
+/// True when the engine can honor `stt_lang` / `SAIVA_STT_LANGUAGE`.
+pub fn stt_supports_language_selection(spec: &str) -> bool {
+    let spec = spec.trim().to_ascii_lowercase();
+    spec.starts_with("openai:")
+        || spec.starts_with("whisper:")
+        || spec.contains("whisper")
+        || spec.starts_with("groq")
+}
+
+/// Parakeet v3 covers European languages and does not support Telugu.
+pub fn stt_supports_telugu(spec: &str) -> bool {
+    let spec = spec.trim().to_ascii_lowercase();
+    if spec.starts_with("parakeet") || spec == "parakeet:v3" {
+        return false;
+    }
+    stt_supports_language_selection(&spec) || spec == "fixture" || spec == "fake:demo"
+}
+
+pub fn stt_language_warning(spec: &str, lang: Option<&str>) -> Option<String> {
+    let lang = lang.map(str::trim).filter(|s| !s.is_empty())?;
+    if lang.eq_ignore_ascii_case("auto")
+        || lang.eq_ignore_ascii_case("none")
+        || lang.eq_ignore_ascii_case("multi")
+        || lang.eq_ignore_ascii_case("multilingual")
+    {
+        return None;
+    }
+    if !stt_supports_language_selection(spec) {
+        return Some(format!(
+            "STT engine `{spec}` does not support language selection (requested `{lang}`)"
+        ));
+    }
+    if matches!(lang.to_ascii_lowercase().as_str(), "te" | "telugu") && !stt_supports_telugu(spec) {
+        return Some(format!(
+            "STT engine `{spec}` does not support Telugu (requested `{lang}`)"
+        ));
+    }
+    None
+}
+
 pub fn normalize_pcm_for_stt(pcm: &[i16]) -> Vec<i16> {
     let peak = pcm.iter().map(|&s| (s as i32).abs()).max().unwrap_or(0) as f32;
     if peak < 600.0 || peak >= 18_000.0 {
@@ -837,13 +886,15 @@ impl SttBackend {
     ) -> Result<String, BrainError> {
         match self {
             SttBackend::Local(asr) => {
-                transcribe_local_cancellable(asr.as_mut(), pcm16_16khz, cancel).await
+                let normalized = prepare_pcm_for_stt(pcm16_16khz);
+                transcribe_local_cancellable(asr.as_mut(), &normalized, cancel).await
             }
             SttBackend::LocalThenLoopback { local, loopback } => {
-                match transcribe_local_cancellable(local.as_mut(), pcm16_16khz, cancel).await {
+                let normalized = prepare_pcm_for_stt(pcm16_16khz);
+                match transcribe_local_cancellable(local.as_mut(), &normalized, cancel).await {
                     Ok(text) => Ok(text),
                     Err(local_err) => match cancellable_http(
-                        loopback.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                        loopback.transcribe_wav(&pcm16_to_wav(&normalized, 16_000)),
                         cancel,
                     )
                     .await
@@ -856,15 +907,17 @@ impl SttBackend {
                 }
             }
             SttBackend::Loopback(client) => {
+                let normalized = prepare_pcm_for_stt(pcm16_16khz);
                 cancellable_http(
-                    client.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                    client.transcribe_wav(&pcm16_to_wav(&normalized, 16_000)),
                     cancel,
                 )
                 .await
             }
             SttBackend::Groq(client) => {
+                let normalized = prepare_pcm_for_stt(pcm16_16khz);
                 cancellable_http(
-                    client.transcribe_wav(&pcm16_to_wav(pcm16_16khz, 16_000)),
+                    client.transcribe_wav(&pcm16_to_wav(&normalized, 16_000)),
                     cancel,
                 )
                 .await
@@ -873,10 +926,12 @@ impl SttBackend {
                 if pcm16_16khz.len() < MIN_OPENAI_STT_SAMPLES || !heard_speech(pcm16_16khz) {
                     return Ok(String::new());
                 }
-                let normalized = normalize_pcm_for_stt(pcm16_16khz);
-                let wav = pcm16_to_wav(&normalized, 16_000);
-                maybe_dump_debug_audio(&normalized, &wav);
-                cancellable_http(client.transcribe_wav(&wav), cancel).await
+                let normalized = prepare_pcm_for_stt(pcm16_16khz);
+                cancellable_http(
+                    client.transcribe_wav(&pcm16_to_wav(&normalized, 16_000)),
+                    cancel,
+                )
+                .await
             }
             SttBackend::GeminiLive => Err(BrainError::Provider(
                 "Gemini Live is a duplex passthrough; use the Live session, not file STT".into(),
@@ -1406,5 +1461,63 @@ mod tests {
         let client = OpenAiStt::new("sk-test", "gpt-4o-transcribe").unwrap();
         let fields = client.form_fields();
         assert!(fields.iter().any(|(k, v)| *k == "temperature" && v == "0"));
+    }
+
+    struct PeakAsr {
+        peak: std::sync::Arc<std::sync::Mutex<i32>>,
+    }
+
+    impl LocalAsr for PeakAsr {
+        fn transcribe(&mut self, pcm16_16khz: &[i16]) -> Result<String, BrainError> {
+            let peak = pcm16_16khz
+                .iter()
+                .map(|&s| (s as i32).abs())
+                .max()
+                .unwrap_or(0);
+            *self.peak.lock().unwrap() = peak;
+            Ok("ok".into())
+        }
+        fn engine_id(&self) -> &str {
+            "peak-asr"
+        }
+    }
+
+    #[test]
+    fn local_stt_path_normalizes_quiet_pcm_and_dumps_debug_audio() {
+        let peak = std::sync::Arc::new(std::sync::Mutex::new(0));
+        let mut stt = SttBackend::Local(Box::new(PeakAsr { peak: peak.clone() }));
+        let quiet = vec![2_000i16; 1_600];
+        let dir = tempfile::tempdir().unwrap();
+        std::env::set_var("SAIVA_RUNTIME_DIR", dir.path());
+        std::env::set_var("SAIVA_DEBUG_AUDIO", "1");
+        let cancel = saiva_core::WorkCancel::new();
+        let text = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(stt.transcribe_pcm(&quiet, VoicePolicy::new(false, true), &cancel))
+            .unwrap();
+        std::env::remove_var("SAIVA_DEBUG_AUDIO");
+        assert_eq!(text, "ok");
+        assert!(
+            *peak.lock().unwrap() >= 10_000,
+            "local STT must boost quiet PCM, peak={}",
+            *peak.lock().unwrap()
+        );
+        let wav = dir.path().join("debug").join("last_audio.wav");
+        let meta = dir.path().join("debug").join("last_audio.txt");
+        assert!(wav.is_file(), "debug dump missing {}", wav.display());
+        assert!(meta.is_file(), "debug dump missing {}", meta.display());
+    }
+
+    #[test]
+    fn parakeet_v3_reports_no_language_or_telugu_support() {
+        assert!(!stt_supports_language_selection("parakeet:v3"));
+        assert!(!stt_supports_telugu("parakeet:v3"));
+        let warn = stt_language_warning("parakeet:v3", Some("te")).expect("warning");
+        assert!(warn.contains("parakeet:v3"), "{warn}");
+        assert!(warn.to_lowercase().contains("language") || warn.contains("Telugu"));
+        assert!(stt_supports_language_selection("openai:gpt-4o-transcribe"));
+        assert!(stt_supports_telugu("openai:gpt-4o-transcribe"));
     }
 }
