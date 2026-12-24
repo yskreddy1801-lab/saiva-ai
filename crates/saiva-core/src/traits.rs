@@ -130,6 +130,13 @@ pub trait InputDriver: Send {
         self.move_pointer(x, y)
     }
     fn open_target(&mut self, target: &str) -> Result<(), CoreError>;
+    /// Open `url` in a specific browser. Must not fall back to the OS default handler.
+    fn open_url_in_browser(&mut self, url: &str, browser: &str) -> Result<(), CoreError> {
+        let _ = url;
+        Err(crate::CoreError::Backend(crate::missing_browser_error(
+            browser,
+        )))
+    }
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError>;
 }
 

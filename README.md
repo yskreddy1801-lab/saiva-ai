@@ -90,7 +90,9 @@ cargo build --release -p saiva-cli
 | Google Gemini | `gemini-3.8-flash` | `https://generativelanguage.googleapis.com/v1beta/openai` | `GEMINI_API_KEY` | `saiva/gemini` |
 | Custom OpenAI-compatible | `gpt-6-luna` | required | `CUSTOM_API_KEY` | `saiva/custom` |
 
-Gemini uses the OpenAI-compatible Gemini API (`/chat/completions` and `/models`) with `Authorization: Bearer`. `gemini-2.5-flash` is deprecated; the default is the current GA Flash vision model `gemini-3.8-flash`. A custom provider never inherits `OPENAI_API_KEY`. Saving a planner key does not leave `fake:demo` and does not turn off `voice.local_only`. Cloud STT stays opt-in. `voice.wake_word` is stored but keyword spotting is not shipped; use `saiva listen` or the tray toggle.
+Gemini uses the OpenAI-compatible Gemini API (`/chat/completions` and `/models`) with `Authorization: Bearer`. `gemini-2.5-flash` is deprecated; the default is the current GA Flash vision model `gemini-3.8-flash`. A custom provider never inherits `OPENAI_API_KEY`. Saving a planner key does not leave `fake:demo` and does not turn off `voice.local_only`. Cloud STT stays opt-in.
+
+`voice.wake_word` is **off** by default. When enabled, SaiVa uses local VAD + `parakeet:v3` phrase matching (`hey saiva` by default). That mode uses more idle CPU than a dedicated keyword-spotting model. A dedicated KWS ONNX model is not bundled; `saiva config show` reports phrase-mode support separately from KWS readiness.
 
 API keys are stored in Windows Credential Manager. `%USERPROFILE%\.saiva\config.toml` (or `SAIVA_CONFIG`) keeps only non-secret metadata. The setup popup does not write Windows User environment variables.
 
@@ -122,7 +124,9 @@ The LLM setup popup is skipped when `CI` or `SAIVA_NO_SETUP` is set, when `SAIVA
 - Private capture fails closed if the target app window is missing
 - Physical keyboard/mouse input pauses Drive; Esc twice within 1 second hard-stops and releases held keys
 - Wake-word mode forces local-only STT and refuses cloud transcription
-- HUD windows use `WDA_EXCLUDEFROMCAPTURE`
+- HUD windows, including the quick-prompt popup, use `WDA_EXCLUDEFROMCAPTURE`
+- A pending Confirm card is never cleared by a new request, barge-in, or mid-task steer
+- Persistent local memory redacts typed text, password refusals, and secret patterns; disable with `memory.enabled = false`
 
 ## License
 

@@ -483,6 +483,8 @@ pub struct LlmSetupDraft {
     pub base_url: String,
     pub api_key: String,
     pub key_action: KeySaveAction,
+    #[allow(dead_code)]
+    pub custom_instructions: String,
 }
 
 impl LlmSetupDraft {
@@ -615,6 +617,7 @@ pub fn apply_llm_setup_to_config(cfg: &mut AppConfig, draft: &LlmSetupDraft) -> 
             credential_name: Some(credential_name_for(&provider)),
         },
     );
+    cfg.custom_instructions = saiva_core::sanitize_custom_instructions(&draft.custom_instructions);
     Ok(())
 }
 
@@ -851,6 +854,7 @@ mod tests {
             base_url: "https://api.openai.com/v1".into(),
             api_key: String::new(),
             key_action: KeySaveAction::Keep,
+            custom_instructions: String::new(),
         };
         assert!(draft.validate().is_ok());
         draft.model.clear();
@@ -1079,6 +1083,7 @@ actor_id = "saikiran"
             base_url: "https://api.groq.com/openai/v1".into(),
             api_key: String::new(),
             key_action: KeySaveAction::Keep,
+            custom_instructions: String::new(),
         };
         // Keep does not touch the credential store, so this works on Linux.
         let mut cfg = AppConfig::load(&path).unwrap();

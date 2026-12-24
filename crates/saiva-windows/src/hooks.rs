@@ -66,7 +66,15 @@ fn hook_thread(
         let kb = SetWindowsHookExW(WH_KEYBOARD_LL, Some(keyboard_proc), None, 0);
         let ms = SetWindowsHookExW(WH_MOUSE_LL, Some(mouse_proc), None, 0);
         let hotkey_registered = if let Some((mods, vk)) = hotkey {
-            RegisterHotKey(None, SAIVA_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk).is_ok()
+            match RegisterHotKey(None, SAIVA_HOTKEY_ID, HOT_KEY_MODIFIERS(mods), vk) {
+                Ok(()) => true,
+                Err(err) => {
+                    tracing::warn!(
+                        "global hotkey could not be registered ({err}); another app may own the combo. SaiVa continues without it. Change or disable with SAIVA_HOTKEY."
+                    );
+                    false
+                }
+            }
         } else {
             false
         };

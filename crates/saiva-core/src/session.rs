@@ -100,6 +100,29 @@ pub struct Session {
     pub audit: AuditLogger,
     /// Shared with input / STT / HUD so Stop can interrupt in-flight work.
     pub cancel: crate::WorkCancel,
+    /// Mid-task steer queue. Confirming never drains this as approval.
+    pub steers: crate::steer::SteerQueue,
+    /// Goal of the in-flight or paused task.
+    pub task_goal: Option<String>,
+    /// Snapshot taken when the user takes over mouse/keyboard during Acting.
+    pub task_snapshot: Option<crate::task_snapshot::TaskSnapshot>,
+    /// Live target recorded when the current plan step started.
+    pub planned_target: Option<crate::live_safety::LiveTarget>,
+    /// Adaptive keyframe stream for the current turn.
+    pub live_screen: crate::live_screen::AdaptiveKeyframeStream,
+    /// True while waiting for the opt-in wake phrase (not command listening).
+    pub wake_waiting: bool,
+    /// Sanitized custom instructions injected into planner prompts.
+    pub custom_instructions: String,
+    /// Persistent memory enabled (false = ephemeral).
+    pub memory_enabled: bool,
+    /// True only while `run_turn` is actually executing a planner/executor turn.
+    /// `SessionState::Thinking` alone is not enough: VoiceGate sets Thinking as
+    /// soon as an utterance ends, before `run_turn` starts.
+    pub turn_in_flight: bool,
+    /// After a physical Confirm approval, resume the saved `task_goal` with a
+    /// fresh observe/plan loop instead of dropping the rest of the request.
+    pub resume_goal_after_confirm: bool,
 }
 
 impl Session {
@@ -126,6 +149,18 @@ impl Session {
             policy: AppPolicyEngine::disabled(),
             audit: AuditLogger::disabled(),
             cancel: crate::WorkCancel::new(),
+            steers: crate::steer::SteerQueue::new(8),
+            task_goal: None,
+            task_snapshot: None,
+            planned_target: None,
+            live_screen: crate::live_screen::AdaptiveKeyframeStream::new(
+                crate::live_screen::FrameStreamConfig::default(),
+            ),
+            wake_waiting: false,
+            custom_instructions: String::new(),
+            memory_enabled: true,
+            turn_in_flight: false,
+            resume_goal_after_confirm: false,
         }
     }
 
@@ -252,19 +287,64 @@ impl Session {
     }
 
     /// Instant barge-in: user speech interrupts playback and pauses any active action.
+    /// A pending Confirm card is never cleared by barge-in or a steer.
     pub fn barge_in(&mut self) {
         if self.state == SessionState::Stopped {
             return;
         }
+        if self.state == SessionState::Confirming {
+            return;
+        }
         if self.state == SessionState::Acting {
-            self.pending_command = None;
-            self.gate.pending_confirm = None;
+            self.snapshot_paused_task();
             self.pause();
             return;
         }
         self.voice_active = true;
         self.yield_resume_at = None;
         self.state = SessionState::Listening;
+    }
+
+    /// Queue a mid-task steer. While Confirming, the card stays pending.
+    pub fn offer_steer(
+        &mut self,
+        text: &str,
+        source: crate::steer::SteerSource,
+    ) -> crate::steer::SteerAccept {
+        let accept = crate::steer::accept_steer(self.state, text);
+        match accept {
+            crate::steer::SteerAccept::Queued | crate::steer::SteerAccept::HeldForConfirm => {
+                self.steers.push(crate::steer::SteerItem {
+                    text: text.trim().to_string(),
+                    source,
+                });
+            }
+            _ => {}
+        }
+        accept
+    }
+
+    pub fn snapshot_paused_task(&mut self) {
+        let goal = self
+            .task_goal
+            .clone()
+            .or_else(|| self.last_transcript.clone())
+            .unwrap_or_default();
+        if goal.trim().is_empty() && self.last_command.is_none() {
+            return;
+        }
+        self.task_snapshot = Some(crate::task_snapshot::TaskSnapshot::capture(
+            goal,
+            self.last_command.clone(),
+            format!("state={:?}", self.state),
+            self.steers.peek_all(),
+            self.format_memory_context(),
+        ));
+        self.live_screen.pause();
+    }
+
+    pub fn take_resume_prompt(&mut self) -> Option<String> {
+        self.task_snapshot.take().map(|snap| snap.resume_prompt())
     }
 
     /// Explicit hard pause (HUD Stop/Pause button, IPC Pause, or voice "pause").
@@ -294,6 +374,10 @@ impl Session {
     /// Return to Listening after a voice turn or confirmation finishes, unless
     /// the user explicitly paused/stopped or another confirmation is pending.
     pub fn finish_turn(&mut self) {
+        if self.state != SessionState::Confirming {
+            self.steers.clear();
+            self.resume_goal_after_confirm = false;
+        }
         if self.voice_active
             && !matches!(
                 self.state,
@@ -310,6 +394,8 @@ impl Session {
         self.gate.pending_confirm = None;
         self.pending_command = None;
         self.observation = None;
+        self.steers.clear();
+        self.resume_goal_after_confirm = false;
         if self.state == SessionState::Confirming {
             if self.voice_active {
                 self.listen();
@@ -324,6 +410,7 @@ impl Session {
     /// a quiet period of no user input.
     fn yield_pause(&mut self, now: Instant) {
         if self.state != SessionState::Stopped {
+            self.snapshot_paused_task();
             self.state = SessionState::Paused;
             if self.voice_active {
                 self.yield_resume_at = Some(now + Duration::from_millis(TAKEOVER_YIELD_RESUME_MS));
@@ -416,6 +503,13 @@ impl Session {
         self.gate.pending_confirm = None;
         self.pending_command = None;
         self.pending_target = None;
+        self.task_snapshot = None;
+        self.task_goal = None;
+        self.steers.clear();
+        self.live_screen.pause();
+        self.wake_waiting = false;
+        self.turn_in_flight = false;
+        self.resume_goal_after_confirm = false;
     }
 }
 
@@ -629,5 +723,59 @@ mod tests {
         s2.think();
         s2.barge_in();
         assert_eq!(s2.state, SessionState::Listening);
+    }
+
+    #[test]
+    fn steer_during_confirm_does_not_clear_pending_card() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.state = SessionState::Confirming;
+        s.gate.pending_confirm = Some("press enter".into());
+        s.pending_command = Some(saiva_protocol::Command::Press {
+            keys: vec!["enter".into()],
+        });
+        let accept = s.offer_steer("never mind, click cancel", crate::steer::SteerSource::Voice);
+        assert_eq!(accept, crate::steer::SteerAccept::HeldForConfirm);
+        assert_eq!(s.state, SessionState::Confirming);
+        assert_eq!(s.gate.pending_confirm.as_deref(), Some("press enter"));
+        assert!(s.pending_command.is_some());
+        s.barge_in();
+        assert_eq!(s.state, SessionState::Confirming);
+        assert!(s.gate.pending_confirm.is_some());
+    }
+
+    #[test]
+    fn takeover_snapshots_goal_for_later_resume() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.listen();
+        s.task_goal = Some("open notepad and type hello".into());
+        s.last_command = Some("open \"notepad\"".into());
+        s.state = SessionState::Acting;
+        s.handle_hook_event(&TakeoverEvent::PhysicalPointer { x: 9, y: 9 });
+        assert_eq!(s.state, SessionState::Paused);
+        let snap = s.task_snapshot.as_ref().expect("snapshot");
+        assert!(snap.goal.contains("notepad"));
+        let prompt = s.take_resume_prompt().unwrap();
+        assert!(prompt.contains("open notepad"));
+        assert!(prompt.contains("do not treat Resume as Confirm approval"));
+    }
+
+    #[test]
+    fn cancel_confirm_and_finish_turn_clear_held_aside_steers() {
+        let mut s = Session::new(ExecutionMode::Drive);
+        s.listen();
+        s.state = SessionState::Confirming;
+        s.gate.pending_confirm = Some("press enter".into());
+        let accept = s.offer_steer("never mind, open chrome", crate::steer::SteerSource::Voice);
+        assert_eq!(accept, crate::steer::SteerAccept::HeldForConfirm);
+        assert!(!s.steers.is_empty());
+        s.cancel_confirm();
+        assert!(s.steers.is_empty());
+        assert_ne!(s.state, SessionState::Confirming);
+
+        s.state = SessionState::Acting;
+        let _ = s.offer_steer("also open notepad", crate::steer::SteerSource::Cli);
+        assert!(!s.steers.is_empty());
+        s.finish_turn();
+        assert!(s.steers.is_empty());
     }
 }

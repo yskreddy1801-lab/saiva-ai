@@ -61,7 +61,7 @@ Adaptive energy VAD in `saiva-core`:
 - utterance end after 700 ms
 - `SpeechStarted` for barge-in
 
-Wake-word mode sets `VoicePolicy.local_only` and refuses every cloud STT adapter.
+Wake-word mode sets `VoicePolicy.local_only` and refuses every cloud STT adapter. Phrase mode matches a local transcript against `voice.wake_phrase` with cooldown and re-arm. A `KeywordSpotter` trait is the seam for a future dedicated KWS ONNX model; no weights are committed.
 
 ### Local STT catalog
 
@@ -206,4 +206,5 @@ Linux and Windows CI run `cargo fmt --check`, `cargo clippy --workspace --all-ta
 
 Phase 2 binds native `ort` inference, live WGC + WIC capture, cached UIA `#N` actions, continuous WASAPI into VoiceGate, and the layered HUD / tray. Remaining optional work:
 
-- Gemini Live / OpenAI Realtime duplex on device
+- Gemini Live / OpenAI Realtime duplex on device (REST planners currently receive adaptive multi-frame keyframes, not continuous WebRTC video)
+- Dedicated keyword-spotting ONNX model (phrase mode uses local VAD+STT today)

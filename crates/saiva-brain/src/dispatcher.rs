@@ -1,8 +1,9 @@
 use futures_util::StreamExt;
 use saiva_core::{
-    execute_command, instant_command, is_cloud_provider, session_reflex, AuditEntry,
-    AuditEventType, AuditOutcome, CoreError, DesktopBackends, ExecOutcome, ExecReport,
-    ExecutionMode, PolicyDecisionKind, Session, SessionReflex, SessionState, TurnMemory,
+    execute_command, format_steer_block, format_user_preferences_block, instant_command,
+    is_cloud_provider, rest_keyframe_hint, session_reflex, AuditEntry, AuditEventType,
+    AuditOutcome, CoreError, DesktopBackends, ExecOutcome, ExecReport, ExecutionMode, LiveTarget,
+    PolicyDecisionKind, Session, SessionReflex, SessionState, SteerAccept, SteerSource, TurnMemory,
 };
 use saiva_protocol::{Command, Origin, ParseOutcome, StreamingLineParser};
 
@@ -35,8 +36,10 @@ pub struct TurnLog {
 struct StepResult {
     acted: bool,
     waited: bool,
+    spoken: bool,
     done: bool,
     interrupted: bool,
+    waiting_confirm: bool,
     failed: bool,
     commands: usize,
     failures: Vec<String>,
@@ -88,12 +91,32 @@ pub async fn run_turn(
                 return Ok(log);
             }
         }
+        // A steer must not clear, reuse, or approve the pending Confirm card.
+        let _ = session.offer_steer(user_text, SteerSource::Voice);
         log.reports.push(ExecReport {
             outcome: ExecOutcome::WaitingConfirm,
             detail: "waiting for local Confirm".into(),
         });
         return Ok(log);
     }
+    // Steer only when a planner/executor turn is actually running. VoiceGate
+    // sets Thinking as soon as an utterance ends, before this function starts.
+    if session.turn_in_flight {
+        match session.offer_steer(user_text, SteerSource::Cli) {
+            SteerAccept::Queued | SteerAccept::HeldForConfirm => {
+                log.skipped_llm = true;
+                log.reports.push(ExecReport {
+                    outcome: ExecOutcome::Spoken,
+                    detail: "queued mid-task steer".into(),
+                });
+                return Ok(log);
+            }
+            _ => {}
+        }
+    }
+    session.turn_in_flight = true;
+    session.task_goal = Some(user_text.to_string());
+    session.live_screen.resume();
     session.observation = None;
     let (active_app, fg_title) = backends.accessibility.foreground_window();
     let active_window = fg_title.or_else(|| foreground_window_title(backends));
@@ -125,6 +148,7 @@ pub async fn run_turn(
             Some(&note),
         ));
         record_turn_memory(session, user_text, safe_active_window, &log, Some(note));
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -152,6 +176,7 @@ pub async fn run_turn(
             Some(&reason),
         ));
         record_turn_memory(session, user_text, None, &log, Some(reason));
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -202,6 +227,7 @@ pub async fn run_turn(
             &log,
             note.as_deref(),
         );
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -252,15 +278,27 @@ pub async fn run_turn(
     // A pending confirm keeps its observation so the approved action is preflighted.
     if session.state != SessionState::Confirming {
         session.observation = None;
+    } else {
+        session.resume_goal_after_confirm = session.task_goal.is_some();
     }
 
     let note = match &outcome {
-        Ok(exit_reason) => exit_reason.clone(),
+        Ok(Some(exit_reason)) => Some(exit_reason.clone()),
+        Ok(None) if session.state == SessionState::Confirming => {
+            Some("waiting for local Confirm".into())
+        }
+        Ok(_) => None,
         Err(err) => Some(format!("turn error: {err}")),
     };
     let turn_outcome = match &outcome {
         Ok(exit_reason) => {
-            if exit_reason.as_deref().is_some_and(|r| {
+            if exit_reason
+                .as_deref()
+                .is_some_and(|r| r.contains("waiting for local Confirm"))
+                || session.state == SessionState::Confirming
+            {
+                AuditOutcome::Ok
+            } else if exit_reason.as_deref().is_some_and(|r| {
                 r.contains("Paused")
                     || r.contains("Stopped")
                     || r.contains("interrupted")
@@ -286,13 +324,15 @@ pub async fn run_turn(
         turn_outcome,
         note.as_deref(),
     ));
-    record_turn_memory(
-        session,
-        user_text,
-        safe_active_window.clone(),
-        &log,
-        note.clone(),
-    );
+    if session.state != SessionState::Confirming {
+        record_turn_memory(
+            session,
+            user_text,
+            safe_active_window.clone(),
+            &log,
+            note.clone(),
+        );
+    }
     spawn_memlayer_save(
         plan,
         session,
@@ -301,6 +341,7 @@ pub async fn run_turn(
         &log,
         note.as_deref(),
     );
+    session.turn_in_flight = false;
     outcome?;
     Ok(log)
 }
@@ -315,11 +356,33 @@ fn apply_session_reflex(session: &mut Session, reflex: SessionReflex) -> String 
         }
         SessionReflex::Pause => {
             session.pause();
+            let _ = session.audit.record(AuditEntry::sanitized(
+                AuditEventType::Turn,
+                None,
+                None,
+                session.speaker_audit_label(),
+                None,
+                None,
+                PolicyDecisionKind::Allow,
+                AuditOutcome::Ok,
+                Some("pause trigger=voice"),
+            ));
             "Paused.".into()
         }
         SessionReflex::Resume => {
             session.resume();
             session.listen();
+            let _ = session.audit.record(AuditEntry::sanitized(
+                AuditEventType::Turn,
+                None,
+                None,
+                session.speaker_audit_label(),
+                None,
+                None,
+                PolicyDecisionKind::Allow,
+                AuditOutcome::Ok,
+                Some("resume trigger=voice"),
+            ));
             "Resumed listening.".into()
         }
         SessionReflex::Confirm => {
@@ -332,6 +395,17 @@ fn apply_session_reflex(session: &mut Session, reflex: SessionReflex) -> String 
         SessionReflex::Cancel => {
             if session.state == SessionState::Confirming || session.gate.pending_confirm.is_some() {
                 session.cancel_confirm();
+                let _ = session.audit.record(AuditEntry::sanitized(
+                    AuditEventType::Confirm,
+                    None,
+                    None,
+                    session.speaker_audit_label(),
+                    None,
+                    None,
+                    PolicyDecisionKind::Allow,
+                    AuditOutcome::Cancelled,
+                    Some("confirm cancelled trigger=voice"),
+                ));
                 "Cancelled the pending action.".into()
             } else {
                 "Nothing to cancel.".into()
@@ -418,7 +492,10 @@ fn record_turn_memory(
     let mut done: Option<String> = None;
     for report in &log.reports {
         match report.outcome {
-            ExecOutcome::Spoken => says.push(report.detail.clone()),
+            ExecOutcome::Spoken => {
+                says.push(report.detail.clone());
+                actions.push(format!("spoken reply: {}", clip(&report.detail, 120)));
+            }
             ExecOutcome::Done => done = Some(report.detail.clone()),
             ExecOutcome::Guided => {}
             ExecOutcome::WaitingConfirm => {
@@ -447,12 +524,29 @@ fn record_turn_memory(
             Some(clip(&parts.join("; "), 240))
         }
     });
-    session.record_turn(TurnMemory {
+    let turn = TurnMemory {
         user_text: clip(user_text.trim(), 200),
         active_window,
         actions,
         note,
-    });
+    };
+    session.record_turn(saiva_core::redact_turn(&turn));
+    persist_turn_if_enabled(session, &turn);
+}
+
+fn persist_turn_if_enabled(session: &Session, turn: &TurnMemory) {
+    if !session.memory_enabled {
+        return;
+    }
+    let runtime = std::env::var("SAIVA_RUNTIME_DIR")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("saiva-memory"));
+    let path = saiva_core::memory_path(&runtime);
+    let mut file = saiva_core::load_memory(&path);
+    saiva_core::push_turn(&mut file, turn.clone(), saiva_core::DEFAULT_MEMORY_TURNS);
+    let _ = saiva_core::save_memory_atomic(&path, &file);
 }
 
 /// Poll local Stop / Escape / hotkey / takeover hooks while an in-flight model
@@ -619,6 +713,19 @@ where
                 )
             };
         session.observation = observation.window.take();
+        let focused = session
+            .focused_id
+            .and_then(|id| backends.accessibility.node(id));
+        session.planned_target = Some(LiveTarget::from_parts(
+            step_app.clone(),
+            step_title.clone(),
+            focused,
+        ));
+        if let Some(jpeg) = observation.jpeg.as_deref() {
+            let _ = session
+                .live_screen
+                .consider(jpeg, 0, 0, std::time::Instant::now());
+        }
         let current_fp =
             observation_fingerprint(&observation, step_app.as_deref(), step_title.as_deref());
         if step > 1 && !last_step_clicks.is_empty() && last_fingerprint == Some(current_fp) {
@@ -635,7 +742,26 @@ where
             step_title.as_deref(),
             step_eval.decision.is_sensitive(),
         );
-        let prompt = step_prompt(user_text, step, &history, memory_context, &fg_hint);
+        if matches!(session.state, SessionState::Stopped | SessionState::Paused) {
+            exit_reason = Some(format!(
+                "loop exited early before step {step}: session {:?}",
+                session.state
+            ));
+            break;
+        }
+        let steer_items = session.steers.peek_all();
+        let prompt = step_prompt(
+            user_text,
+            step,
+            &history,
+            memory_context,
+            &fg_hint,
+            &session.custom_instructions,
+            &steer_items,
+            &rest_keyframe_hint(&session.live_screen),
+        );
+        // Drain steers that were shown to this step so they are not repeated.
+        while session.steers.pop().is_some() {}
         let observe_ms = step_started.elapsed().as_millis();
         let (uia_ms, capture_ms) = (observation.uia_ms, observation.capture_ms);
         let jpeg_kb = observation.jpeg.as_ref().map_or(0, |j| j.len() / 1024);
@@ -700,6 +826,11 @@ where
             history.push(entry.clone());
             log.failures.push(entry);
         }
+        if result.waiting_confirm || session.state == SessionState::Confirming {
+            session.resume_goal_after_confirm = session.task_goal.is_some();
+            exit_reason = Some("waiting for local Confirm".into());
+            break;
+        }
         if result.interrupted {
             exit_reason = Some(format!(
                 "loop exited early at step {step}: interrupted (state={:?})",
@@ -712,7 +843,9 @@ where
         // step when the planner has not already finished with done.
         let recoverable = result.failed || (!result.rejected.is_empty() && !result.done);
         if !recoverable && (result.done || (!result.acted && !result.waited)) {
-            if !result.done && !result.acted && !result.waited {
+            if result.spoken && !result.done && !result.acted {
+                exit_reason = Some("spoken reply".into());
+            } else if !result.done && !result.acted && !result.waited {
                 exit_reason = Some(format!("loop exited at step {step}: no action emitted"));
             }
             break;
@@ -750,20 +883,38 @@ pub fn foreground_app_hint(app: Option<&str>, title: Option<&str>, sensitive: bo
     )
 }
 
+#[allow(clippy::too_many_arguments)]
 fn step_prompt(
     user_text: &str,
     step: usize,
     history: &[String],
     memory_context: &str,
     foreground_hint: &str,
+    custom_instructions: &str,
+    steers: &[saiva_core::SteerItem],
+    live_hint: &str,
 ) -> String {
     let mut prompt = String::new();
+    let prefs = format_user_preferences_block(custom_instructions);
+    if !prefs.is_empty() {
+        prompt.push_str(&prefs);
+        prompt.push_str("\n\n");
+    }
     if !memory_context.trim().is_empty() {
         prompt.push_str(memory_context.trim());
         prompt.push_str("\n\n");
     }
     if !foreground_hint.trim().is_empty() {
         prompt.push_str(foreground_hint.trim());
+        prompt.push('\n');
+    }
+    if !live_hint.trim().is_empty() {
+        prompt.push_str(live_hint.trim());
+        prompt.push('\n');
+    }
+    let steer_block = format_steer_block(steers);
+    if !steer_block.is_empty() {
+        prompt.push_str(&steer_block);
         prompt.push('\n');
     }
     prompt.push_str("Current user request: ");
@@ -814,7 +965,7 @@ async fn run_planner_stream(
         }
     }
     if let Some((index, reason)) = &result.halted {
-        if result.skipped > 0 {
+        if result.skipped > 0 && !result.waiting_confirm {
             result.failures.push(format!(
                 "batch halted at action {index} ({reason}); {} remaining command(s) not run",
                 result.skipped
@@ -1106,7 +1257,9 @@ fn apply_outcome(
             let is_done = matches!(cmd, Command::Done { .. });
             if result.halted.is_some() {
                 result.skipped += 1;
-                result.failed |= action;
+                if !result.waiting_confirm {
+                    result.failed |= action;
+                }
                 return Ok(false);
             }
             if action {
@@ -1146,6 +1299,8 @@ fn apply_outcome(
                         result.acted = true;
                     } else if is_wait {
                         result.waited = true;
+                    } else if matches!(cmd, Command::Say { .. }) {
+                        result.spoken = true;
                     }
                     match cmd {
                         Command::Click { x, y, .. } | Command::Double { x, y } => {
@@ -1163,7 +1318,7 @@ fn apply_outcome(
                     }
                     match report.outcome {
                         ExecOutcome::WaitingConfirm => {
-                            result.interrupted = true;
+                            result.waiting_confirm = true;
                             result.halted = Some((index, "waiting for local Confirm".into()));
                         }
                         ExecOutcome::Denied => {
@@ -1258,7 +1413,8 @@ mod tests {
             "click 100 100\ntype \"hello\"\npress enter\ndone\n",
         )
         .await;
-        assert!(result.interrupted, "{result:?}");
+        assert!(result.waiting_confirm, "{result:?}");
+        assert!(!result.interrupted, "{result:?}");
         assert_eq!(
             log.reports.last().map(|r| &r.outcome),
             Some(&ExecOutcome::WaitingConfirm)
@@ -1307,7 +1463,12 @@ mod tests {
             "press ctrl+w\ntype \"hello\"\npress enter\n",
         )
         .await;
-        assert!(result.interrupted, "{result:?}");
+        assert!(result.waiting_confirm, "{result:?}");
+        assert!(!result.interrupted, "{result:?}");
+        assert!(
+            result.failures.is_empty(),
+            "Confirm halt must not be recorded as a failure: {result:?}"
+        );
         assert_eq!(log.reports[0].outcome, ExecOutcome::WaitingConfirm);
         assert_eq!(log.reports.len(), 1);
         assert!(input.lock().unwrap().is_empty());
@@ -1324,7 +1485,8 @@ mod tests {
             "click #3\ntype \"hello\"\npress enter\n",
         )
         .await;
-        assert!(result.interrupted, "{result:?}");
+        assert!(result.waiting_confirm, "{result:?}");
+        assert!(!result.interrupted, "{result:?}");
         assert_eq!(log.reports.len(), 1);
         assert_eq!(log.reports[0].outcome, ExecOutcome::WaitingConfirm);
         assert!(input.lock().unwrap().is_empty());
@@ -1553,7 +1715,7 @@ mod tests {
         let hint = foreground_app_hint(Some("Grok Bot.exe"), Some("Grok Bot"), false);
         assert!(hint.contains("active_app=\"Grok Bot.exe\""), "{hint}");
         assert!(hint.contains("window_title=\"Grok Bot\""), "{hint}");
-        let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint);
+        let p = step_prompt("Open Microsoft Teams.", 1, &[], "", &hint, "", &[], "");
         assert!(
             p.starts_with("Foreground app (OS-reported ground truth"),
             "{p}"
@@ -1576,16 +1738,19 @@ mod tests {
             &["Step 1 executed: press #12".into()],
             "",
             "",
+            "",
+            &[],
+            "",
         );
         assert!(p.contains("observation step 2"));
         assert!(p.contains("Step 1 executed: press #12"));
         assert_eq!(
-            step_prompt("hello", 1, &[], "", ""),
+            step_prompt("hello", 1, &[], "", "", "", &[], ""),
             "Current user request: hello"
         );
 
         let memory = "Recent session history (oldest to newest):\n1. User: \"Open Microsoft Edge\" | Actions: planned open \"Microsoft Edge\"";
-        let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "");
+        let p2 = step_prompt("Open website outlook.com", 1, &[], memory, "", "", &[], "");
         assert!(p2.contains("Open Microsoft Edge"), "{p2}");
         assert!(
             p2.contains("Current user request: Open website outlook.com"),
@@ -2045,11 +2210,8 @@ mod tests {
         .await
         .unwrap();
         assert!(
-            reason2
-                .as_deref()
-                .unwrap_or("")
-                .contains("no action emitted"),
-            "expected no-action exit reason, got {reason2:?}"
+            reason2.as_deref().unwrap_or("").contains("spoken reply"),
+            "expected spoken-reply exit reason, got {reason2:?}"
         );
     }
 
@@ -2108,6 +2270,78 @@ mod tests {
         assert!(
             reason.as_deref().unwrap_or("").contains("cancelled"),
             "expected cancelled exit reason, got {reason:?}"
+        );
+    }
+
+    #[tokio::test]
+    async fn confirm_halt_is_pending_not_failed_or_cancelled() {
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let policy = saiva_core::AppPolicyEngine::new(false, None, Vec::new());
+        let audit = saiva_core::AuditLogger::new(true, audit_path.clone());
+        let mut session =
+            saiva_core::Session::with_runtime_controls(ExecutionMode::ConfirmAll, policy, audit);
+        let fake = saiva_core::FakeDesktop::default();
+        let mut backends = fake.into_backends();
+        let plan = RoutePlan::from_config(
+            &crate::config::AppConfig::parse("version = 1\n[routing]\nbrain = \"fake:demo\"\n")
+                .unwrap(),
+        )
+        .unwrap();
+        let log = run_turn(
+            &plan,
+            &mut session,
+            &mut backends,
+            "Click on work profile.",
+            Some(stream_of("click #1\ntype \"hello\"\ndone \"typed\"\n")),
+        )
+        .await
+        .unwrap();
+        assert_eq!(session.state, SessionState::Confirming);
+        assert!(session.resume_goal_after_confirm);
+        assert!(
+            log.failures.iter().all(|f| !f.contains("failed")),
+            "Confirm halt must not be logged as failed: {:?}",
+            log.failures
+        );
+        assert!(
+            session.memory.is_empty(),
+            "pending Confirm must not persist a failed/cancelled memory turn: {:?}",
+            session.memory
+        );
+        let audit_text = std::fs::read_to_string(&audit_path).unwrap_or_default();
+        assert!(
+            audit_text.contains("waiting for local Confirm"),
+            "audit should record pending Confirm: {audit_text}"
+        );
+        assert!(
+            !audit_text.contains("\"outcome\":\"cancelled\""),
+            "Confirm wait must not be audited as cancelled: {audit_text}"
+        );
+    }
+
+    #[tokio::test]
+    async fn speak_only_say_is_reported_as_spoken_reply() {
+        let mut session = Session::new(ExecutionMode::Drive);
+        let mut backends = saiva_core::FakeDesktop::default().into_backends();
+        let mut log = TurnLog::default();
+        let reason = run_observed_loop(
+            "openai-cua:gpt-5.4",
+            &mut session,
+            &mut backends,
+            "what time is it",
+            "",
+            &mut log,
+            |_p, _h, _j| async { Ok(stream_of("say \"It is noon.\"\n")) },
+        )
+        .await
+        .unwrap();
+        assert_eq!(reason.as_deref(), Some("spoken reply"));
+        assert!(
+            log.reports
+                .iter()
+                .any(|r| r.outcome == ExecOutcome::Spoken && r.detail.contains("noon")),
+            "{log:?}"
         );
     }
 }

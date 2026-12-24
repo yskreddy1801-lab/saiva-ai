@@ -1205,7 +1205,13 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
             state.confirm_anchor.clone(),
         )
     };
-    let pen = unsafe { CreatePen(PS_SOLID, 3, COLORREF(0x0000C8FF)) };
+    let pen = unsafe {
+        CreatePen(
+            PS_SOLID,
+            3,
+            COLORREF(saiva_core::OverlayStyle::Info.colorref()),
+        )
+    };
     let old_pen = unsafe { SelectObject(mem, HGDIOBJ(pen.0)) };
     let hollow = unsafe { GetStockObject(HOLLOW_BRUSH) };
     let old_brush = unsafe { SelectObject(mem, hollow) };
@@ -1221,6 +1227,14 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                 );
             },
             GuideShape::Box { x, y, w, h } => unsafe {
+                let radius = saiva_core::clamp_radius(w, h, 8);
+                let _ = radius;
+                let target_pen = CreatePen(
+                    PS_SOLID,
+                    3,
+                    COLORREF(saiva_core::OverlayStyle::Target.colorref()),
+                );
+                let prev = SelectObject(mem, HGDIOBJ(target_pen.0));
                 let _ = windows::Win32::Graphics::Gdi::Rectangle(
                     mem,
                     x - origin_x,
@@ -1228,6 +1242,8 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                     x - origin_x + w,
                     y - origin_y + h,
                 );
+                let _ = SelectObject(mem, prev);
+                let _ = DeleteObject(HGDIOBJ(target_pen.0));
             },
             GuideShape::Arrow { x1, y1, x2, y2 } => unsafe {
                 let _ = MoveToEx(mem, x1 - origin_x, y1 - origin_y, None);
@@ -1242,7 +1258,7 @@ unsafe fn paint_overlay(hwnd: HWND, inner: &Arc<Mutex<HudInner>>) {
                     bottom: y - origin_y + 24,
                 };
                 unsafe {
-                    let _ = SetTextColor(mem, COLORREF(0x0000C8FF));
+                    let _ = SetTextColor(mem, COLORREF(saiva_core::OverlayStyle::Info.colorref()));
                     DrawTextW(mem, &mut wide, &mut rect, DT_SINGLELINE);
                 }
             }

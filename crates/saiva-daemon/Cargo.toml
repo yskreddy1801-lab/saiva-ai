@@ -30,6 +30,7 @@ windows = { version = "0.62", features = [
 ] }
 
 [dev-dependencies]
+futures-util = { workspace = true }
 tempfile = "3.14"
 tokio = { workspace = true }
 

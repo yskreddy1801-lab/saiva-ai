@@ -224,14 +224,7 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
                 id: parse_element_id(&args[0])?,
             }
         }
-        "open" => {
-            if args.is_empty() {
-                return Err(ProtocolError::Malformed("open TARGET".into()));
-            }
-            Command::Open {
-                target: args.join(" "),
-            }
-        }
+        "open" => parse_open(args)?,
         "say" => {
             if args.is_empty() {
                 return Err(ProtocolError::Malformed("say TEXT".into()));
@@ -264,6 +257,28 @@ fn parse_cleaned(s: &str) -> Result<Option<Command>, ProtocolError> {
         _ => return Ok(None),
     };
     Ok(Some(cmd))
+}
+
+fn parse_open(args: &[String]) -> Result<Command, ProtocolError> {
+    if args.is_empty() {
+        return Err(ProtocolError::Malformed("open TARGET".into()));
+    }
+    if let Some(idx) = args.iter().rposition(|a| a.eq_ignore_ascii_case("in")) {
+        if idx > 0 && idx + 1 < args.len() {
+            let target = args[..idx].join(" ");
+            let browser = args[idx + 1..].join(" ");
+            crate::validate_browser_launch_url(&target).map_err(ProtocolError::Malformed)?;
+            crate::validate_browser_name(&browser).map_err(ProtocolError::Malformed)?;
+            return Ok(Command::Open {
+                target,
+                browser: Some(browser),
+            });
+        }
+    }
+    Ok(Command::Open {
+        target: args.join(" "),
+        browser: None,
+    })
 }
 
 fn parse_click(args: &[String]) -> Result<Command, ProtocolError> {
@@ -684,13 +699,15 @@ mod tests {
         assert_eq!(
             cmd(r#"open "Notepad""#),
             Command::Open {
-                target: "Notepad".into()
+                target: "Notepad".into(),
+                browser: None,
             }
         );
         assert_eq!(
             cmd(r#"open "\\fileserver\share\tool.exe""#),
             Command::Open {
-                target: r"\\fileserver\share\tool.exe".into()
+                target: r"\\fileserver\share\tool.exe".into(),
+                browser: None,
             }
         );
         assert_eq!(cmd("done"), Command::Done { summary: None });
@@ -818,6 +835,13 @@ mod tests {
 mod gesture_parser_tests {
     use super::*;
 
+    fn cmd(line: &str) -> Command {
+        match parse_line(line) {
+            ParseOutcome::Command(c) => c,
+            other => panic!("expected command from `{line}`, got {other:?}"),
+        }
+    }
+
     #[test]
     fn parses_hover_right_click_and_swipe() {
         assert_eq!(
@@ -855,5 +879,58 @@ mod gesture_parser_tests {
             parse_line("hover 10"),
             ParseOutcome::Rejected { .. }
         ));
+    }
+
+    #[test]
+    fn bare_open_https_stays_backwards_compatible() {
+        assert_eq!(
+            cmd(r#"open "https://youtube.com""#),
+            Command::Open {
+                target: "https://youtube.com".into(),
+                browser: None,
+            }
+        );
+        assert_eq!(
+            cmd(r#"open "Google Chrome""#),
+            Command::Open {
+                target: "Google Chrome".into(),
+                browser: None,
+            }
+        );
+    }
+
+    #[test]
+    fn browser_targeted_open_parses_and_roundtrips_display() {
+        let parsed = cmd(r#"open "https://youtube.com" in "Google Chrome""#);
+        assert_eq!(
+            parsed,
+            Command::Open {
+                target: "https://youtube.com".into(),
+                browser: Some("Google Chrome".into()),
+            }
+        );
+        assert_eq!(
+            parsed.summary(),
+            r#"open "https://youtube.com" in "Google Chrome""#
+        );
+        assert_eq!(cmd(&parsed.summary()), parsed);
+    }
+
+    #[test]
+    fn browser_targeted_open_rejects_unsafe_urls_and_flag_injection() {
+        for line in [
+            r#"open "file:///C:/Windows/notepad.exe" in "Chrome""#,
+            r#"open "javascript:alert(1)" in "Chrome""#,
+            r#"open "https://youtube.com/foo bar" in "Chrome""#,
+            "open \"https://youtube.com/\u{0007}\" in \"Chrome\"",
+            r#"open "-https://youtube.com" in "Chrome""#,
+            r#"open "https://youtube.com" in "-chrome""#,
+            r#"open "https://youtube.com" in "chr\"ome""#,
+        ] {
+            assert!(
+                matches!(parse_line(line), ParseOutcome::Rejected { .. }),
+                "expected rejection for {line}"
+            );
+        }
     }
 }

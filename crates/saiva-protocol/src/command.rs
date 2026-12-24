@@ -101,6 +101,9 @@ pub enum Command {
     },
     Open {
         target: String,
+        /// When set, launch `target` in this browser instead of the OS default handler.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        browser: Option<String>,
     },
     Say {
         text: String,
@@ -194,7 +197,10 @@ impl Command {
             Command::PressElement { id } => format!("press #{id}"),
             Command::TypeElement { id, text } => format!("type #{id} {text:?}"),
             Command::FocusElement { id } => format!("focus #{id}"),
-            Command::Open { target } => format!("open {target:?}"),
+            Command::Open { target, browser } => match browser {
+                Some(browser) => format!("open {target:?} in {browser:?}"),
+                None => format!("open {target:?}"),
+            },
             Command::Say { text } => format!("say {text:?}"),
             Command::Done { summary } => match summary {
                 Some(s) => format!("done {s:?}"),

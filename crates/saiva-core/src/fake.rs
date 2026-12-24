@@ -284,6 +284,11 @@ impl InputDriver for FakeInput {
         Ok(())
     }
 
+    fn open_url_in_browser(&mut self, url: &str, browser: &str) -> Result<(), CoreError> {
+        self.push(format!("open {url} in {browser}"));
+        Ok(())
+    }
+
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
         self.push(format!("background_click {x} {y}"));
         Ok(())
@@ -321,6 +326,7 @@ pub struct FakeHudInner {
     pub cue: Option<(i32, i32, String)>,
     pub fx: Vec<crate::ActionFx>,
     pub stop_requested: bool,
+    pub toggle_requested: bool,
     pub cancel: crate::WorkCancel,
 }
 
@@ -332,6 +338,19 @@ impl FakeHud {
 
     pub fn approve_as(&self, origin: Origin) {
         self.inner.lock().unwrap().decision = Some((ConfirmDecision::ApprovedPhysical, origin));
+    }
+
+    pub fn deny_physical(&self) {
+        self.inner.lock().unwrap().decision =
+            Some((ConfirmDecision::Denied, Origin::LocalPhysical));
+    }
+
+    pub fn request_stop(&self) {
+        self.inner.lock().unwrap().stop_requested = true;
+    }
+
+    pub fn request_toggle(&self) {
+        self.inner.lock().unwrap().toggle_requested = true;
     }
 }
 
@@ -365,6 +384,10 @@ impl OverlayHud for FakeHud {
 
     fn poll_confirm(&mut self) -> Option<(ConfirmDecision, Origin)> {
         self.inner.lock().unwrap().decision.take()
+    }
+
+    fn poll_toggle(&mut self) -> bool {
+        std::mem::take(&mut self.inner.lock().unwrap().toggle_requested)
     }
 
     fn draw_guide(&mut self, shape: &GuideShape) -> Result<(), CoreError> {

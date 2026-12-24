@@ -31,6 +31,8 @@ mod observe;
 #[cfg(windows)]
 mod private;
 #[cfg(windows)]
+mod quick_prompt;
+#[cfg(windows)]
 mod setup_dialog;
 #[cfg(windows)]
 mod tray;
@@ -106,4 +108,28 @@ pub fn maybe_prompt_llm_setup_on_startup() {
 /// Consume the "setup saved" flag so a running daemon can reload routing.
 pub fn take_llm_setup_reload() -> bool {
     saiva_brain::take_llm_setup_saved()
+}
+
+/// Ask the native quick-prompt popup to open. No-op on headless / non-Windows.
+pub fn request_quick_prompt() {
+    #[cfg(windows)]
+    {
+        quick_prompt::request_quick_prompt();
+    }
+}
+
+/// Take a submitted quick-prompt string, if any.
+pub fn poll_quick_prompt() -> Option<String> {
+    #[cfg(windows)]
+    {
+        if let Some(text) = tray::poll_tray_resume() {
+            Some(text)
+        } else {
+            quick_prompt::poll_quick_prompt()
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        None
+    }
 }

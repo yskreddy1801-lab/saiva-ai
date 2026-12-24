@@ -59,7 +59,7 @@ Public-release prerequisites that still sit outside this repo are listed in [pro
 | `%USERPROFILE%\.saiva\config.toml` | User config; override with `SAIVA_CONFIG` |
 | `%USERPROFILE%\.saiva\models` | Downloaded STT models; override with `SAIVA_MODEL_DIR` |
 | `%USERPROFILE%\.saiva\runtime` | Extra search path for `onnxruntime.dll` |
-| `%LOCALAPPDATA%\SaiVa` | Windows runtime dir (`runtime.lock`, `voiceprints.dat`, `audit.jsonl`, `app_policy.json` / `.toml`, `onboarding.done`); override with `SAIVA_RUNTIME_DIR` |
+| `%LOCALAPPDATA%\SaiVa` | Windows runtime dir (`runtime.lock`, `voiceprints.dat`, `audit.jsonl`, `memory.json`, `app_policy.json` / `.toml`, `onboarding.done`); override with `SAIVA_RUNTIME_DIR` or `SAIVA_DATA_DIR` for memory |
 | `%LOCALAPPDATA%\SaiVa` | Per-user install destination used by `Install-SaiVa.ps1` |
 | `\\.\pipe\saiva` | Default Windows IPC endpoint; a hashed pipe name is used when `SAIVA_RUNTIME_DIR` is set |
 | `<runtime>/debug/last_vlm_frame.jpg` | Written when `SAIVA_DEBUG_FRAMES` is on and the window is not sensitive |
@@ -97,10 +97,11 @@ Boolean flags accept `1`, `true`, `yes`, or `on` unless noted.
 | `SAIVA_REASONING_EFFORT` | `low` | GPT-5 / o-series effort; `none` / `off` omits the field |
 | `SAIVA_SOM_OVERLAY` | enabled | Set `0` / `false` / `no` / `off` to disable SoM boxes |
 | `SAIVA_VISUAL_CONTROLS` | off | HUD action effects and Stop chip |
-| `SAIVA_GESTURES` | off | Smooth pointer gestures and default hotkey |
+| `SAIVA_GESTURES` | on | Smooth eased pointer motion; `0` / `off` restores instant moves |
 | `SAIVA_MOUSE_SPEED` | `normal` | `slow` / `normal` / `fast` |
 | `SAIVA_PARK_POINTER` | off | Park pointer after gestures |
-| `SAIVA_HOTKEY` | `ctrl+alt+space` if gestures on | Global pause/listen toggle |
+| `SAIVA_HOTKEY` | `ctrl+alt+space` | Global quick-prompt hotkey; `off` / `none` disables. Registration failure is logged and non-fatal |
+| `SAIVA_DATA_DIR` | unset | Override directory for `memory.json` |
 | `SAIVA_VOICE_AUTH` | off | Enable speaker verification |
 | `SAIVA_VOICE_AUTH_BACKEND` | `onnx` | `onnx` or `spectral` |
 | `SAIVA_VOICE_AUTH_MODEL` | `<model_dir>/speaker_embed.onnx` | ONNX speaker model |
@@ -139,7 +140,7 @@ A non-empty environment variable always wins over a saved credential. If a user 
 
 - leaves `fake:demo` unchanged even when API keys or saved credentials exist
 - keeps `voice.local_only = true` unless the user opts into cloud STT (`SAIVA_STT` / `routing.speech`)
-- treats `voice.wake_word = true` as unsupported until a keyword-spotting model ships; local-only STT stays on
+- treats `voice.wake_word = true` as local VAD+STT phrase mode (default phrase `hey saiva`); dedicated KWS ONNX is not bundled; local-only STT stays on
 
 After a successful setup save, the daemon’s `poll_local` loop consumes a reload flag, reloads effective config, and rebuilds `RoutePlan`. An in-flight planner turn keeps the previous plan until that turn ends.
 

@@ -1,7 +1,8 @@
-//! Opt-in Skydive-style visual controls, smooth mouse gestures, and hotkey config.
+//! Skydive-style visual controls, smooth mouse gestures, and hotkey config.
 //!
-//! All features default to OFF so `main` behavior is 100% preserved unless the user
-//! explicitly enables `SAIVA_VISUAL_CONTROLS=1` and/or `SAIVA_GESTURES=1`.
+//! Smooth eased pointer motion is **on** by default (`SAIVA_GESTURES=0` opts
+//! out to instant). Visual HUD effects stay opt-in. A conflict-safe global
+//! hotkey (`ctrl+alt+space`) opens the quick-prompt popup unless disabled.
 
 use serde::{Deserialize, Serialize};
 
@@ -56,13 +57,13 @@ impl MouseSpeed {
 pub struct GestureConfig {
     /// `SAIVA_VISUAL_CONTROLS=1` (default OFF).
     pub visual_controls: bool,
-    /// `SAIVA_GESTURES=1` (default OFF).
+    /// Smooth eased pointer motion. Default ON; `SAIVA_GESTURES=0` opts out.
     pub gestures: bool,
     /// `SAIVA_MOUSE_SPEED=slow|normal|fast` (default `normal`).
     pub mouse_speed: MouseSpeed,
     /// `SAIVA_PARK_POINTER=1` (default OFF).
     pub park_pointer: bool,
-    /// `SAIVA_HOTKEY` (default `ctrl+alt+space` when `gestures` is on, `None` if `off`).
+    /// Global quick-prompt hotkey. Default `ctrl+alt+space`; `off` / `none` disables.
     pub hotkey: Option<String>,
 }
 
@@ -70,6 +71,8 @@ impl Default for GestureConfig {
     fn default() -> Self {
         Self {
             visual_controls: false,
+            // Session::new stays instant so unit tests that do not opt in keep
+            // the historical direct-drag path. Production uses `from_env()`.
             gestures: false,
             mouse_speed: MouseSpeed::Normal,
             park_pointer: false,
@@ -79,30 +82,40 @@ impl Default for GestureConfig {
 }
 
 impl GestureConfig {
+    /// Production defaults: eased mouse on, quick-prompt hotkey registered.
+    pub fn production_defaults() -> Self {
+        Self {
+            visual_controls: false,
+            gestures: true,
+            mouse_speed: MouseSpeed::Normal,
+            park_pointer: false,
+            hotkey: Some("ctrl+alt+space".into()),
+        }
+    }
+
     pub fn from_env() -> Self {
         let visual_controls = env_flag("SAIVA_VISUAL_CONTROLS");
-        let gestures = env_flag("SAIVA_GESTURES");
+        let gestures = match std::env::var("SAIVA_GESTURES") {
+            Ok(v) => env_flag_value(&v),
+            Err(_) => true,
+        };
         let mouse_speed = std::env::var("SAIVA_MOUSE_SPEED")
             .map(|v| MouseSpeed::parse(&v))
             .unwrap_or_default();
         let park_pointer = env_flag("SAIVA_PARK_POINTER");
-        let hotkey = if gestures {
-            match std::env::var("SAIVA_HOTKEY") {
-                Ok(v) => {
-                    let trimmed = v.trim().to_string();
-                    if trimmed.is_empty()
-                        || trimmed.eq_ignore_ascii_case("off")
-                        || trimmed.eq_ignore_ascii_case("none")
-                    {
-                        None
-                    } else {
-                        Some(trimmed)
-                    }
+        let hotkey = match std::env::var("SAIVA_HOTKEY") {
+            Ok(v) => {
+                let trimmed = v.trim().to_string();
+                if trimmed.is_empty()
+                    || trimmed.eq_ignore_ascii_case("off")
+                    || trimmed.eq_ignore_ascii_case("none")
+                {
+                    None
+                } else {
+                    Some(trimmed)
                 }
-                Err(_) => Some("ctrl+alt+space".to_string()),
             }
-        } else {
-            None
+            Err(_) => Some("ctrl+alt+space".to_string()),
         };
         Self {
             visual_controls,
@@ -114,15 +127,46 @@ impl GestureConfig {
     }
 }
 
+/// Result of attempting to register a global hotkey. Failure is non-fatal.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HotkeyRegisterResult {
+    Registered { spec: String },
+    Disabled,
+    Conflict { spec: String },
+    Invalid { spec: String },
+}
+
+pub fn classify_hotkey_registration(spec: Option<&str>, registered: bool) -> HotkeyRegisterResult {
+    let Some(spec) = spec.map(str::trim).filter(|s| !s.is_empty()) else {
+        return HotkeyRegisterResult::Disabled;
+    };
+    if parse_hotkey_spec(spec).is_none() {
+        return HotkeyRegisterResult::Invalid {
+            spec: spec.to_string(),
+        };
+    }
+    if registered {
+        HotkeyRegisterResult::Registered {
+            spec: spec.to_string(),
+        }
+    } else {
+        HotkeyRegisterResult::Conflict {
+            spec: spec.to_string(),
+        }
+    }
+}
+
 fn env_flag(name: &str) -> bool {
     std::env::var(name)
-        .map(|v| {
-            matches!(
-                v.trim().to_ascii_lowercase().as_str(),
-                "1" | "true" | "yes" | "on"
-            )
-        })
+        .map(|v| env_flag_value(&v))
         .unwrap_or(false)
+}
+
+fn env_flag_value(v: &str) -> bool {
+    matches!(
+        v.trim().to_ascii_lowercase().as_str(),
+        "1" | "true" | "yes" | "on"
+    )
 }
 
 /// Cubic ease-out curve: fast start, smooth deceleration into the target.
@@ -317,5 +361,32 @@ mod tests {
         assert!(!cfg.park_pointer);
         assert_eq!(cfg.mouse_speed, MouseSpeed::Normal);
         assert_eq!(cfg.hotkey, None);
+    }
+
+    #[test]
+    fn production_defaults_enable_easing_and_hotkey() {
+        let cfg = GestureConfig::production_defaults();
+        assert!(cfg.gestures);
+        assert_eq!(cfg.hotkey.as_deref(), Some("ctrl+alt+space"));
+        assert_eq!(
+            classify_hotkey_registration(cfg.hotkey.as_deref(), true),
+            HotkeyRegisterResult::Registered {
+                spec: "ctrl+alt+space".into()
+            }
+        );
+        assert_eq!(
+            classify_hotkey_registration(Some("ctrl+alt+space"), false),
+            HotkeyRegisterResult::Conflict {
+                spec: "ctrl+alt+space".into()
+            }
+        );
+        assert_eq!(
+            classify_hotkey_registration(Some("off"), false),
+            HotkeyRegisterResult::Invalid { spec: "off".into() }
+        );
+        assert_eq!(
+            classify_hotkey_registration(None, false),
+            HotkeyRegisterResult::Disabled
+        );
     }
 }

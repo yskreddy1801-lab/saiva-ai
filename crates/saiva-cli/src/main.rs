@@ -13,7 +13,7 @@ use saiva_core::{
     default_audit_path, AppPolicyEngine, AuditLogger, ExecutionMode, PolicyAction,
     PolicyMatchTarget, SpeakerRole, VoiceGate, VoiceGateEvent,
 };
-use saiva_daemon::{client_call, run_daemon, runtime_dir, voiceprint_store_path, Owner};
+use saiva_daemon::{client_call, endpoint, run_daemon, runtime_dir, voiceprint_store_path, Owner};
 use saiva_protocol::{IpcMethod, IpcRequest};
 use serde_json::json;
 
@@ -96,6 +96,32 @@ enum Commands {
     },
     /// Open the native Windows dialog to choose an LLM provider and API key.
     Setup,
+    /// Show or update non-secret SaiVa configuration.
+    Config {
+        #[command(subcommand)]
+        action: ConfigCmd,
+    },
+    /// Show or clear persistent local conversation memory.
+    Memory {
+        #[command(subcommand)]
+        action: MemoryCmd,
+    },
+}
+
+#[derive(Subcommand)]
+enum ConfigCmd {
+    /// Print the effective non-secret config.
+    Show,
+    /// Set custom planner instructions (bounded, sanitized).
+    SetInstructions { text: String },
+}
+
+#[derive(Subcommand)]
+enum MemoryCmd {
+    /// Print persisted local memory (already redacted).
+    Show,
+    /// Delete the local memory file.
+    Clear,
 }
 
 #[derive(Subcommand)]
@@ -224,16 +250,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             print_resp(cli.json, resp)
         }
         Commands::Status => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("status", IpcMethod::Status, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("status", IpcMethod::Status, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("status", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("status", IpcMethod::Status, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Pause => {
             if let Ok(resp) =
@@ -244,16 +264,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             print_json_or(cli.json, json!({"paused": true, "daemon": false}), "paused")
         }
         Commands::Resume => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("resume", IpcMethod::Resume, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("resume", IpcMethod::Resume, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("resume", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("resume", IpcMethod::Resume, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Stop => {
             if let Ok(resp) = client_call(IpcRequest::new("stop", IpcMethod::Stop, json!({}))).await
@@ -280,16 +294,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         Commands::Listen => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("listen", IpcMethod::Listen, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("listen", IpcMethod::Listen, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("listen", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("listen", IpcMethod::Listen, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Voice { action } => handle_voice_cmd(cli.json, action).await,
         Commands::Models { action } => match action {
@@ -331,6 +339,84 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             ),
             Err(err) => Err(err),
         },
+        Commands::Config { action } => dispatch_config(cli.json, action),
+        Commands::Memory { action } => dispatch_memory(cli.json, action),
+    }
+}
+
+fn dispatch_config(as_json: bool, action: ConfigCmd) -> Result<(), String> {
+    match action {
+        ConfigCmd::Show => {
+            let cfg = AppConfig::load_effective();
+            if as_json {
+                println!(
+                    "{}",
+                    serde_json::to_string_pretty(&json!({
+                        "brain": cfg.routing.brain,
+                        "speech": cfg.routing.speech,
+                        "local_only": cfg.voice.local_only,
+                        "wake_word": cfg.voice.wake_word,
+                        "wake_word_supported": AppConfig::wake_word_supported(),
+                        "wake_word_kws_model_ready": AppConfig::wake_word_kws_model_ready(),
+                        "wake_phrase": cfg.wake_phrase(),
+                        "custom_instructions": cfg.custom_instructions,
+                        "memory_enabled": cfg.memory.enabled,
+                        "memory_max_turns": cfg.memory.max_turns,
+                    }))
+                    .unwrap()
+                );
+            } else {
+                println!("brain: {}", cfg.routing.brain);
+                println!("speech: {}", cfg.routing.speech);
+                println!("local_only: {}", cfg.voice.local_only);
+                println!("wake_word: {}", cfg.voice.wake_word);
+                println!(
+                    "wake_word_supported: {} (local VAD+STT phrase mode; dedicated KWS model ready: {})",
+                    AppConfig::wake_word_supported(),
+                    AppConfig::wake_word_kws_model_ready()
+                );
+                println!("wake_phrase: {}", cfg.wake_phrase());
+                println!("memory.enabled: {}", cfg.memory.enabled);
+                println!("custom_instructions: {}", cfg.custom_instructions);
+            }
+            Ok(())
+        }
+        ConfigCmd::SetInstructions { text } => {
+            let path = AppConfig::default_config_path();
+            let mut cfg = if path.exists() {
+                AppConfig::load(&path).map_err(|e| e.to_string())?
+            } else {
+                AppConfig::default()
+            };
+            cfg.custom_instructions = saiva_core::sanitize_custom_instructions(&text);
+            saiva_brain::write_config_atomic(&path, &cfg).map_err(|e| e.to_string())?;
+            print_json_or(
+                as_json,
+                json!({"saved": true, "chars": cfg.custom_instructions.chars().count()}),
+                "saved custom instructions",
+            )
+        }
+    }
+}
+
+fn dispatch_memory(as_json: bool, action: MemoryCmd) -> Result<(), String> {
+    let path = saiva_core::memory_path(&runtime_dir());
+    match action {
+        MemoryCmd::Show => {
+            let file = saiva_core::load_memory(&path);
+            if as_json {
+                println!("{}", serde_json::to_string_pretty(&file).unwrap());
+            } else if file.turns.is_empty() {
+                println!("memory is empty ({})", path.display());
+            } else {
+                print!("{}", saiva_core::format_persistent_context(&file));
+            }
+            Ok(())
+        }
+        MemoryCmd::Clear => {
+            saiva_core::clear_memory_file(&path)?;
+            print_json_or(as_json, json!({"cleared": true}), "cleared local memory")
+        }
     }
 }
 
@@ -488,6 +574,14 @@ fn print_json_or(as_json: bool, value: serde_json::Value, text: &str) -> Result<
 
 fn dirs_models() -> std::path::PathBuf {
     saiva_brain::default_model_dir()
+}
+
+fn daemon_unreachable(command: &str, err: &dyn std::fmt::Display) -> String {
+    format!(
+        "saiva {command}: cannot reach the daemon at {} (runtime dir {}). {err}. If the daemon was started with SAIVA_RUNTIME_DIR, set the same value in this shell. Refusing to start a throwaway DryRun owner.",
+        endpoint(),
+        runtime_dir().display()
+    )
 }
 
 async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String> {

@@ -1,10 +1,12 @@
 //! Wire envelopes, command grammar, and the incremental streaming line parser.
 
+mod browser;
 mod command;
 mod error;
 mod ipc;
 mod parser;
 
+pub use browser::{quote_browser_url_arg, validate_browser_launch_url, validate_browser_name};
 pub use command::{Command, GuideShape, MouseButton, ParseOutcome, ScrollDir};
 pub use error::ProtocolError;
 pub use ipc::{

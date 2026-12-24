@@ -120,6 +120,9 @@ pub struct VoiceConfig {
     /// Optional custom vocabulary / contact / app hint prompt for STT.
     #[serde(default)]
     pub stt_prompt: Option<String>,
+    /// Optional wake phrase used when `wake_word` is enabled. Default `hey saiva`.
+    #[serde(default)]
+    pub wake_phrase: Option<String>,
 }
 
 fn default_loopback() -> Option<String> {
@@ -156,6 +159,7 @@ impl Default for VoiceConfig {
             loopback_url: Some("http://127.0.0.1:8178/v1".into()),
             stt_language: None,
             stt_prompt: None,
+            wake_phrase: None,
         }
     }
 }
@@ -170,6 +174,12 @@ pub struct AppConfig {
     pub voice: VoiceConfig,
     #[serde(default)]
     pub memlayer: MemlayerConfig,
+    /// Advisory planner preferences. Cannot override safety / Confirm / privacy.
+    #[serde(default)]
+    pub custom_instructions: String,
+    /// Persistent local conversation memory. `enabled = false` is ephemeral.
+    #[serde(default)]
+    pub memory: saiva_core::MemoryConfig,
 }
 
 impl Default for AppConfig {
@@ -186,6 +196,8 @@ impl Default for AppConfig {
             },
             voice: VoiceConfig::default(),
             memlayer: MemlayerConfig::default(),
+            custom_instructions: String::new(),
+            memory: saiva_core::MemoryConfig::default(),
         }
     }
 }
@@ -208,6 +220,12 @@ impl AppConfig {
             return Err(BrainError::Config(
                 "plaintext secrets are not allowed in config".into(),
             ));
+        }
+        let mut cfg = cfg;
+        cfg.custom_instructions =
+            saiva_core::sanitize_custom_instructions(&cfg.custom_instructions);
+        if cfg.memory.max_turns == 0 {
+            cfg.memory.max_turns = saiva_core::DEFAULT_MEMORY_TURNS;
         }
         Ok(cfg)
     }
@@ -385,16 +403,32 @@ impl AppConfig {
 
     /// Cloud planner keys must not silently disable local-only voice.
     /// Cloud STT stays opt-in through `SAIVA_STT` / `routing.speech`.
-    /// `wake_word` is accepted in config but keyword spotting is not shipped;
-    /// enabling it keeps local-only STT and does not start a listener.
+    /// `wake_word` forces local-only STT. Phrase mode uses local VAD+STT.
+    /// A dedicated KWS ONNX model is optional and not bundled.
     pub fn apply_cloud_local_only(&mut self) {
         if self.voice.wake_word {
             self.voice.local_only = true;
         }
     }
 
+    /// Local VAD+STT wake-phrase mode is implemented. Dedicated KWS is not.
     pub fn wake_word_supported() -> bool {
+        true
+    }
+
+    /// True only when a user-installed keyword-spotting ONNX model is present.
+    pub fn wake_word_kws_model_ready() -> bool {
         false
+    }
+
+    pub fn wake_phrase(&self) -> String {
+        self.voice
+            .wake_phrase
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(saiva_core::DEFAULT_WAKE_PHRASE)
+            .to_string()
     }
 
     pub fn binding(&self, role: Role) -> RoleBinding {
@@ -560,7 +594,27 @@ brain = "openai:gpt-4o-mini"
         cfg.apply_env_with(Some("sk-test"), Some("openai:gpt-4o"));
         assert_eq!(cfg.routing.brain, "openai:gpt-4o");
         assert!(cfg.voice.local_only);
-        assert!(!AppConfig::wake_word_supported());
+        assert!(AppConfig::wake_word_supported());
+        assert!(!AppConfig::wake_word_kws_model_ready());
+    }
+
+    #[test]
+    fn custom_instructions_are_sanitized_and_memory_defaults_on() {
+        let text = r#"
+version = 1
+custom_instructions = "Prefer short answers."
+[routing]
+brain = "fake:demo"
+[memory]
+enabled = false
+max_turns = 20
+"#;
+        let cfg = AppConfig::parse(text).unwrap();
+        assert_eq!(cfg.custom_instructions, "Prefer short answers.");
+        assert!(!cfg.memory.enabled);
+        assert_eq!(cfg.memory.max_turns, 20);
+        assert!(AppConfig::default().memory.enabled);
+        assert!(!AppConfig::default().voice.wake_word);
     }
 
     #[test]
