@@ -116,6 +116,10 @@ pub struct Session {
     pub custom_instructions: String,
     /// Persistent memory enabled (false = ephemeral).
     pub memory_enabled: bool,
+    /// True only while `run_turn` is actually executing a planner/executor turn.
+    /// `SessionState::Thinking` alone is not enough: VoiceGate sets Thinking as
+    /// soon as an utterance ends, before `run_turn` starts.
+    pub turn_in_flight: bool,
 }
 
 impl Session {
@@ -152,6 +156,7 @@ impl Session {
             wake_waiting: false,
             custom_instructions: String::new(),
             memory_enabled: true,
+            turn_in_flight: false,
         }
     }
 
@@ -493,6 +498,7 @@ impl Session {
         self.steers.clear();
         self.live_screen.pause();
         self.wake_waiting = false;
+        self.turn_in_flight = false;
     }
 }
 

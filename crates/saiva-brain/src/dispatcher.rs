@@ -97,11 +97,9 @@ pub async fn run_turn(
         });
         return Ok(log);
     }
-    if matches!(
-        session.state,
-        SessionState::Thinking | SessionState::Acting | SessionState::Paused
-    ) && session.task_goal.is_some()
-    {
+    // Steer only when a planner/executor turn is actually running. VoiceGate
+    // sets Thinking as soon as an utterance ends, before this function starts.
+    if session.turn_in_flight {
         match session.offer_steer(user_text, SteerSource::Cli) {
             SteerAccept::Queued | SteerAccept::HeldForConfirm => {
                 log.skipped_llm = true;
@@ -114,6 +112,7 @@ pub async fn run_turn(
             _ => {}
         }
     }
+    session.turn_in_flight = true;
     session.task_goal = Some(user_text.to_string());
     session.live_screen.resume();
     session.observation = None;
@@ -147,6 +146,7 @@ pub async fn run_turn(
             Some(&note),
         ));
         record_turn_memory(session, user_text, safe_active_window, &log, Some(note));
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -174,6 +174,7 @@ pub async fn run_turn(
             Some(&reason),
         ));
         record_turn_memory(session, user_text, None, &log, Some(reason));
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -224,6 +225,7 @@ pub async fn run_turn(
             &log,
             note.as_deref(),
         );
+        session.turn_in_flight = false;
         return Ok(log);
     }
 
@@ -323,6 +325,7 @@ pub async fn run_turn(
         &log,
         note.as_deref(),
     );
+    session.turn_in_flight = false;
     outcome?;
     Ok(log)
 }

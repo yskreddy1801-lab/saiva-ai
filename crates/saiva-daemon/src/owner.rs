@@ -334,10 +334,7 @@ impl Owner {
                     .and_then(|v| v.as_str())
                     .unwrap_or("")
                     .to_string();
-                if matches!(
-                    self.session.state,
-                    SessionState::Thinking | SessionState::Acting | SessionState::Confirming
-                ) {
+                if self.session.turn_in_flight || self.session.state == SessionState::Confirming {
                     let accept = self.session.offer_steer(&text, SteerSource::Cli);
                     return IpcResponse::ok(
                         req.id,
@@ -811,13 +808,12 @@ impl Owner {
             self.sync_hud();
             return;
         }
-        if matches!(
-            self.session.state,
-            SessionState::Thinking
-                | SessionState::Acting
-                | SessionState::Paused
-                | SessionState::Confirming
-        ) {
+        if self.session.turn_in_flight
+            || matches!(
+                self.session.state,
+                SessionState::Paused | SessionState::Confirming
+            )
+        {
             let _ = self.session.offer_steer(trimmed, SteerSource::QuickPrompt);
             let _ = self
                 .backends
@@ -927,10 +923,7 @@ impl Owner {
                                 self.sync_hud();
                                 return;
                             }
-                            if matches!(
-                                self.session.state,
-                                SessionState::Thinking | SessionState::Acting
-                            ) {
+                            if self.session.turn_in_flight {
                                 let _ = self.session.offer_steer(&text, SteerSource::Voice);
                             } else if let Err(err) = run_turn(
                                 &self.plan,

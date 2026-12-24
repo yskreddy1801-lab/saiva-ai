@@ -13,7 +13,7 @@ use saiva_core::{
     default_audit_path, AppPolicyEngine, AuditLogger, ExecutionMode, PolicyAction,
     PolicyMatchTarget, SpeakerRole, VoiceGate, VoiceGateEvent,
 };
-use saiva_daemon::{client_call, run_daemon, runtime_dir, voiceprint_store_path, Owner};
+use saiva_daemon::{client_call, endpoint, run_daemon, runtime_dir, voiceprint_store_path, Owner};
 use saiva_protocol::{IpcMethod, IpcRequest};
 use serde_json::json;
 
@@ -250,16 +250,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             print_resp(cli.json, resp)
         }
         Commands::Status => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("status", IpcMethod::Status, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("status", IpcMethod::Status, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("status", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("status", IpcMethod::Status, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Pause => {
             if let Ok(resp) =
@@ -270,16 +264,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
             print_json_or(cli.json, json!({"paused": true, "daemon": false}), "paused")
         }
         Commands::Resume => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("resume", IpcMethod::Resume, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("resume", IpcMethod::Resume, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("resume", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("resume", IpcMethod::Resume, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Stop => {
             if let Ok(resp) = client_call(IpcRequest::new("stop", IpcMethod::Stop, json!({}))).await
@@ -306,16 +294,10 @@ async fn dispatch(cli: Cli) -> Result<(), String> {
                 .map_err(|e| e.to_string())
         }
         Commands::Listen => {
-            if let Ok(resp) =
-                client_call(IpcRequest::new("listen", IpcMethod::Listen, json!({}))).await
-            {
-                return print_resp(cli.json, resp);
+            match client_call(IpcRequest::new("listen", IpcMethod::Listen, json!({}))).await {
+                Ok(resp) => print_resp(cli.json, resp),
+                Err(err) => Err(daemon_unreachable("listen", &err)),
             }
-            let mut owner = Owner::start(ExecutionMode::DryRun).map_err(|e| e.to_string())?;
-            let resp = owner
-                .handle(IpcRequest::new("listen", IpcMethod::Listen, json!({})))
-                .await;
-            print_resp(cli.json, resp)
         }
         Commands::Voice { action } => handle_voice_cmd(cli.json, action).await,
         Commands::Models { action } => match action {
@@ -592,6 +574,14 @@ fn print_json_or(as_json: bool, value: serde_json::Value, text: &str) -> Result<
 
 fn dirs_models() -> std::path::PathBuf {
     saiva_brain::default_model_dir()
+}
+
+fn daemon_unreachable(command: &str, err: &dyn std::fmt::Display) -> String {
+    format!(
+        "saiva {command}: cannot reach the daemon at {} (runtime dir {}). {err}. If the daemon was started with SAIVA_RUNTIME_DIR, set the same value in this shell. Refusing to start a throwaway DryRun owner.",
+        endpoint(),
+        runtime_dir().display()
+    )
 }
 
 async fn handle_voice_cmd(as_json: bool, action: VoiceCmd) -> Result<(), String> {
