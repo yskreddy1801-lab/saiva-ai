@@ -192,6 +192,10 @@ impl InputDriver for WindowsInput {
         crate::launch::open_target(target)
     }
 
+    fn open_url_in_browser(&mut self, url: &str, browser: &str) -> Result<(), CoreError> {
+        crate::launch::open_url_in_browser(url, browser)
+    }
+
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
         unsafe {
             let hwnd = WindowFromPoint(POINT { x, y });

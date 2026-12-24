@@ -74,9 +74,16 @@ fn execute_with_decision(
 ) -> Result<ExecReport, CoreError> {
     // Defensive: drop ASR sentence punctuation from open targets ("notepad.").
     let cleaned_open;
-    let cmd = if let Command::Open { target } = cmd {
+    let cmd = if let Command::Open { target, browser } = cmd {
         cleaned_open = Command::Open {
-            target: crate::instant::clean_open_target(target),
+            target: if browser.is_some() {
+                target.trim().to_string()
+            } else {
+                crate::instant::clean_open_target(target)
+            },
+            browser: browser
+                .as_ref()
+                .map(|name| crate::instant::clean_open_target(name)),
         };
         &cleaned_open
     } else {
@@ -820,8 +827,13 @@ fn act(
             backends.accessibility.focus(*id)?;
             session.focused_id = Some(*id);
         }
-        Command::Open { target } => {
-            backends.input.open_target(target)?;
+        Command::Open { target, browser } => {
+            if let Some(browser) = browser {
+                crate::validate_browser_launch(target, browser).map_err(CoreError::Backend)?;
+                backends.input.open_url_in_browser(target, browser)?;
+            } else {
+                backends.input.open_target(target)?;
+            }
         }
         _ => {}
     }
@@ -1481,5 +1493,45 @@ mod tests {
         assert_eq!(report.outcome, ExecOutcome::WaitingConfirm);
         assert_eq!(session.state, SessionState::Confirming);
         assert!(session.gate.pending_confirm.is_some());
+    }
+
+    #[test]
+    fn browser_targeted_open_uses_same_confirm_and_audit_path_as_open() {
+        let fake = FakeDesktop::default();
+        let log = fake.input.log.clone();
+        let mut backends = fake.into_backends();
+        let dir = tempfile::tempdir().unwrap();
+        let audit_path = dir.path().join("audit.jsonl");
+        let mut session = Session::with_runtime_controls(
+            ExecutionMode::ConfirmAll,
+            crate::policy::AppPolicyEngine::default(),
+            crate::audit::AuditLogger::new(true, audit_path.clone()),
+        );
+        let cmd = Command::Open {
+            target: "https://youtube.com".into(),
+            browser: Some("Google Chrome".into()),
+        };
+        let held = execute_command(&mut session, &mut backends, &cmd, Origin::Model).unwrap();
+        assert_eq!(held.outcome, ExecOutcome::WaitingConfirm);
+        assert!(log.lock().unwrap().is_empty());
+
+        session.gate.approve(Origin::LocalPhysical).unwrap();
+        let ran = execute_confirmed(
+            &mut session,
+            &mut backends,
+            &cmd,
+            (ConfirmDecision::ApprovedPhysical, Origin::LocalPhysical),
+        )
+        .unwrap();
+        assert_eq!(ran.outcome, ExecOutcome::Executed);
+        assert_eq!(
+            log.lock().unwrap().as_slice(),
+            ["open https://youtube.com in Google Chrome"]
+        );
+        assert!(ran.detail.contains("https://youtube.com"));
+        assert!(ran.detail.contains("Google Chrome"));
+        let audit = std::fs::read_to_string(&audit_path).unwrap();
+        assert!(audit.contains("https://youtube.com"));
+        assert!(audit.contains("Google Chrome"));
     }
 }

@@ -172,7 +172,8 @@ mod tests {
             keys: vec!["enter".into()]
         }));
         assert!(partial_must_wait(&Command::Open {
-            target: "notepad".into()
+            target: "notepad".into(),
+            browser: None,
         }));
     }
 

@@ -100,7 +100,7 @@ pub fn classify_risk(cmd: &Command, ctx: &RiskContext<'_>) -> RiskVerdict {
                 RiskVerdict::Safe
             }
         }
-        Command::Open { target } => {
+        Command::Open { target, .. } => {
             if remote_or_executable(target) || destructive_label(target) {
                 RiskVerdict::Confirm {
                     reason: "risky open target".into(),
@@ -362,7 +362,8 @@ mod tests {
         assert!(matches!(
             classify_risk(
                 &Command::Open {
-                    target: r"\\fileserver\share\tool.exe".into()
+                    target: r"\\fileserver\share\tool.exe".into(),
+                    browser: None,
                 },
                 &RiskContext::default()
             ),

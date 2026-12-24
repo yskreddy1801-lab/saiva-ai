@@ -73,6 +73,7 @@ fn guest_speaker_can_do_safe_actions_but_blocked_from_sensitive_actions() {
         &mut backends,
         &Command::Open {
             target: "notepad".into(),
+            browser: None,
         },
         Origin::LocalUser,
     )

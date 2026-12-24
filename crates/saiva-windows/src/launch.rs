@@ -314,6 +314,132 @@ fn resolve_start_app(name: &str, apps: &[StartApp]) -> Option<StartApp> {
     None
 }
 
+/// Open `url` in a specific browser. Never falls back to the OS default handler.
+pub fn open_url_in_browser(url: &str, browser: &str) -> Result<(), CoreError> {
+    let (url, exe_name) =
+        saiva_core::validate_browser_launch(url, browser).map_err(CoreError::Backend)?;
+    let exe = resolve_browser_exe(&exe_name)
+        .ok_or_else(|| CoreError::Backend(saiva_core::missing_browser_error(browser)))?;
+    let params = saiva_protocol::quote_browser_url_arg(&url).map_err(CoreError::Backend)?;
+    shell_open_with_args(&exe, &params)
+}
+
+fn resolve_browser_exe(exe_name: &str) -> Option<String> {
+    if let Some(path) = app_paths_exe(exe_name) {
+        return Some(path);
+    }
+    for candidate in standard_browser_paths(exe_name) {
+        if Path::new(&candidate).is_file() {
+            return Some(candidate);
+        }
+    }
+    find_on_path(exe_name)
+}
+
+fn app_paths_exe(exe_name: &str) -> Option<String> {
+    use windows::core::HSTRING;
+    use windows::Win32::System::Registry::{
+        RegGetValueW, HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE, RRF_RT_REG_SZ,
+    };
+
+    let subkey = format!(r"Software\Microsoft\Windows\CurrentVersion\App Paths\{exe_name}");
+    let subkey_w = HSTRING::from(subkey);
+    for root in [HKEY_CURRENT_USER, HKEY_LOCAL_MACHINE] {
+        let mut buf = [0u16; 512];
+        let mut size = (buf.len() * 2) as u32;
+        let status = unsafe {
+            RegGetValueW(
+                root,
+                &subkey_w,
+                None,
+                RRF_RT_REG_SZ,
+                None,
+                Some(buf.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        };
+        if status.is_ok() {
+            let len = buf.iter().position(|&c| c == 0).unwrap_or(buf.len());
+            let path = String::from_utf16_lossy(&buf[..len]);
+            let path = path.trim().trim_matches('"').to_string();
+            if !path.is_empty() && Path::new(&path).is_file() {
+                return Some(path);
+            }
+        }
+    }
+    None
+}
+
+fn env_dir(name: &str) -> Option<String> {
+    std::env::var(name)
+        .ok()
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+}
+
+fn standard_browser_paths(exe_name: &str) -> Vec<String> {
+    let mut roots = Vec::new();
+    for key in ["ProgramFiles", "ProgramFiles(x86)", "LOCALAPPDATA"] {
+        if let Some(dir) = env_dir(key) {
+            roots.push(dir);
+        }
+    }
+    let rels: &[&str] = match exe_name {
+        "chrome.exe" => &[
+            r"Google\Chrome\Application\chrome.exe",
+            r"Google\Chrome\Application\chrome.exe",
+        ],
+        "msedge.exe" => &[r"Microsoft\Edge\Application\msedge.exe"],
+        "firefox.exe" => &[r"Mozilla Firefox\firefox.exe"],
+        "brave.exe" => &[r"BraveSoftware\Brave-Browser\Application\brave.exe"],
+        "comet.exe" => &[
+            r"Comet\Application\comet.exe",
+            r"Perplexity\Comet\Application\comet.exe",
+        ],
+        "opera.exe" => &[r"Opera\opera.exe", r"Programs\Opera\opera.exe"],
+        "vivaldi.exe" => &[r"Vivaldi\Application\vivaldi.exe"],
+        "arc.exe" => &[r"Arc\Arc.exe", r"Arc\Application\arc.exe"],
+        _ => &[],
+    };
+    let mut out = Vec::new();
+    for root in roots {
+        for rel in rels {
+            out.push(format!(r"{root}\{rel}"));
+        }
+        out.push(format!(r"{root}\{exe_name}"));
+    }
+    out
+}
+
+fn find_on_path(exe_name: &str) -> Option<String> {
+    let path = std::env::var_os("PATH")?;
+    for dir in std::env::split_paths(&path) {
+        let candidate = dir.join(exe_name);
+        if candidate.is_file() {
+            return Some(candidate.to_string_lossy().into_owned());
+        }
+    }
+    None
+}
+
+fn shell_open_with_args(file: &str, params: &str) -> Result<(), CoreError> {
+    let file_w = wide(file);
+    let params_w = wide(params);
+    let mut info = SHELLEXECUTEINFOW {
+        cbSize: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        fMask: SEE_MASK_FLAG_NO_UI,
+        lpVerb: w!("open"),
+        lpFile: PCWSTR(file_w.as_ptr()),
+        lpParameters: PCWSTR(params_w.as_ptr()),
+        nShow: SW_SHOWNORMAL.0,
+        ..Default::default()
+    };
+    // SAFETY: info is fully initialized; file_w/params_w are NUL-terminated and outlive the call.
+    unsafe { ShellExecuteExW(&mut info) }.map_err(|e| {
+        CoreError::Backend(format!("could not launch '{file}' with validated URL: {e}"))
+    })
+}
+
 /// Open a spoken or typed target on Windows.
 pub fn open_target(target: &str) -> Result<(), CoreError> {
     let cleaned = clean_target(target);

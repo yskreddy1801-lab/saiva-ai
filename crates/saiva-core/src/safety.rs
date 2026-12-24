@@ -185,7 +185,7 @@ pub fn is_risky(cmd: &Command, focused: Option<&AccessibilityNode>) -> bool {
         Command::Type { text } | Command::TypeElement { text, .. } => {
             shell_like(text) || text.contains('\n') || text.contains('\r')
         }
-        Command::Open { target } => {
+        Command::Open { target, .. } => {
             crate::risk::destructive_label(target) || remote_launch_target(target)
         }
         Command::PressElement { .. } => focused
@@ -479,7 +479,8 @@ mod tests {
         assert!(matches!(
             gate.evaluate(
                 &Command::Open {
-                    target: r"\\fileserver\share\tool.exe".into()
+                    target: r"\\fileserver\share\tool.exe".into(),
+                    browser: None,
                 },
                 ExecutionMode::Drive,
                 Origin::Model,
@@ -501,7 +502,8 @@ mod tests {
         assert_eq!(
             gate.evaluate(
                 &Command::Open {
-                    target: "notepad".into()
+                    target: "notepad".into(),
+                    browser: None,
                 },
                 ExecutionMode::Drive,
                 Origin::Model,
@@ -509,6 +511,42 @@ mod tests {
             ),
             SafetyDecision::Allow
         );
+        let bare = Command::Open {
+            target: "https://youtube.com".into(),
+            browser: None,
+        };
+        let targeted = Command::Open {
+            target: "https://youtube.com".into(),
+            browser: Some("Google Chrome".into()),
+        };
+        assert_eq!(
+            gate.evaluate(&bare, ExecutionMode::Drive, Origin::Model, None),
+            gate.evaluate(&targeted, ExecutionMode::Drive, Origin::Model, None)
+        );
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Open {
+                    target: "https://youtube.com".into(),
+                    browser: Some("Google Chrome".into()),
+                },
+                ExecutionMode::ConfirmAll,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Confirm { .. }
+        ));
+        assert!(matches!(
+            gate.evaluate(
+                &Command::Open {
+                    target: r"\\fileserver\share\tool.exe".into(),
+                    browser: Some("Google Chrome".into()),
+                },
+                ExecutionMode::Drive,
+                Origin::Model,
+                None
+            ),
+            SafetyDecision::Confirm { .. }
+        ));
     }
 
     #[test]

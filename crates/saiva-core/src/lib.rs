@@ -2,6 +2,7 @@
 
 mod audio;
 mod audit;
+mod browser_launch;
 mod cancel;
 mod capture_util;
 mod claim;
@@ -43,6 +44,7 @@ pub use audio::{
     downmix_to_mono, extend_bounded_pcm, resample_mono_i16, to_voice_gate_pcm, MAX_CAPTURE_SAMPLES,
     MAX_PTT_SAMPLES,
 };
+pub use browser_launch::{browser_exe_name, missing_browser_error, validate_browser_launch};
 pub use capture_util::{
     composite_private, jpeg_dimensions, map_image_coord_to_desktop, map_image_point_to_desktop,
     scale_to_max_edge, virtual_screen_to_abs, Rect as CaptureRect,

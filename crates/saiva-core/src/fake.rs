@@ -284,6 +284,11 @@ impl InputDriver for FakeInput {
         Ok(())
     }
 
+    fn open_url_in_browser(&mut self, url: &str, browser: &str) -> Result<(), CoreError> {
+        self.push(format!("open {url} in {browser}"));
+        Ok(())
+    }
+
     fn background_click(&mut self, x: i32, y: i32) -> Result<(), CoreError> {
         self.push(format!("background_click {x} {y}"));
         Ok(())
